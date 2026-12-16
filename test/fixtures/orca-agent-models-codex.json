@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "result": {
+    "agent": "codex",
+    "models": [
+      {
+        "id": "glm-5.3",
+        "label": "glm-5.3",
+        "isDefault": true,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "defaultEffort": "high"
+      },
+      {
+        "id": "glm-5.4",
+        "label": "glm-5.4",
+        "isDefault": false,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "defaultEffort": "max"
+      }
+    ]
+  }
+}

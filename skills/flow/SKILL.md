@@ -5,7 +5,8 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-This skill is a placeholder. Every command below must answer: "not implemented yet".
+Only `/flow routes` is implemented. Every other command below must answer:
+"not implemented yet".
 
 ## Commands
 
@@ -15,12 +16,27 @@ This skill is a placeholder. Every command below must answer: "not implemented y
   - Reply: "not implemented yet"
 - `/flow`: list Flows.
   - Reply: "not implemented yet"
-- `/flow routes`: show the numbered Route menu.
-  - Reply: "not implemented yet"
+- `/flow routes`: change Route settings.
+  - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.
+  - Step 1: number the five Stages plus `report_interval` and show current
+    values. Accept multiple numbers (for example `1 3`); pressing Enter ends
+    with no changes. For `report_interval`, ask directly for a duration such as
+    `30m` or `1h`.
+  - Step 2: for each selected Stage, number the agent/model combinations. Mark
+    the current value and each agent's default model. Enter keeps the current
+    value.
+  - Step 3: number the selected model's supported efforts. Mark the model
+    default and current effort. Enter keeps the current effort.
+  - Run `routes set <stage> <agent> <model> [effort]` immediately after each
+    Stage is chosen, then show flowctl's output or rejection exactly.
+  - When changing `coordinator`, tell the user it only affects the next Flow or
+    the next resume; other Routes take effect on the next dispatch.
+  - A natural-language request such as "review uses sonnet high" or "report
+    every 15 minutes" becomes the same single `routes set` command.
 - `/flow resume <ID>`: resume a Flow.
   - Reply: "not implemented yet"
 - `/flow stop <ID>`: stop a Flow.
   - Reply: "not implemented yet"
 
-The future implementation calls `flowctl.mjs` by its path relative to this
-skill directory. It is never installed into `PATH`.
+Always call `flowctl.mjs` by its path relative to this skill directory. It is
+never installed into `PATH`.

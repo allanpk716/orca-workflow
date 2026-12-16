@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "result": {
+    "agents": [
+      {
+        "id": "claude",
+        "name": "Claude",
+        "default": true
+      },
+      {
+        "id": "codex",
+        "name": "Codex",
+        "default": false
+      },
+      {
+        "id": "pi",
+        "name": "Pi",
+        "default": false
+      }
+    ]
+  }
+}

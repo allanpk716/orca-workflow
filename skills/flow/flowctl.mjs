@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 
 import fs from "node:fs/promises";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import path from "node:path";
+import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+const execFile = promisify(execFileCallback);
 
 // =====================================================================
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
@@ -21,28 +25,17 @@ export const CODE_LIMIT = 1500;
 export const SKILL_MD_LIMIT = 150;
 export const SKILL_MARKDOWN_LIMIT = 600;
 
-const CODE_FILES = new Set([
-  "skills/flow/flowctl.mjs",
-  "install.sh",
-  "uninstall.sh",
-]);
+const CODE_FILES = new Set(["skills/flow/flowctl.mjs", "install.sh", "uninstall.sh"]);
 
 export const SUBCOMMANDS = [
-  "start",
-  "next",
-  "exec",
-  "wait",
-  "report",
-  "status",
-  "stop",
-  "resume",
-  "routes",
-  "preflight",
-  "verify",
-  "try",
-  "contract",
-  "budget",
+  "start", "next", "exec", "wait", "report", "status", "stop", "resume",
+  "routes", "preflight", "verify", "try", "contract", "budget",
 ];
+
+export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
+
+const ROUTE_KEYS = new Set([...ROUTE_STAGES, "report_interval"]);
+const REPORT_INTERVAL = /^[1-9][0-9]*(?:s|m|h)$/;
 
 function normalizeRepoPath(value) {
   return String(value).replaceAll("\\", "/").replace(/^\.\//, "");
@@ -61,30 +54,41 @@ function isSkillMd(value) {
   return /(^|\/)SKILL\.md$/.test(normalizeRepoPath(value));
 }
 
-export function parseRoutes(text) {
+export function parseRoutes(text, { complete = true } = {}) {
   if (typeof text !== "string") {
     throw new TypeError("parseRoutes expects route table text");
   }
 
   const parsed = { routes: {}, reportInterval: null };
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index];
+    const line = rawLine.replace(/\r$/, "").trim();
     if (!line || line.startsWith("#")) continue;
 
     const separator = line.indexOf("=");
     if (separator === -1) {
-      throw new Error(`invalid route line: ${rawLine}`);
+      throw new Error(`invalid route line ${index + 1}: ${line}`);
     }
 
     const key = line.slice(0, separator).trim();
     const value = line.slice(separator + 1).trim();
     if (!key || !value) {
-      throw new Error(`invalid route line: ${rawLine}`);
+      throw new Error(`invalid route line ${index + 1}: ${line}`);
+    }
+    if (!ROUTE_KEYS.has(key)) {
+      throw new Error(`unknown route key on line ${index + 1}: ${key}`);
     }
 
     if (key === "report_interval") {
       if (parsed.reportInterval !== null) {
-        throw new Error(`duplicate report_interval: ${value}`);
+        throw new Error(`duplicate report_interval on line ${index + 1}`);
+      }
+      if (!REPORT_INTERVAL.test(value)) {
+        throw new Error(
+          `invalid report_interval on line ${index + 1}: ${value} ` +
+            "(expected <positive-number>s, m, or h)",
+        );
       }
       parsed.reportInterval = value;
       continue;
@@ -92,12 +96,12 @@ export function parseRoutes(text) {
 
     const parts = value.split("/").map((part) => part.trim());
     if (parts.length < 2 || parts.length > 3 || parts.some((part) => !part)) {
-      throw new Error(`invalid route value: ${rawLine}`);
+      throw new Error(`invalid route value on line ${index + 1}: ${value}`);
     }
 
     const [agent, model, effort] = parts;
     if (key in parsed.routes) {
-      throw new Error(`duplicate route: ${key}`);
+      throw new Error(`duplicate route on line ${index + 1}: ${key}`);
     }
     parsed.routes[key] =
       effort === undefined
@@ -105,16 +109,24 @@ export function parseRoutes(text) {
         : { agent, model, effort };
   }
 
+  if (complete) {
+    const missing = ROUTE_STAGES.filter((stage) => !(stage in parsed.routes));
+    if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
+    if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
+  }
+
   return parsed;
+}
+
+export function isReportInterval(value) {
+  return typeof value === "string" && REPORT_INTERVAL.test(value);
 }
 
 export function serializeRoutes(routes) {
   if (routes === null || typeof routes !== "object") {
     throw new TypeError("serializeRoutes expects a parsed route object");
   }
-
-  const lines = [];
-  for (const [stage, route] of Object.entries(routes.routes ?? {})) {
+  const lines = Object.entries(routes.routes ?? {}).map(([stage, route]) => {
     if (route === null || typeof route !== "object") {
       throw new Error(`invalid route: ${stage}`);
     }
@@ -123,14 +135,135 @@ export function serializeRoutes(routes) {
     if (parts.some((part) => typeof part !== "string" || !part)) {
       throw new Error(`invalid route: ${stage}`);
     }
-    lines.push(`${stage} = ${parts.join(" / ")}`);
-  }
-
-  if (routes.reportInterval !== null && routes.reportInterval !== undefined) {
+    return `${stage} = ${parts.join(" / ")}`;
+  });
+  if (routes.reportInterval != null) {
     lines.push(`report_interval = ${routes.reportInterval}`);
   }
-
   return `${lines.join("\n")}\n`;
+}
+
+function replaceRouteLine(text, key, replacement) {
+  const lines = text.split("\n");
+  let found = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].replace(/\r$/, "").trim();
+    if (!line || line.startsWith("#")) continue;
+    const separator = line.indexOf("=");
+    if (separator === -1) continue;
+    if (line.slice(0, separator).trim() !== key) continue;
+    lines[index] = replacement;
+    found = true;
+    break;
+  }
+
+  if (!found) {
+    if (text.endsWith("\n")) lines.pop();
+    if (lines.length === 1 && lines[0] === "") lines.pop();
+    return `${lines.join("\n")}\n${replacement}\n`;
+  }
+
+  return lines.join("\n");
+}
+
+export function setRoutesText(text, key, value) {
+  parseRoutes(text, { complete: false });
+  if (key === "report_interval") {
+    if (!isReportInterval(value)) {
+      throw new Error(
+        `invalid report_interval: ${value} ` +
+          "(expected <positive-number>s, m, or h)",
+      );
+    }
+    return replaceRouteLine(text, key, `report_interval = ${value}`);
+  }
+  if (!ROUTE_STAGES.includes(key)) {
+    throw new Error(`unknown route key: ${key}`);
+  }
+  if (value === null || typeof value !== "object") {
+    throw new TypeError("setRoutesText expects a route object");
+  }
+  const parts = [value.agent, value.model];
+  if (value.effort !== undefined) parts.push(value.effort);
+  if (parts.some((part) => typeof part !== "string" || !part)) {
+    throw new Error(`invalid route for ${key}`);
+  }
+  return replaceRouteLine(text, key, `${key} = ${parts.join(" / ")}`);
+}
+
+export function normalizeCatalog(installed, modelResults) {
+  const modelsByAgent = new Map(
+    modelResults.map((result) => [result.agent, result.models ?? []]),
+  );
+  return {
+    agents: installed.agents
+      .map((agent) => {
+        const models = (modelsByAgent.get(agent.id) ?? []).map((model) => ({
+          id: model.id,
+          label: model.label ?? model.id,
+          isDefault: model.isDefault === true,
+          efforts: (model.efforts ?? []).map((effort) => ({
+            value: effort.value,
+            label: effort.label ?? effort.value,
+          })),
+          defaultEffort: model.defaultEffort ?? null,
+        }));
+        return { id: agent.id, name: agent.name ?? agent.id, models };
+      })
+      .filter((agent) => agent.models.length > 0),
+  };
+}
+
+export function validateRoute(route, catalog) {
+  const agent = catalog.agents.find((entry) => entry.id === route.agent);
+  if (agent === undefined) {
+    throw new Error(`agent "${route.agent}" is not installed`);
+  }
+  const model = agent.models.find((entry) => entry.id === route.model);
+  if (model === undefined) {
+    throw new Error(`agent "${route.agent}" does not have model "${route.model}"`);
+  }
+  if (route.effort === undefined) return;
+  const efforts = model.efforts.map((entry) => entry.value);
+  if (!efforts.includes(route.effort)) {
+    throw new Error(
+      `${route.agent}/${route.model} does not support effort ` +
+        `"${route.effort}" (supported: ${efforts.join(", ")})`,
+    );
+  }
+}
+
+export function validateRoutes(routes, catalog) {
+  for (const stage of ROUTE_STAGES) validateRoute(routes.routes[stage], catalog);
+}
+
+export function buildRoutesMenu(routes, catalog) {
+  return {
+    stages: ROUTE_STAGES.map((key) => ({
+      key,
+      current: {
+        agent: routes.routes[key].agent,
+        model: routes.routes[key].model,
+        effort: routes.routes[key].effort ?? null,
+      },
+      note:
+        key === "coordinator"
+          ? "Only affects the next Flow or the next resume"
+          : "Takes effect on the next dispatch",
+    })),
+    agents: catalog.agents.map((agent) => ({
+      id: agent.id,
+      name: agent.name,
+      models: agent.models.map((model) => ({
+        id: model.id,
+        label: model.label,
+        isDefault: model.isDefault,
+        efforts: model.efforts.map((effort) => effort.value),
+        defaultEffort: model.defaultEffort,
+      })),
+    })),
+    reportInterval: routes.reportInterval,
+  };
 }
 
 function budgetEntries(files) {
@@ -210,17 +343,45 @@ function helpText() {
 Subcommands:
 ${SUBCOMMANDS.map((command) => `  ${command}`).join("\n")}
 
-Implemented in this skeleton: budget, routes default, routes show.
+Implemented: budget, contract, routes default/show/menu/set.
 Everything else prints "not implemented" and exits with code 2.`;
 }
 
 // =====================================================================
 // Adapter layer. All orca/gh calls are collected here.
-// They are deliberately empty shells until later tickets.
 // =====================================================================
 
-async function callOrca(command, args) {
-  throw new Error(`not implemented: orca ${command} ${JSON.stringify(args)}`);
+export async function callOrca(command, args, options = {}) {
+  const invocation = `orca ${command} ${args.join(" ")}`.trim();
+  let stdout = "";
+  let processError = null;
+  try {
+    ({ stdout } = await execFile("orca", [command, ...args], {
+      timeout: options.timeout ?? 30_000,
+      maxBuffer: 4 * 1024 * 1024,
+    }));
+  } catch (error) {
+    processError = error;
+    if (typeof error.stdout === "string") stdout = error.stdout;
+  }
+
+  let response;
+  try {
+    response = JSON.parse(stdout);
+  } catch {
+    throw new Error(
+      processError
+        ? `${invocation} failed: ${processError.message}`
+        : `${invocation} returned invalid JSON`,
+    );
+  }
+  if (response?.ok !== true) {
+    throw new Error(response?.error?.message ?? `${invocation} failed`);
+  }
+  if (processError) {
+    throw new Error(`${invocation} failed: ${processError.message}`);
+  }
+  return response.result;
 }
 
 async function callGh(command, args) {
@@ -242,6 +403,35 @@ function routesFilePath() {
 
 async function readRoutesFile(filePath = routesFilePath()) {
   return fs.readFile(filePath, "utf8");
+}
+
+async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
+  let text;
+  try {
+    text = await readRoutesFile(filePath);
+  } catch (error) {
+    throw new Error(`cannot read Route table ${filePath}: ${error.message}`);
+  }
+  return { text, routes: parseRoutes(text, options) };
+}
+
+export async function fetchRoutesCatalog(call = callOrca) {
+  const installed = await call("agent", ["installed", "--json"]);
+  const results = await Promise.all(
+    installed.agents.map(async (agent) => {
+      try {
+        return await call("agent", [
+          "models",
+          "--agent",
+          agent.id,
+          "--json",
+        ]);
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return normalizeCatalog(installed, results.filter(Boolean));
 }
 
 function lineCount(content) {
@@ -303,25 +493,79 @@ async function printBudget() {
   console.log("budget: ok");
 }
 
-async function runRoutes(command) {
+async function runRoutes(command, args = []) {
   if (command === "default") {
     process.stdout.write(DEFAULT_ROUTES_TEXT);
     return;
   }
 
   if (command === "show") {
-    const filePath = routesFilePath();
-    try {
-      process.stdout.write(await readRoutesFile(filePath));
-    } catch (error) {
-      console.error(`cannot read Route table: ${filePath}: ${error.message}`);
-      process.exitCode = 1;
-    }
+    const { text } = await readAndParseRoutes();
+    process.stdout.write(text);
     return;
   }
 
-  console.error(`not implemented: routes ${command ?? ""}`.trimEnd());
-  process.exitCode = 2;
+  if (command === "menu" && args[0] === "--json") {
+    const { routes } = await readAndParseRoutes();
+    const menu = buildRoutesMenu(routes, await fetchRoutesCatalog());
+    console.log(JSON.stringify(menu, null, 2));
+    return;
+  }
+
+  if (command === "set") {
+    const { text } = await readAndParseRoutes(routesFilePath(), {
+      complete: false,
+    });
+    const [key, ...values] = args;
+    if (key === "report_interval") {
+      if (values.length !== 1) {
+        throw new Error("usage: routes set report_interval <duration>");
+      }
+      const next = setRoutesText(text, key, values[0]);
+      await fs.writeFile(routesFilePath(), next, "utf8");
+      console.log(`report_interval = ${values[0]}`);
+      return;
+    }
+    if (!ROUTE_STAGES.includes(key)) {
+      throw new Error(`unknown route key: ${key ?? "(missing)"}`);
+    }
+    if (values.length < 2 || values.length > 3) {
+      throw new Error("usage: routes set <stage> <agent> <model> [effort]");
+    }
+    const route = { agent: values[0], model: values[1] };
+    if (values[2] !== undefined) route.effort = values[2];
+    validateRoute(route, await fetchRoutesCatalog());
+    const next = setRoutesText(text, key, route);
+    await fs.writeFile(routesFilePath(), next, "utf8");
+    const parts = [route.agent, route.model];
+    if (route.effort !== undefined) parts.push(route.effort);
+    console.log(`${key} = ${parts.join(" / ")}`);
+    return;
+  }
+
+  throw new Error(
+    command === "menu"
+      ? "usage: routes menu --json"
+      : `not implemented: routes ${command ?? ""}`.trimEnd(),
+  );
+}
+
+async function runContract() {
+  await new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--test", "contract/"], {
+      cwd: repoRoot(),
+      stdio: "inherit",
+    });
+    child.on("error", (error) => {
+      console.error(`flowctl: cannot run contract tests: ${error.message}`);
+      process.exitCode = 1;
+      resolve();
+    });
+    child.on("close", (code) => {
+      process.exitCode = code ?? 1;
+      resolve();
+    });
+  });
 }
 
 async function runCli() {
@@ -337,7 +581,12 @@ async function runCli() {
   }
 
   if (command === "routes") {
-    await runRoutes(process.argv[3]);
+    await runRoutes(process.argv[3], process.argv.slice(4));
+    return;
+  }
+
+  if (command === "contract") {
+    await runContract();
     return;
   }
 
@@ -351,7 +600,7 @@ const invokedDirectly =
 
 if (invokedDirectly) {
   runCli().catch((error) => {
-    console.error(error.stack ?? String(error));
+    console.error(`flowctl: ${error.message}`);
     process.exitCode = 1;
   });
 }

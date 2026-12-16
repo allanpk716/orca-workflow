@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 
 import fs from "node:fs/promises";
-import { execFile as execFileCallback, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import path from "node:path";
-import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-const execFile = promisify(execFileCallback);
 
 // =====================================================================
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
@@ -266,6 +263,97 @@ export function buildRoutesMenu(routes, catalog) {
   };
 }
 
+export const FLOW_LABELS = ["flow:feature", "flow:fix", "flow:active", "flow:ready", "flow:done", "flow:stopped", "flow:skipped", "stage:design", "stage:diagnose", "stage:implement", "stage:review", "stage:pr"];
+
+export const WAIT_LIMIT_MS = 1_440_000;
+export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
+
+const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
+const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
+const TASK_STATUSES = { completed: "done", failed: "failed" };
+
+export function flowFromIssue(id, issue) {
+  const names = (issue?.labels ?? []).map((label) => (typeof label === "string" ? label : label?.name));
+  const find = (table) => names.find((name) => typeof name === "string" && name in table);
+  const kind = find(FLOW_KINDS);
+  const status = find(FLOW_STATUSES);
+  const stage = names.find((name) => typeof name === "string" && name.startsWith("stage:"));
+  return { id, kind: FLOW_KINDS[kind ?? ""] ?? null, status: FLOW_STATUSES[status ?? ""] ?? null, stage: stage ? stage.slice("stage:".length) : null, title: issue?.title ?? "", url: issue?.url ?? null, diagnosis: String(issue?.body ?? "").includes(DIAGNOSIS_MARKER) };
+}
+
+export function flowTasks(flowId, taskResult) {
+  const prefix = `flow-${flowId} `;
+  return (taskResult?.tasks ?? [])
+    .map((task) => ({ task, title: task.task_title ?? task.title ?? "" }))
+    .filter(({ title }) => title.startsWith(prefix))
+    .map(({ task, title }) => {
+      const match = /^flow-\d+ (\w+) attempt=(\d+)$/.exec(title);
+      return { id: task.id, stage: match?.[1] ?? null, attempt: match ? Number(match[2]) : null, status: TASK_STATUSES[task.status] ?? "active", result: task.result ?? null };
+    });
+}
+
+export function decideNext(snapshot) {
+  const flow = snapshot.flow;
+  if (flow.status !== "active") return { type: "exit", reason: `Flow #${flow.id} is ${flow.status ?? "not labeled active"}` };
+  if (flow.kind === "fix" && flow.stage === "diagnose") {
+    if (snapshot.run === null) return { type: "bind_run" };
+    if (flow.diagnosis) return { type: "set_stage", stage: "implement" };
+    if (snapshot.tasks.some((task) => task.status === "active")) return { type: "wait" };
+    const last = snapshot.tasks.at(-1) ?? null;
+    if (last?.status === "done") return { type: "escalate", message: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记` };
+    if (last?.status === "failed") return { type: "escalate", message: last.result ?? "诊断 Worker 任务失败" };
+    return { type: "dispatch", stage: "diagnose", route: snapshot.routes.routes.diagnose, attempt: 1 };
+  }
+  return { type: "escalate", message: `stage:${flow.stage ?? "?"} 尚未实现（见 #6/#8）` };
+}
+
+export function parseRunReceipt(result) {
+  if (typeof result?.runId !== "string" || !result.runId) throw new Error("run-create receipt has no result.runId");
+  return { runId: result.runId };
+}
+
+export function parseWorkerReceipt(result) {
+  parseRunReceipt(result);
+  if (typeof result.taskId !== "string" || !result.taskId) throw new Error("worker-start receipt has no result.taskId");
+  return { runId: result.runId, taskId: result.taskId, dispatchId: result.dispatchId ?? null };
+}
+
+export function parseDurationMs(value) {
+  const match = /^([1-9][0-9]*)([smh])$/.exec(String(value ?? ""));
+  if (!match) throw new Error(`invalid duration: ${value}`);
+  return Number(match[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[match[2]];
+}
+
+function checkMessage(message) {
+  const type = typeof message?.type === "string" ? message.type : "other";
+  const kind = type === "question" || type === "worker_done" ? type : "other";
+  return { id: message?.id ?? null, kind, type, from: message?.from_handle ?? message?.from ?? null, text: message?.body ?? message?.subject ?? "" };
+}
+
+export function normalizeCheckResult(result) {
+  if (result?.timedOut === true) return { type: "report_due" };
+  return { type: "messages", messages: (result?.messages ?? []).map(checkMessage) };
+}
+
+export function parseCheckOutput(text) {
+  const lines = String(text).split("\n").filter((line) => {
+    const value = line.trim();
+    if (!value || value.startsWith('{"_keepalive"')) return false;
+    try { return JSON.parse(value)?._keepalive !== true; } catch { return true; }
+  });
+  if (lines.some((line) => line.includes("Wait timed out; no messages were consumed."))) return { type: "report_due" };
+  let parsed;
+  for (const candidate of [lines.join("\n"), lines.at(-1) ?? ""]) {
+    try { parsed = JSON.parse(candidate); break; } catch { parsed = undefined; }
+  }
+  if (parsed === undefined) throw new Error("check returned invalid JSON");
+  return normalizeCheckResult(parsed?.result ?? parsed);
+}
+
+export function renderDispatchSpec(template, values) {
+  return String(template).replace(/\{\{(\w+)\}\}/g, (whole, key) => (Object.hasOwn(values, key) ? String(values[key]) : whole));
+}
+
 function budgetEntries(files) {
   if (!Array.isArray(files)) {
     throw new TypeError("budget functions expect [{path, lines}]");
@@ -343,7 +431,8 @@ function helpText() {
 Subcommands:
 ${SUBCOMMANDS.map((command) => `  ${command}`).join("\n")}
 
-Implemented: budget, contract, routes default/show/menu/set.
+Implemented: budget, contract, preflight, start fix, next, exec, wait,
+routes default/show/menu/set.
 Everything else prints "not implemented" and exits with code 2.`;
 }
 
@@ -351,47 +440,81 @@ Everything else prints "not implemented" and exits with code 2.`;
 // Adapter layer. All orca/gh calls are collected here.
 // =====================================================================
 
+function runProcess(file, args, { input, env, timeoutMs = 60_000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+    const output = { stdout: "", stderr: "", code: null, signal: null, error: null };
+    // Grandchildren (e.g. git-remote-https) can keep the pipes open after a kill, so never wait on "close" alone.
+    const timer = timeoutMs > 0 ? setTimeout(() => { child.kill("SIGTERM"); output.error = new Error(`timed out after ${timeoutMs} ms`); finish(); }, timeoutMs) : null;
+    child.on("exit", (code, signal) => setTimeout(() => { output.code ??= code; output.signal ??= signal; finish(); }, 1000).unref());
+    const finish = () => {
+      if (timer) clearTimeout(timer);
+      resolve(output);
+    };
+    child.stdout.on("data", (chunk) => { output.stdout += chunk; });
+    child.stderr.on("data", (chunk) => { output.stderr += chunk; });
+    child.on("error", (error) => { output.error = error; finish(); });
+    child.on("close", (code, signal) => { output.code = code; output.signal = signal; finish(); });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+
+async function capture(file, args, options = {}) {
+  const invocation = `${file} ${args.join(" ")}`;
+  const run = await runProcess(file, args, {
+    input: options.input,
+    timeoutMs: options.timeout ?? 60_000,
+  });
+  if (run.error) throw new Error(`${invocation} failed: ${run.error.message}`);
+  if (run.code === 0) return run.stdout;
+  const detail = [run.stderr, run.stdout].filter(Boolean).join("\n").trim();
+  throw new Error(detail || `${invocation} failed (exit ${run.code})`);
+}
+
 export async function callOrca(command, args, options = {}) {
   const invocation = `orca ${command} ${args.join(" ")}`.trim();
-  let stdout = "";
-  let processError = null;
+  const run = await runProcess("orca", [command, ...args], {
+    input: options.input,
+    env: options.env,
+    timeoutMs: options.timeout ?? 30_000,
+  });
+  let response = null;
   try {
-    ({ stdout } = await execFile("orca", [command, ...args], {
-      timeout: options.timeout ?? 30_000,
-      maxBuffer: 4 * 1024 * 1024,
-    }));
-  } catch (error) {
-    processError = error;
-    if (typeof error.stdout === "string") stdout = error.stdout;
-  }
-
-  let response;
-  try {
-    response = JSON.parse(stdout);
+    response = JSON.parse(run.stdout);
   } catch {
-    throw new Error(
-      processError
-        ? `${invocation} failed: ${processError.message}`
-        : `${invocation} returned invalid JSON`,
-    );
+    response = null;
   }
-  if (response?.ok !== true) {
-    throw new Error(response?.error?.message ?? `${invocation} failed`);
-  }
-  if (processError) {
-    throw new Error(`${invocation} failed: ${processError.message}`);
-  }
-  return response.result;
+  if (run.error) throw new Error(`${invocation} failed: ${run.error.message}`);
+  if (response?.ok === true) return response.result;
+  const detail = [run.stderr, run.stdout].filter(Boolean).join("\n").trim();
+  const message = response?.error?.message || detail ||
+    `${invocation} failed (exit ${run.code})`;
+  const error = new Error(message);
+  error.code = response?.error?.code;
+  throw error;
 }
 
-async function callGh(command, args) {
-  throw new Error(`not implemented: gh ${command} ${JSON.stringify(args)}`);
+export async function callGh(args, options = {}) {
+  return capture("gh", args, options);
 }
 
-// Local file I/O needed by the skeleton commands. No external process calls.
+function callGit(args, options = {}) {
+  return capture("git", args, options);
+}
+
+// Local file I/O needed by the skeleton commands.
+
+function skillDir() {
+  return path.dirname(fileURLToPath(import.meta.url));
+}
 
 function repoRoot() {
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  return path.resolve(skillDir(), "../..");
+}
+
+async function gitRepoRoot() {
+  return (await callGit(["rev-parse", "--show-toplevel"])).trim();
 }
 
 function routesFilePath() {
@@ -432,6 +555,221 @@ export async function fetchRoutesCatalog(call = callOrca) {
     }),
   );
   return normalizeCatalog(installed, results.filter(Boolean));
+}
+
+async function viewIssue(flowId) {
+  return JSON.parse(await callGh(["issue", "view", String(flowId), "--json", "labels,body,title,url"]));
+}
+
+async function flowWorktree(flowId) {
+  const wanted = `branch refs/heads/flow-${flowId}`;
+  let worktree = null;
+  const text = await callGit(["worktree", "list", "--porcelain"]);
+  for (const line of text.split("\n")) {
+    if (line.startsWith("worktree ")) worktree = line.slice("worktree ".length);
+    if (line === wanted && worktree) return worktree;
+  }
+  return null;
+}
+
+async function collectSnapshot(flowId) {
+  const flow = flowFromIssue(flowId, await viewIssue(flowId));
+  const { routes } = await readAndParseRoutes();
+  const current = await callOrca("orchestration", ["run-current", "--json"]);
+  const run = current?.runId ? { id: current.runId } : null;
+  const tasks = run === null ? [] : flowTasks(flowId, await callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]));
+  return { flow, tickets: [], reviews: [], pr: null, lastEvent: null, routes, run, tasks };
+}
+
+async function execDispatch(flowId, action) {
+  const issue = await viewIssue(flowId);
+  const routes = (await readAndParseRoutes()).routes;
+  const route = action.route ?? routes.routes[action.stage];
+  if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
+  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
+  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", `${action.stage}.md`), "utf8"), {
+    FLOW_ID: flowId,
+    ISSUE_URL: issue.url,
+    REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
+    WORKTREE: worktree,
+    SKILL_PATH: path.join(process.env.HOME ?? "", ".agents", "skills", "diagnosing-bugs", "SKILL.md"),
+  });
+  const args = ["worker-start", "--run", runId, "--agent", route.agent, "--model", route.model];
+  if (route.effort !== undefined) args.push("--effort", route.effort);
+  args.push("--worktree", `path:${worktree}`, "--task-title", `flow-${flowId} ${action.stage} attempt=${action.attempt}`, "--spec-file", "-", "--json");
+  const receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
+  const parts = [route.agent, route.model];
+  if (route.effort !== undefined) parts.push(route.effort);
+  return { runId: receipt.runId, taskId: receipt.taskId, dispatchId: receipt.dispatchId, say: `本 Stage（${action.stage}）使用 ${parts.join(" / ")}` };
+}
+
+async function execSetStage(flowId, stage) {
+  const issue = await viewIssue(flowId);
+  const remove = (issue.labels ?? [])
+    .map((label) => label.name ?? label)
+    .filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
+  const args = ["issue", "edit", String(flowId), "--add-label", `stage:${stage}`];
+  if (remove.length > 0) args.push("--remove-label", remove.join(","));
+  await callGh(args);
+  return { stage };
+}
+
+async function executeAction(flowId, action) {
+  if (action?.type === "bind_run") {
+    const issue = await viewIssue(flowId);
+    const receipt = parseRunReceipt(await callOrca("orchestration", ["run-create", "--objective", `flow-${flowId}: ${issue.title}`, "--json"]));
+    return { runId: receipt.runId };
+  }
+  if (action?.type === "dispatch") return execDispatch(flowId, action);
+  if (action?.type === "set_stage") return execSetStage(flowId, action.stage);
+  if (action?.type === "reply") {
+    await callOrca("orchestration", ["reply", "--id", String(action.messageId), "--body-file", "-", "--json"], { input: String(action.text ?? "") });
+    return { messageId: action.messageId, replied: true };
+  }
+  throw new Error(`exec action not implemented: ${action?.type ?? "(missing type)"}`);
+}
+
+function flowIdArgument(value) {
+  const flowId = Number(value);
+  if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`invalid Flow ID: ${value ?? "(missing)"}`);
+  return flowId;
+}
+
+async function runNext(flowId) {
+  console.log(JSON.stringify(decideNext(await collectSnapshot(flowId))));
+}
+
+async function runExec(flowId, actionJson) {
+  try {
+    const action = JSON.parse(actionJson ?? "");
+    console.log(JSON.stringify(await executeAction(flowId, action)));
+  } catch (error) {
+    console.log(JSON.stringify({ error: error.message }));
+    process.exitCode = 1;
+  }
+}
+
+async function runWait(flowId) {
+  flowIdArgument(flowId);
+  const { routes } = await readAndParseRoutes();
+  const timeoutMs = Math.min(parseDurationMs(routes.reportInterval), WAIT_LIMIT_MS);
+  const run = await runProcess("orca", ["orchestration", "check", "--wait", "--timeout-ms", String(timeoutMs), "--json"], { timeoutMs: timeoutMs + 60_000 });
+  if (run.signal === "SIGINT" || run.code === 130) return console.log(JSON.stringify({ type: "interrupted" }));
+  if (run.code !== 0) throw new Error([run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`);
+  console.log(JSON.stringify(parseCheckOutput(run.stdout)));
+}
+
+const MATTPCCOCK_SKILLS = ["grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets", "diagnosing-bugs", "implement", "tdd", "code-review", "pr"];
+
+function preflightFailure(message, fix) {
+  return Object.assign(new Error(message), { fix });
+}
+
+async function assertSymlink(link, label) {
+  try {
+    const stats = await fs.lstat(link);
+    if (stats.isSymbolicLink()) {
+      await fs.stat(link);
+      return;
+    }
+  } catch { /* fall through */ }
+  throw preflightFailure(`${label} is not a valid symlink: ${link}`, "rerun install.sh from the orca-workflow repository");
+}
+
+async function upstreamWarning() {
+  try {
+    const pairs = (await fs.readFile(path.join(repoRoot(), "UPSTREAM"), "utf8"))
+      .split("\n").filter((line) => line.includes("="))
+      .map((line) => [line.slice(0, line.indexOf("=")).trim(), line.slice(line.indexOf("=") + 1).trim()]);
+    const upstream = Object.fromEntries(pairs);
+    const metadata = JSON.parse(await fs.readFile(path.join(process.env.HOME ?? "", ".claude", "plugins", "installed_plugins.json"), "utf8"));
+    const entry = metadata.plugins?.["mattpocock-skills@mattpocock"] ?? null;
+    const installed = Array.isArray(entry) ? entry[0] : entry;
+    const [version, sha] = [installed?.version ?? "unknown", installed?.gitCommitSha ?? "unknown"];
+    if (version !== upstream.version || sha !== upstream.gitCommitSha) return `mattpocock-skills ${version} (${sha}) differs from UPSTREAM ${upstream.version} (${upstream.gitCommitSha}); smoke-test before relying on it`;
+    return null;
+  } catch (error) {
+    return `cannot verify mattpocock-skills version: ${error.message}`;
+  }
+}
+
+async function preflight() {
+  try {
+    await callOrca("agent", ["installed", "--json"]);
+  } catch (error) { throw preflightFailure(`orca is unavailable or not running: ${error.message}`, "install/start Orca and retry"); }
+  try {
+    await capture("gh", ["auth", "status"], { timeout: 15_000 });
+  } catch (error) { throw preflightFailure(`gh auth status failed: ${error.message}`, "run: gh auth login"); }
+  const home = process.env.HOME ?? "";
+  await assertSymlink(path.join(home, ".claude", "skills", "flow"), "Claude flow skill");
+  for (const name of ["flow", ...MATTPCCOCK_SKILLS]) {
+    await assertSymlink(path.join(home, ".agents", "skills", name), `agent skill ${name}`);
+  }
+  let routes;
+  try { ({ routes } = await readAndParseRoutes()); }
+  catch (error) { throw preflightFailure(error.message, "fix the Route table, or recreate it from flowctl routes default"); }
+  const root = await gitRepoRoot();
+  try {
+    await callOrca("repo", ["show", "--repo", `path:${root}`, "--json"]);
+  } catch (error) {
+    if (error.code !== "repo_not_found" && !/repo_not_found/.test(error.message)) throw error;
+    await callOrca("repo", ["add", "--path", root, "--json"]);
+    console.log(`preflight: registered Orca repo ${root}`);
+  }
+  const labels = JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"]));
+  const existing = new Set(labels.map((label) => label.name));
+  for (const name of FLOW_LABELS) {
+    if (existing.has(name)) continue;
+    await callGh(["label", "create", name]);
+    console.log(`preflight: created label ${name}`);
+  }
+  const warning = await upstreamWarning();
+  if (warning) console.error(`warning: ${warning}`);
+  return { routes, root };
+}
+
+async function runPreflight() {
+  await preflight();
+  console.log("preflight: ok");
+}
+
+async function launchCoordinator(flowId, issueUrl, worktree, routes) {
+  const route = routes.routes.coordinator;
+  const dir = skillDir();
+  const flowctl = process.env.FLOW_ROUTES_FILE
+    ? `FLOW_ROUTES_FILE="${process.env.FLOW_ROUTES_FILE}" node "${dir}/flowctl.mjs"`
+    : `node "${dir}/flowctl.mjs"`;
+  const prompt = `You are the Coordinator for Flow #${flowId} (${issueUrl}).\nFirst read ${dir}/coordinator.md completely and follow it.\nRun flowctl as: ${flowctl}\n`;
+  const args = ["launch", "--agent", route.agent, "--model", route.model];
+  if (route.effort !== undefined) args.push("--effort", route.effort);
+  args.push("--surface", "terminal", "--worktree", `path:${worktree}`, "--prompt", prompt, "--json");
+  const env = { ...process.env };
+  delete env.ORCA_TERMINAL_HANDLE;
+  await callOrca("agent", args, { env, timeout: 120_000 });
+}
+
+async function runStart(kind, description) {
+  if (kind !== "fix" || !description) throw new Error('usage: start fix "<symptom>"');
+  const { routes, root } = await preflight();
+  const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
+  const issueUrl = (await callGh(["issue", "create", "--title", title, "--body", description, "--label", "flow:fix,flow:active,stage:diagnose"])).trim();
+  const flowId = Number(issueUrl.split("/").at(-1));
+  if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+  await callGit(["fetch", "origin", "main"], { timeout: 120_000 });
+  await callOrca("worktree", ["create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`, "--base-branch", "origin/main", "--issue", String(flowId), "--no-parent", "--json"], { timeout: 300_000 });
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  await launchCoordinator(flowId, issueUrl, worktree, routes);
+  const { text } = await readAndParseRoutes();
+  console.log(`Flow ID: ${flowId}`);
+  console.log(`Issue: ${issueUrl}`);
+  console.log(`Worktree: ${worktree}`);
+  console.log("Routes:");
+  process.stdout.write(text);
+  console.log("Coordinator 已在 Orca 标签页启动，本会话到此结束");
 }
 
 function lineCount(content) {
@@ -585,6 +923,31 @@ async function runCli() {
     return;
   }
 
+  if (command === "preflight") {
+    await runPreflight();
+    return;
+  }
+
+  if (command === "start") {
+    await runStart(process.argv[3], process.argv.slice(4).join(" "));
+    return;
+  }
+
+  if (command === "next") {
+    await runNext(flowIdArgument(process.argv[3]));
+    return;
+  }
+
+  if (command === "exec") {
+    await runExec(flowIdArgument(process.argv[3]), process.argv[4]);
+    return;
+  }
+
+  if (command === "wait") {
+    await runWait(process.argv[3]);
+    return;
+  }
+
   if (command === "contract") {
     await runContract();
     return;
@@ -601,6 +964,7 @@ const invokedDirectly =
 if (invokedDirectly) {
   runCli().catch((error) => {
     console.error(`flowctl: ${error.message}`);
+    if (error.fix) console.error(`fix: ${error.fix}`);
     process.exitCode = 1;
   });
 }

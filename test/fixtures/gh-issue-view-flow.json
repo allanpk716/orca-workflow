@@ -1,0 +1,10 @@
+{
+  "body": "greet.mjs --times 3 只打印 2 行，不带 --times 时什么都不打印",
+  "labels": [
+    { "id": "LA_kwDOa1234AAAAD1", "name": "flow:fix", "description": "", "color": "d73a4a" },
+    { "id": "LA_kwDOa1234AAAAD2", "name": "flow:active", "description": "", "color": "0e8a16" },
+    { "id": "LA_kwDOa1234AAAAD3", "name": "stage:diagnose", "description": "", "color": "fbca04" }
+  ],
+  "title": "greet.mjs --times 3 只打印 2 行，不带 --times 时什么都不打印",
+  "url": "https://github.com/allanpk716/orca-workflow-toy/issues/1"
+}

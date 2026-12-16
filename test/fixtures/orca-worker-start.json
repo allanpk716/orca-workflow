@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "result": {
+    "dispatchId": "ctx_f9ebdbb52484",
+    "taskId": "task_fa0c9c3d51db",
+    "runId": "run_6dec4d2e47b7",
+    "state": "ready",
+    "agent": "codex",
+    "model": "glm-5.3",
+    "effort": "low",
+    "mode": "terminal",
+    "terminal": "term_b36e3e7a-6d4e-4590-9723-48d01fc68875",
+    "workspace": "3a56e420-5419-47ee-a356-fa060d5474f1::/Volumes/Datas/orca/orca-workflow",
+    "next": "Orca wakes you when workers report; end your turn when you're done."
+  }
+}

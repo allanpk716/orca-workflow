@@ -5,15 +5,17 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow routes` is implemented. Every other command below must answer:
-"not implemented yet".
+Only `/flow routes` and `/flow fix` are implemented. Every other command below
+must answer: "not implemented yet".
 
 ## Commands
 
 - `/flow <description>` or `/flow #<issue>`: start a feature Flow.
   - Reply: "not implemented yet"
 - `/flow fix <symptom>`: start a fix Flow.
-  - Reply: "not implemented yet"
+  - Run `node <this skill directory>/flowctl.mjs start fix "<symptom>"`.
+  - Relay its output verbatim, then end this conversation turn. Do not wait
+    for orchestration messages and do not check any mailbox.
 - `/flow`: list Flows.
   - Reply: "not implemented yet"
 - `/flow routes`: change Route settings.

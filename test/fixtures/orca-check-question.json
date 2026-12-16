@@ -1,0 +1,1 @@
+{"ok":true,"result":{"messages":[{"id":"msg_9346eab8a42a","type":"question","from":"ctx_7481dcff614a","body":"任务要求我执行 /implement-spec-split 320 --auto-land --parallel 2，但该技能配置了 disable-model-invocation：Skill 工具直接拒绝，并明确指示不要用其他手段复刻其流程（保留给用户显式调用）。请问怎么处理。"}]}}

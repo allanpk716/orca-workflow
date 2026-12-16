@@ -1,0 +1,1 @@
+{"ok":true,"result":{"messages":[{"id":"msg_45df515eaf31","type":"worker_done","from":"term_b36e3e7a-6d4e-4590-9723-48d01fc68875","subject":"PROBE-DONE","body":"No-op contract probe completed. No files were modified or read. Nothing is left.","payload":{"taskId":"task_fa0c9c3d51db","dispatchId":"ctx_f9ebdbb52484","outcome":"succeeded"}}]}}

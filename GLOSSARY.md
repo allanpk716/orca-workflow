@@ -1,0 +1,50 @@
+# orca-workflow
+
+用户在任意 agent 会话里触发一次开发流程，流程按阶段自动推进，每个阶段跑在用户指定的 agent 和模型上；贵模型只花在讨论、审查等需要判断的地方。
+
+## Language
+
+**Flow**:
+一次从触发到合并的完整开发流程。分两种：功能 Flow（从讨论开始）和修复 Flow（从诊断开始）。
+_Avoid_: pipeline, 管线, wave, 波次
+
+**Flow issue**:
+Flow 启动时建的 GitHub issue，是 Flow 的锚点：功能 Flow 的规格写在它的正文里，修复 Flow 的诊断报告也写在这里；票是它的子 issue。
+
+**Flow ID**:
+Flow issue 的编号，一个 Flow 唯一且终身不变的标识。
+_Avoid_: 短名, run id
+
+**Ticket**:
+to-tickets 从规格拆出的一张实现票，是 Flow issue 的子 issue，可以带阻塞关系。
+_Avoid_: task, 任务
+
+**Progress report**:
+Coordinator 对整个 Flow 进度的汇报：有事件时立即发出，没有事件时按固定间隔发出。
+_Avoid_: heartbeat, 心跳
+
+**Stage**:
+Flow 里的一个阶段，例如讨论、实现、审查、诊断；每个 Stage 由一个 Worker 完成。
+_Avoid_: phase, step
+
+**Route**:
+某个 Stage 用哪个 agent、哪个模型、哪种思考强度的设定。
+_Avoid_: launcher profile, 档案, judgment model, worker model
+
+**Route table**:
+所有 Stage 的 Route 合在一起的、属于用户的设定。
+
+**Coordinator**:
+用便宜模型推进一个 Flow 的 agent：按 Route 派发下一 Stage、等它完成、转交结果、把要人决定的事交给用户。它不做判断。
+_Avoid_: orchestrator, 编排者, supervisor, 总控
+
+**Worker**:
+被 Coordinator 派去完成一个 Stage 的 agent 会话。
+_Avoid_: External worker, 子代理
+
+**Design session**:
+讨论 Stage 的 Worker：一个交互式会话，用户在其中实时参与 grill。
+
+**Gate**:
+Coordinator 停下来等用户决定的点，例如合并前确认、Worker 重试后仍失败、合并冲突解决不了。
+_Avoid_: 停车, park, 拍板

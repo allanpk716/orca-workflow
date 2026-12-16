@@ -21,3 +21,22 @@ Orca 1.4.310，gh 2.103.0。由 codex worker（glm-5.3）在本地玩具仓库�
 4. **旁观者不能用会消费消息的 `check`**，否则会把 Coordinator 的消息偷走。`/flow` 查看状态时只能用 `--peek`，或者只读 GitHub。
 5. **回执的字段名是 `result.runId` 和 `result.taskId`**，不是 `result.id`。这要写进 `flowctl` 适配层的契约测试。
 6. **Orca 没有 `repo rm`**，取消注册仓库要用 `orca project setup-delete`。这一点 v1 用不到，记在这里。
+
+## 补充实测：Coordinator 拉起方式与单命令阻塞上限（#2）
+
+Orca 1.4.310，codex-cli 0.177.4，Coordinator 为 codex / glm-5.3 / low。由 codex worker 在本地玩具仓库实测，主会话抽查了清理结果。原始报告：`~/.cache/codex-runs/orca-workflow-20261216-1434-probe/result.md`。
+
+| 题 | 结论 |
+|---|---|
+| E1 清掉 `ORCA_TERMINAL_HANDLE` 后拉起 Coordinator | 成立。`env -u ORCA_TERMINAL_HANDLE orca agent launch --agent codex --model glm-5.3 --effort low --surface terminal --worktree path:<wt> --prompt … --json` 拉起的标签页里执行 `run-create`，run 的 `coordinator_handle` 就是这个新标签页的终端（`run-show --full` 才显示该字段）。Worker 的 `worker_done` 只投到 `run:<id>` 邮箱，由 Coordinator 消费；对触发方终端用 `check --peek` 查看，前后都是空的。Coordinator 空闲时被注入 `You have 1 orchestration message. Run orca orchestration check --run <run> --terminal <handle>.`，并自动开始新一轮。不需要替代方案；`run-create` / `worker-start` 也支持显式 `--from <handle>`，可以兜底。 |
+| E2 codex 单条 shell 命令阻塞上限 | 30 分钟以内没有上限。`orca orchestration check --wait --timeout-ms` 分别取 300000、900000、1800000，实际都等满（300 s、900 s、1800 s），exit 都是 0。codex 0.177.4 的 `exec_command` 只有 `yield_time_ms`（250–30000 ms，表示等待输出多久），没有执行超时：超过这个时间，命令转到后台 PTY 继续跑。 |
+
+**`flowctl wait` 单次阻塞上限推荐值：1440000 ms（24 分钟）**。实测 30 分钟内没有被打断，留 20% 余量；默认汇报间隔是 30m，所以实际上限是 min(距下次汇报的时间, 24 分钟)。
+
+### 新发现的约束（实现 `flowctl wait` / start 时处理）
+
+1. **`check --wait` 超时也是 exit 0**，输出 `Wait timed out; no messages were consumed.`。区分「超时」和「收到事件」要看输出，不能看退出码。
+2. **`check --wait` 每 15 秒输出一行 `{"_keepalive":true,"_heartbeat":true,"elapsedMs":…,"deadlineMs":…}`**，解析时要先过滤掉这些行。
+3. **`agent launch --worktree path:<路径>` 要求该仓库已注册到 Orca**，否则报 `selector_not_found`。`flowctl start` 的预检要包括仓库注册（`orca repo add`）。
+4. Worker 结束约 2 分钟后会被自动释放（`autoReleaseAt`）。之后再执行 `worker-stop`，返回 `alreadySettled:true`，不算错误。
+5. `terminal send --enter` 不加 `--wait-submit` 时，回执只到 `input_accepted`，并警告没有观察到新一轮开始；实际上几秒后就正常开始了。

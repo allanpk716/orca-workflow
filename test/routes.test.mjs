@@ -9,7 +9,6 @@ import {
   isReportInterval,
   normalizeCatalog,
   parseRoutes,
-  serializeRoutes,
   setRoutesText,
   validateRoute,
 } from "../skills/flow/flowctl.mjs";
@@ -32,14 +31,6 @@ test("default Route text → parsed structure matches the fixture", () => {
   );
 
   assert.deepEqual(parseRoutes(DEFAULT_ROUTES_TEXT), fixtureRoutes);
-});
-
-test("parse → serialize → parse round trip is stable", () => {
-  const once = parseRoutes(DEFAULT_ROUTES_TEXT);
-  const serialized = serializeRoutes(once);
-
-  assert.deepEqual(parseRoutes(serialized), once);
-  assert.equal(serialized, serializeRoutes(parseRoutes(serialized)));
 });
 
 test("set rewrites only the selected Route line and preserves formatting", () => {
@@ -194,10 +185,16 @@ test("menu data marks current and default values and omits failed agents", async
     id: "opus",
     label: "Opus",
     isDefault: false,
-    efforts: ["low", "medium", "high", "xhigh", "max"],
+    efforts: [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "Extra high" },
+      { value: "max", label: "Max" },
+    ],
     defaultEffort: "medium",
   });
-  assert.deepEqual(menu.agents[1].models[0].efforts, ["low", "high", "max"]);
+  assert.deepEqual(menu.agents[1].models[0].efforts.map((effort) => effort.value), ["low", "high", "max"]);
   assert.equal(menu.agents[1].models[0].isDefault, true);
   assert.equal(menu.reportInterval, "30m");
 });

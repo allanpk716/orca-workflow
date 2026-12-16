@@ -51,5 +51,8 @@ test("within budget → ok", () => {
     { path: "skills/flow/dispatch.md", lines: 30 },
   ]);
 
-  assert.deepEqual(result, { ok: true, violations: [] });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.violations, []);
+  assert.equal(result.codeLines, 300 + 100 + 80);
+  assert.equal(result.skillMarkdownLines, 20 + 30);
 });

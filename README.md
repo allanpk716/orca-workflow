@@ -14,8 +14,11 @@ git config core.hooksPath .githooks
 ```
 
 `install.sh` is idempotent and creates user-level skill symlinks plus the
-default Route table. New clones must run the `git config` command above so the
-pre-commit hook runs the L0 tests and budget check.
+default Route table. `install.sh` and `uninstall.sh` are thin wrappers around
+`flowctl install` / `flowctl uninstall`. Uninstall keeps the Route table and
+removes only symlinks owned by this repository; there is no legacy cleanup
+mode. New clones must run the `git config` command above so the pre-commit
+hook runs the L0 tests and budget check.
 
 ## Flow commands
 

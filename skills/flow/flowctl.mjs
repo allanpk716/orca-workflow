@@ -506,7 +506,9 @@ async function execFinish(flowId) {
   const pr = await flowPullRequest(flowId);
   await callGh(["issue", "edit", String(flowId), "--add-label", "flow:ready", "--remove-label", "flow:active"]);
   console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出` }));
-  await callOrca("terminal", ["close", "--tab", "--json"]).catch(() => {});
+  // Without --terminal Orca closes the worktree's active tab, not the caller's.
+  const self = process.env.ORCA_TERMINAL_HANDLE;
+  if (self) await callOrca("terminal", ["close", "--terminal", self, "--tab", "--json"]).catch(() => {});
   return null;
 }
 

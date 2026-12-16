@@ -5,7 +5,7 @@ import { callGh, callOrca } from "../skills/flow/flowctl.mjs";
 
 test("gh issue view keeps the Flow snapshot fields", async () => {
   const issue = JSON.parse(
-    await callGh(["issue", "view", "1", "--json", "labels,body,title,url"]),
+    await callGh(["issue", "view", "1", "--json", "labels,body,title,url,comments"]),
   );
 
   assert.equal(typeof issue.title, "string");
@@ -17,6 +17,17 @@ test("gh issue view keeps the Flow snapshot fields", async () => {
     assert.equal(typeof label.name, "string");
     assert.ok(label.name.length > 0);
   }
+  assert.ok(Array.isArray(issue.comments));
+  for (const comment of issue.comments) {
+    assert.equal(typeof comment.body, "string");
+  }
+});
+
+test("gh pr list by Flow branch returns an array", async () => {
+  const prs = JSON.parse(
+    await callGh(["pr", "list", "--head", "flow-999999", "--state", "all", "--json", "number,url,state", "--limit", "1"]),
+  );
+  assert.ok(Array.isArray(prs));
 });
 
 test("orchestration run-list and task-list keep the Flow fields", async () => {

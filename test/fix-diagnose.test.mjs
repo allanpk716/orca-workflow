@@ -11,7 +11,9 @@ import {
   parseCheckOutput,
   parseRunReceipt,
   parseWorkerReceipt,
+  parseReviewMarkers,
   parseRoutes,
+  renderReviewMarker,
 } from "../skills/flow/flowctl.mjs";
 
 function text(name) {
@@ -25,15 +27,21 @@ function json(name) {
 function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "fix", status: "active", stage: "diagnose", diagnosis: false, ...flow },
-    tickets: [], reviews: [], pr: null, lastEvent: null,
+    tickets: [], reviews: [], commits: 0, pr: null, lastEvent: null,
     routes: parseRoutes(DEFAULT_ROUTES_TEXT),
     run: { id: "run_6dec4d2e47b7" }, tasks: [],
     ...overrides,
   };
 }
 
-test("fix Flow in stage:diagnose with no bound Run → bind_run", () => {
-  assert.deepEqual(decideNext(snapshot({ run: null })), { type: "bind_run" });
+function task(stage, status, result = null) {
+  return { id: `task_${stage}_${status}`, stage, attempt: 1, status, result };
+}
+
+test("any implemented fix-Flow Stage with no bound Run → bind_run", () => {
+  for (const stage of ["diagnose", "implement", "review", "pr"]) {
+    assert.deepEqual(decideNext(snapshot({ flow: { stage }, run: null })), { type: "bind_run" });
+  }
 });
 
 test("fix Flow in stage:diagnose with the diagnosis marker → set_stage implement", () => {
@@ -67,14 +75,159 @@ test("fix Flow in stage:diagnose with no tasks → dispatch diagnose attempt 1",
   });
 });
 
+test("stage:implement with no tasks → dispatch implement attempt 1", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "implement", diagnosis: true } })), {
+    type: "dispatch", stage: "implement", attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("stage:implement with an active implement task → wait", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "implement" }, tasks: [task("implement", "active")] })), { type: "wait" });
+});
+
+test("implement done with commits → set_stage review", () => {
+  const action = decideNext(snapshot({ flow: { stage: "implement" }, commits: 2, tasks: [task("implement", "done")] }));
+  assert.deepEqual(action, { type: "set_stage", stage: "review" });
+});
+
+test("implement done without commits → escalate", () => {
+  const action = decideNext(snapshot({ flow: { stage: "implement" }, commits: 0, tasks: [task("implement", "done")] }));
+  assert.equal(action.type, "escalate");
+  assert.match(action.message, /flow-7 上没有引用 #7 的提交/);
+});
+
+test("implement task failed → escalate with the raw task result", () => {
+  const action = decideNext(snapshot({ flow: { stage: "implement" }, tasks: [task("implement", "failed", "quota exceeded")] }));
+  assert.deepEqual(action, { type: "escalate", message: "quota exceeded" });
+});
+
+test("stage:review with no tasks → dispatch review attempt 1", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" } })), {
+    type: "dispatch", stage: "review", attempt: 1,
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+});
+
+test("stage:review with an active review task → wait", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("review", "active")] })), { type: "wait" });
+});
+
+test("review round=1 marker → set_stage pr", () => {
+  const action = decideNext(snapshot({
+    flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }], tasks: [task("review", "done")],
+  }));
+  assert.deepEqual(action, { type: "set_stage", stage: "pr" });
+});
+
+test("review done without a round=1 marker → escalate", () => {
+  const action = decideNext(snapshot({ flow: { stage: "review" }, reviews: [], tasks: [task("review", "done")] }));
+  assert.equal(action.type, "escalate");
+  assert.match(action.message, /没有 flow:review round=1 标记/);
+});
+
+test("review done with only a round=2 marker → escalate", () => {
+  const action = decideNext(snapshot({
+    flow: { stage: "review" }, reviews: [{ round: 2, findings: 1, tradeoff: false }], tasks: [task("review", "done")],
+  }));
+  assert.equal(action.type, "escalate");
+});
+
+test("review task failed → escalate with the raw task result", () => {
+  const action = decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("review", "failed", "review crashed")] }));
+  assert.deepEqual(action, { type: "escalate", message: "review crashed" });
+});
+
+test("stage:pr with no tasks → dispatch pr with the implement Route", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" } })), {
+    type: "dispatch", stage: "pr", attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("stage:pr with an active pr task and no PR → wait", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: null, tasks: [task("pr", "active")] })), { type: "wait" });
+});
+
+test("open or merged PR → finish", () => {
+  for (const state of ["OPEN", "MERGED"]) {
+    const action = decideNext(snapshot({
+      flow: { stage: "pr" }, pr: { number: 9, url: "https://github.com/allanpk716/orca-workflow/pull/9", state },
+    }));
+    assert.deepEqual(action, { type: "finish" });
+  }
+});
+
+test("pr done without a PR → escalate", () => {
+  const action = decideNext(snapshot({ flow: { stage: "pr" }, pr: null, tasks: [task("pr", "done")] }));
+  assert.equal(action.type, "escalate");
+  assert.match(action.message, /没有找到 Flow PR/);
+});
+
+test("pr done with a closed PR → escalate", () => {
+  const action = decideNext(snapshot({
+    flow: { stage: "pr" }, pr: { number: 9, url: "https://example.com", state: "CLOSED" }, tasks: [task("pr", "done")],
+  }));
+  assert.equal(action.type, "escalate");
+});
+
+test("pr task failed → escalate with the raw task result", () => {
+  const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed", "push rejected")] }));
+  assert.deepEqual(action, { type: "escalate", message: "push rejected" });
+});
+
+test("active tasks from another Stage do not affect the current Stage", () => {
+  const reviewBlocked = decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("diagnose", "active"), task("implement", "done")] }));
+  assert.equal(reviewBlocked.type, "dispatch");
+  const advanced = decideNext(snapshot({
+    flow: { stage: "implement" }, commits: 1, tasks: [task("review", "active"), task("implement", "done")],
+  }));
+  assert.deepEqual(advanced, { type: "set_stage", stage: "review" });
+});
+
+test("failed task without a result → escalate with the default message", () => {
+  const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed")] }));
+  assert.deepEqual(action, { type: "escalate", message: "PR Worker 任务失败" });
+});
+
 test("stopped Flow → exit", () => {
   const action = decideNext(snapshot({ flow: { status: "stopped" } }));
   assert.deepEqual(action, { type: "exit", reason: "Flow #7 is stopped" });
 });
 
-test("stage:implement → escalate not implemented", () => {
-  const action = decideNext(snapshot({ flow: { stage: "implement", diagnosis: true } }));
-  assert.deepEqual(action, { type: "escalate", message: "stage:implement 尚未实现（见 #6/#8）" });
+test("ready Flow after finish → exit", () => {
+  const action = decideNext(snapshot({ flow: { status: "ready" } }));
+  assert.deepEqual(action, { type: "exit", reason: "Flow #7 is ready" });
+});
+
+test("unknown Stage → escalate not implemented", () => {
+  const action = decideNext(snapshot({ flow: { stage: "design" } }));
+  assert.deepEqual(action, { type: "escalate", message: "stage:design 尚未实现（见 #6/#8）" });
+});
+
+test("review markers render and parse back", () => {
+  assert.equal(renderReviewMarker({ round: 1, findings: 3, tradeoff: true }), "<!-- flow:review round=1 findings=3 tradeoff=yes -->");
+  assert.equal(renderReviewMarker({ round: 2, findings: 0, tradeoff: false }), "<!-- flow:review round=2 findings=0 tradeoff=no -->");
+  assert.deepEqual(parseReviewMarkers([
+    { body: "Findings:\n<!-- flow:review round=1 findings=3 tradeoff=yes -->\n- x" },
+    { body: renderReviewMarker({ round: 2, findings: 0, tradeoff: false }) },
+  ]), [{ round: 1, findings: 3, tradeoff: true }, { round: 2, findings: 0, tradeoff: false }]);
+});
+
+test("comments without review markers are ignored", () => {
+  assert.deepEqual(parseReviewMarkers([{ body: "LGTM" }, { body: "" }, {}]), []);
+  assert.deepEqual(parseReviewMarkers([]), []);
+  assert.deepEqual(parseReviewMarkers(undefined), []);
+});
+
+test("malformed review markers are ignored", () => {
+  const bodies = [
+    "<!-- flow:review round=1 findings=2 tradeoff=maybe -->",
+    "<!-- flow:review round=x findings=2 tradeoff=yes -->",
+    "<!-- flow:review round=1 findings=2 -->",
+    "<!-- flow:review -->",
+  ];
+  assert.deepEqual(parseReviewMarkers(bodies.map((body) => ({ body }))), []);
 });
 
 test("gh issue view JSON → Flow snapshot fields", () => {

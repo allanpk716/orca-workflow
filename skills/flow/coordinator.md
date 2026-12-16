@@ -11,6 +11,8 @@ Loop:
    - `exit` → tell the user the reason and stop.
    - `escalate` → show `message` verbatim, then stop and wait for user
      instructions; if the user says continue, restart the loop.
+   - `finish` → run `flowctl exec <ID> '<action JSON verbatim>'`; it prints
+     the result and closes this tab itself, so do nothing afterwards.
    - any other action → run `flowctl exec <ID> '<action JSON verbatim>'`.
      Never rewrite the action JSON. Print `say` verbatim when present. If the
      output is an `error`, show it verbatim and stop for user instructions.

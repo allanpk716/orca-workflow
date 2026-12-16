@@ -165,6 +165,11 @@ export const FLOW_LABELS = [
 
 export const WAIT_LIMIT_MS = 1_440_000;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
+const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/;
+const FIX_STAGES = new Set(["diagnose", "implement", "review", "pr"]);
+const STAGE_FAILURES = {
+  diagnose: "诊断 Worker 任务失败", implement: "实现 Worker 任务失败", review: "审查 Worker 任务失败", pr: "PR Worker 任务失败",
+};
 
 const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
 const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
@@ -198,19 +203,58 @@ export function flowTasks(flowId, taskResult) {
     });
 }
 
+export function renderReviewMarker({ round, findings, tradeoff }) {
+  return `<!-- flow:review round=${round} findings=${findings} tradeoff=${tradeoff ? "yes" : "no"} -->`;
+}
+
+export function parseReviewMarkers(comments) {
+  return (comments ?? []).flatMap((comment) => {
+    const match = REVIEW_MARKER_RE.exec(String(comment?.body ?? ""));
+    return match ? [{ round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes" }] : [];
+  });
+}
+
 export function decideNext(snapshot) {
   const flow = snapshot.flow;
   if (flow.status !== "active") return { type: "exit", reason: `Flow #${flow.id} is ${flow.status ?? "not labeled active"}` };
-  if (flow.kind === "fix" && flow.stage === "diagnose") {
-    if (snapshot.run === null) return { type: "bind_run" };
-    if (flow.diagnosis) return { type: "set_stage", stage: "implement" };
-    if (snapshot.tasks.some((task) => task.status === "active")) return { type: "wait" };
-    const last = snapshot.tasks.at(-1) ?? null;
-    if (last?.status === "done") return { type: "escalate", message: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记` };
-    if (last?.status === "failed") return { type: "escalate", message: last.result ?? "诊断 Worker 任务失败" };
-    return { type: "dispatch", stage: "diagnose", route: snapshot.routes.routes.diagnose, attempt: 1 };
+  if (flow.kind !== "fix" || !FIX_STAGES.has(flow.stage)) {
+    return { type: "escalate", message: `stage:${flow.stage ?? "?"} 尚未实现（见 #6/#8）` };
   }
-  return { type: "escalate", message: `stage:${flow.stage ?? "?"} 尚未实现（见 #6/#8）` };
+  if (snapshot.run === null) return { type: "bind_run" };
+  const tasks = (snapshot.tasks ?? []).filter((task) => task.stage === flow.stage);
+  const active = tasks.some((task) => task.status === "active");
+  const last = tasks.at(-1) ?? null;
+  const dispatch = (route) => ({ type: "dispatch", stage: flow.stage, attempt: 1, route: route ?? snapshot.routes.routes[flow.stage] });
+  const failed = () => ({ type: "escalate", message: last?.result ?? STAGE_FAILURES[flow.stage] });
+
+  if (flow.stage === "diagnose") {
+    if (flow.diagnosis) return { type: "set_stage", stage: "implement" };
+    if (active) return { type: "wait" };
+    if (last?.status === "done") return { type: "escalate", message: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记` };
+    if (last?.status === "failed") return failed();
+    return dispatch();
+  }
+  if (flow.stage === "implement") {
+    if (active) return { type: "wait" };
+    if (last?.status === "failed") return failed();
+    if (last?.status === "done") {
+      if ((snapshot.commits ?? 0) > 0) return { type: "set_stage", stage: "review" };
+      return { type: "escalate", message: `实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${flow.id} 的提交` };
+    }
+    return dispatch();
+  }
+  if (flow.stage === "review") {
+    if (active) return { type: "wait" };
+    if ((snapshot.reviews ?? []).some((review) => review.round === 1)) return { type: "set_stage", stage: "pr" };
+    if (last?.status === "failed") return failed();
+    if (last?.status === "done") return { type: "escalate", message: "审查 Worker 已结束，但评论里没有 flow:review round=1 标记" };
+    return dispatch();
+  }
+  if (snapshot.pr !== null && ["OPEN", "MERGED"].includes(snapshot.pr?.state)) return { type: "finish" };
+  if (active) return { type: "wait" };
+  if (last?.status === "failed") return failed();
+  if (last?.status === "done") return { type: "escalate", message: "PR Worker 已结束，但没有找到 Flow PR" };
+  return dispatch(snapshot.routes.routes.implement);
 }
 
 export function parseRunReceipt(result) {
@@ -382,7 +426,7 @@ export async function fetchRoutesCatalog(call = callOrca) {
 }
 
 async function viewIssue(flowId) {
-  return JSON.parse(await callGh(["issue", "view", String(flowId), "--json", "labels,body,title,url"]));
+  return JSON.parse(await callGh(["issue", "view", String(flowId), "--json", "labels,body,title,url,comments"]));
 }
 
 async function flowWorktree(flowId) {
@@ -397,12 +441,31 @@ async function flowWorktree(flowId) {
 }
 
 async function collectSnapshot(flowId) {
-  const flow = flowFromIssue(flowId, await viewIssue(flowId));
+  const issue = await viewIssue(flowId);
+  const flow = flowFromIssue(flowId, issue);
   const { routes } = await readAndParseRoutes();
   const current = await callOrca("orchestration", ["run-current", "--json"]);
   const run = current?.runId ? { id: current.runId } : null;
   const tasks = run === null ? [] : flowTasks(flowId, await callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]));
-  return { flow, tickets: [], reviews: [], pr: null, lastEvent: null, routes, run, tasks };
+  return {
+    flow, tickets: [], reviews: parseReviewMarkers(issue.comments), commits: await countFlowCommits(flowId),
+    pr: await flowPullRequest(flowId), lastEvent: null, routes, run, tasks,
+  };
+}
+
+async function countFlowCommits(flowId) {
+  const text = await callGit([
+    "log", `origin/main..refs/heads/flow-${flowId}`, "--format=%H", "-E", "--grep", `#${flowId}([^0-9]|$)`,
+  ]).catch((error) => {
+    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
+    return "";
+  });
+  return text.split("\n").filter(Boolean).length;
+}
+
+async function flowPullRequest(flowId) {
+  const prs = JSON.parse(await callGh(["pr", "list", "--head", `flow-${flowId}`, "--state", "all", "--json", "number,url,state", "--limit", "1"]));
+  return prs[0] ?? null;
 }
 
 async function execDispatch(flowId, action) {
@@ -419,7 +482,7 @@ async function execDispatch(flowId, action) {
     ISSUE_URL: issue.url,
     REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
     WORKTREE: worktree,
-    SKILL_PATH: path.join(process.env.HOME ?? "", ".agents", "skills", "diagnosing-bugs", "SKILL.md"),
+    SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
   });
   const args = ["worker-start", "--run", runId, "--agent", route.agent, "--model", route.model];
   if (route.effort !== undefined) args.push("--effort", route.effort);
@@ -439,6 +502,14 @@ async function execSetStage(flowId, stage) {
   return { stage };
 }
 
+async function execFinish(flowId) {
+  const pr = await flowPullRequest(flowId);
+  await callGh(["issue", "edit", String(flowId), "--add-label", "flow:ready", "--remove-label", "flow:active"]);
+  console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出` }));
+  await callOrca("terminal", ["close", "--tab", "--json"]).catch(() => {});
+  return null;
+}
+
 async function executeAction(flowId, action) {
   if (action?.type === "bind_run") {
     const issue = await viewIssue(flowId);
@@ -447,6 +518,7 @@ async function executeAction(flowId, action) {
   }
   if (action?.type === "dispatch") return execDispatch(flowId, action);
   if (action?.type === "set_stage") return execSetStage(flowId, action.stage);
+  if (action?.type === "finish") return execFinish(flowId);
   if (action?.type === "reply") {
     await callOrca("orchestration", ["reply", "--id", String(action.messageId), "--body-file", "-", "--json"], { input: String(action.text ?? "") });
     return { messageId: action.messageId, replied: true };
@@ -467,7 +539,8 @@ async function runNext(flowId) {
 async function runExec(flowId, actionJson) {
   try {
     const action = JSON.parse(actionJson ?? "");
-    console.log(JSON.stringify(await executeAction(flowId, action)));
+    const result = await executeAction(flowId, action);
+    if (result !== null) console.log(JSON.stringify(result));
   } catch (error) {
     console.log(JSON.stringify({ error: error.message }));
     process.exitCode = 1;

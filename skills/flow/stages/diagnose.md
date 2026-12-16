@@ -5,7 +5,7 @@ your working directory, the Flow worktree {{WORKTREE}}; do not switch branches.
 
 Use the diagnosing-bugs skill. First read its instructions:
 
-{{SKILL_PATH}}
+{{SKILLS_DIR}}/diagnosing-bugs/SKILL.md
 
 Input: the body and comments of {{ISSUE_URL}}.
 

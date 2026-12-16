@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+node --test test/
+node skills/flow/flowctl.mjs budget

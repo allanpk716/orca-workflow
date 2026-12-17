@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateBudget } from "../skills/flow/flowctl.mjs";
+import { calculateBudget, collectBudgetFiles } from "./budget.mjs";
 
 test("code exceeds 1500 lines → violation", () => {
   const result = calculateBudget([
@@ -55,4 +55,9 @@ test("within budget → ok", () => {
   assert.deepEqual(result.violations, []);
   assert.equal(result.codeLines, 300 + 100 + 80);
   assert.equal(result.skillMarkdownLines, 20 + 30);
+});
+
+test("real repository stays within budget", async () => {
+  const result = calculateBudget(await collectBudgetFiles());
+  assert.equal(result.ok, true, `budget violations: ${result.violations.join("; ")}`);
 });

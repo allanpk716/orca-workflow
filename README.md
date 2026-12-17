@@ -38,7 +38,7 @@ into `PATH`.
 ## Maintenance
 
 Run `node --test test/` for L0 tests and
-`node skills/flow/flowctl.mjs budget` for the budget check. Hard limits:
+`node test/budget.mjs` for the budget check. Hard limits:
 
 - Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 1500
   lines total.

@@ -16,11 +16,6 @@ implement = codex / glm-5.3 / high
 report_interval = 30m
 `;
 
-export const CODE_LIMIT = 1500;
-export const SKILL_MD_LIMIT = 150;
-export const SKILL_MARKDOWN_LIMIT = 600;
-
-const CODE_FILES = new Set(["skills/flow/flowctl.mjs", "install.sh", "uninstall.sh"]);
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
 export const MATTPCCOCK_SKILLS = [
   "grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets", "diagnosing-bugs",
@@ -28,19 +23,6 @@ export const MATTPCCOCK_SKILLS = [
 ];
 const ROUTE_KEYS = new Set([...ROUTE_STAGES, "report_interval"]);
 const REPORT_INTERVAL = /^[1-9][0-9]*(?:s|m|h)$/;
-function normalizeRepoPath(value) {
-  return String(value).replaceAll("\\", "/").replace(/^\.\//, "");
-}
-function isCodeFile(value) {
-  return CODE_FILES.has(normalizeRepoPath(value));
-}
-function isSkillMarkdown(value) {
-  const filePath = normalizeRepoPath(value);
-  return filePath.startsWith("skills/") && filePath.endsWith(".md");
-}
-function isSkillMd(value) {
-  return /(^|\/)SKILL\.md$/.test(normalizeRepoPath(value));
-}
 function routeEntries(text) {
   if (typeof text !== "string") throw new TypeError("parseRoutes expects route table text");
   const entries = [];
@@ -510,26 +492,6 @@ export function renderDispatchSpec(template, values) {
   return String(template).replace(/\{\{(\w+)\}\}/g, (whole, key) => (Object.hasOwn(values, key) ? String(values[key]) : whole));
 }
 
-export function calculateBudget(files) {
-  const entries = files.map((entry) => ({ path: normalizeRepoPath(entry.path), lines: entry.lines }));
-  const code = entries.filter((entry) => isCodeFile(entry.path));
-  const skillMarkdown = entries.filter((entry) => isSkillMarkdown(entry.path));
-  const skillMd = skillMarkdown.filter((entry) => isSkillMd(entry.path));
-  const total = (list) => list.reduce((sum, entry) => sum + entry.lines, 0);
-  const violations = [];
-  if (total(code) > CODE_LIMIT) {
-    violations.push(`code budget exceeded: ${total(code)} lines > ${CODE_LIMIT} (${code.map((entry) => entry.path).join(", ")})`);
-  }
-  for (const entry of skillMd) {
-    if (entry.lines > SKILL_MD_LIMIT) violations.push(`SKILL.md exceeds ${SKILL_MD_LIMIT} lines: ${entry.path} (${entry.lines} lines)`);
-  }
-  if (total(skillMarkdown) > SKILL_MARKDOWN_LIMIT) {
-    const paths = skillMarkdown.map((entry) => entry.path).join(", ");
-    violations.push(`skill markdown total exceeds ${SKILL_MARKDOWN_LIMIT} lines: ${total(skillMarkdown)} lines (${paths})`);
-  }
-  return { code, skillMarkdown, skillMd, codeLines: total(code), skillMarkdownLines: total(skillMarkdown), ok: violations.length === 0, violations };
-}
-
 // Adapter layer. All orca/gh calls are collected here.
 
 function runProcess(file, args, { input, env, timeoutMs = 60_000 } = {}) {
@@ -660,20 +622,19 @@ async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
   const sessions = await liveDesignSessions(flow, issue.comments, flowId);
-  const [{ routes }, current, tickets, commits, commitRefs, fixRounds, pr] = await Promise.all([
+  const [{ routes }, current, tickets, log, pr] = await Promise.all([
     readAndParseRoutes(),
     callOrca("orchestration", ["run-current", "--json"]),
     flow.kind === "feature" ? fetchFlowTickets(flowId) : [],
-    countFlowCommits(flowId),
-    flow.kind === "feature" && flow.stage === "implement" ? flowCommitRefs(flowId) : [],
-    flow.stage === "review" ? reviewFixRounds(flowId) : [],
+    flowLog(flowId),
     flowPullRequest(flowId),
   ]);
   const run = current?.runId ? { id: current.runId } : null;
   const pendingGate = run === null ? null : firstPendingGate(await callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--json"]));
   const tasks = run === null ? [] : flowTasks(flowId, await callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]));
   return {
-    flow, tickets, reviews: parseReviewMarkers(issue.comments), commits, commitRefs, fixRounds, pr,
+    flow, tickets, reviews: parseReviewMarkers(issue.comments),
+    commits: countFlowCommits(log, flowId), commitRefs: flowCommitRefs(log), fixRounds: reviewFixRounds(log), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined), pendingGate,
     designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
     designSessions: sessions, lastEvent: null, routes, run, tasks,
@@ -695,35 +656,24 @@ async function fetchFlowTickets(flowId) {
   return ticketsFromGraphql(JSON.parse(await callGh(["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", `number=${flowId}`, "-f", `query=${query}`])));
 }
 
-async function flowCommitRefs(flowId) {
-  const text = await callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%B"]).catch((error) => {
+async function flowLog(flowId) {
+  return callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
     if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
     return "";
   });
-  return [...new Set([...text.matchAll(/#(\d+)/g)].map((match) => Number(match[1])))];
 }
 
-async function reviewFixRounds(flowId) {
-  const text = await callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%B"]).catch((error) => {
-    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
-    return "";
-  });
-  return [...new Set([...text.matchAll(/review-fix round=(\d+)/g)].map((match) => Number(match[1])))];
+function logNumbers(text, pattern) {
+  return [...new Set([...text.matchAll(pattern)].map((match) => Number(match[1])))];
 }
+
+function flowCommitRefs(log) { return logNumbers(log, /#(\d+)/g); }
+function reviewFixRounds(log) { return logNumbers(log, /review-fix round=(\d+)/g); }
+function countFlowCommits(log, flowId) { return log.split("\0").filter((body) => new RegExp(`#${flowId}([^0-9]|$)`).test(body)).length; }
 
 function firstPendingGate(result) {
   const gate = (result?.gates ?? result ?? [])[0];
   return gate?.id ? { id: gate.id } : null;
-}
-
-async function countFlowCommits(flowId) {
-  const text = await callGit([
-    "log", `origin/main..refs/heads/flow-${flowId}`, "--format=%H", "-E", "--grep", `#${flowId}([^0-9]|$)`,
-  ]).catch((error) => {
-    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
-    return "";
-  });
-  return text.split("\n").filter(Boolean).length;
 }
 
 async function flowPullRequest(flowId, gh = callGh) {
@@ -751,18 +701,12 @@ async function flowCoordinatorHandles(flowId, runList, worktree, orca) {
   return liveCoordinatorHandles(shows, terminals);
 }
 
-async function createWorktreeFromBranch(flowId, root, orca = callOrca) {
+async function createWorktree(flowId, root, { fromMain = false, orca = callOrca, git = callGit } = {}) {
+  if (fromMain) await git(["fetch", "origin", "main"], { timeout: 120_000 });
   await orca("worktree", [
     "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
-    "--base-branch", `flow-${flowId}`, "--no-parent", "--json",
-  ], { timeout: 300_000 });
-}
-
-async function createWorktreeFromMain(flowId, root, { orca = callOrca, git = callGit } = {}) {
-  await git(["fetch", "origin", "main"], { timeout: 120_000 });
-  await orca("worktree", [
-    "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
-    "--base-branch", "origin/main", "--issue", String(flowId), "--no-parent", "--json",
+    "--base-branch", fromMain ? "origin/main" : `flow-${flowId}`,
+    ...(fromMain ? ["--issue", String(flowId)] : []), "--no-parent", "--json",
   ], { timeout: 300_000 });
 }
 
@@ -875,12 +819,12 @@ export async function resumeFlow(flowId, {
   if (plan.refuse) throw new Error(plan.refuse);
 
   if (plan.worktree === "branch") {
-    await createWorktreeFromBranch(flowId, root, orca);
+    await createWorktree(flowId, root, { orca });
   } else if (plan.worktree === "remote") {
     await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
-    await createWorktreeFromBranch(flowId, root, orca);
+    await createWorktree(flowId, root, { orca });
   } else if (plan.worktree === "main") {
-    await createWorktreeFromMain(flowId, root, { orca, git });
+    await createWorktree(flowId, root, { fromMain: true, orca, git });
   }
   const nextWorktree = await flowWorktree(flowId, git);
   if (nextWorktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
@@ -1051,21 +995,7 @@ function flowIdArgument(value) {
   return flowId;
 }
 
-async function runNext(flowId) {
-  console.log(JSON.stringify(decideNext(await collectSnapshot(flowId))));
-}
-
-async function runStatus() {
-  for (const line of await collectStatus()) console.log(line);
-}
-
-async function runStop(flowId) {
-  for (const line of await stopFlows(flowId)) console.log(line);
-}
-
-async function runResume(flowId) {
-  for (const line of await resumeFlow(flowId)) console.log(line);
-}
+async function printLines(lines) { for (const line of await lines) console.log(line); }
 
 async function runExec(flowId, actionJson) {
   try {
@@ -1255,7 +1185,7 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
 const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> [--kind feature|fix]';
 
 async function finishStart(flowId, issueUrl, kind, { routes, root, text }) {
-  await createWorktreeFromMain(flowId, root);
+  await createWorktree(flowId, root, { fromMain: true });
   const worktree = await flowWorktree(flowId);
   if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
   await launchCoordinator(flowId, issueUrl, worktree, routes);
@@ -1294,45 +1224,6 @@ async function runStart(kind, args = []) {
   const flowId = Number(issueUrl.split("/").at(-1));
   if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
   return finishStart(flowId, issueUrl, kind, prepared);
-}
-
-function lineCount(content) {
-  return content.split("\n").length - 1;
-}
-
-async function collectBudgetFiles(root = repoRoot()) {
-  const files = [];
-
-  async function walk(directory) {
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
-      const filePath = path.join(directory, entry.name);
-      const relative = normalizeRepoPath(path.relative(root, filePath));
-      if (entry.isDirectory()) await walk(filePath);
-      else if (entry.isFile() && (isCodeFile(relative) || isSkillMarkdown(relative))) {
-        files.push({ path: relative, lines: lineCount(await fs.readFile(filePath, "utf8")) });
-      }
-    }
-  }
-
-  await walk(root);
-  files.sort((left, right) => left.path.localeCompare(right.path));
-  return files;
-}
-
-async function printBudget() {
-  const result = calculateBudget(await collectBudgetFiles());
-  console.log(`code: ${result.codeLines}/${CODE_LIMIT} lines`);
-  for (const entry of result.code) console.log(`  ${entry.path}: ${entry.lines}`);
-  console.log(`skill markdown: ${result.skillMarkdownLines}/${SKILL_MARKDOWN_LIMIT} lines`);
-  for (const entry of result.skillMarkdown) console.log(`  ${entry.path}: ${entry.lines}`);
-  for (const entry of result.skillMd) console.log(`SKILL.md ${entry.path}: ${entry.lines}/${SKILL_MD_LIMIT} lines`);
-  if (!result.ok) {
-    for (const violation of result.violations) console.error(violation);
-    process.exitCode = 1;
-    return;
-  }
-  console.log("budget: ok");
 }
 
 async function runRoutes(command, args = []) {
@@ -1380,16 +1271,15 @@ async function runRoutes(command, args = []) {
 async function runCli() {
   const [command, first, ...rest] = process.argv.slice(2);
   const commands = {
-    budget: printBudget,
     routes: () => runRoutes(first, rest),
     preflight: runPreflight,
     install: () => runInstall(process.argv.slice(3)),
     uninstall: () => runUninstall(process.argv.slice(3)),
     start: () => runStart(first, rest),
-    next: () => runNext(flowIdArgument(first)),
-    status: runStatus,
-    stop: () => runStop(first === undefined ? null : flowIdArgument(first)),
-    resume: () => runResume(flowIdArgument(first)),
+    next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
+    status: () => printLines(collectStatus()),
+    stop: () => printLines(stopFlows(first === undefined ? null : flowIdArgument(first))),
+    resume: () => printLines(resumeFlow(flowIdArgument(first))),
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
   };

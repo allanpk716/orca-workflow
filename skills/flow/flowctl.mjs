@@ -223,6 +223,32 @@ export function workersToStop(workerList, worktree) {
     String(worker.workspace ?? "").endsWith(`::${worktree}`));
 }
 
+export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch }) {
+  if (flow?.kind === null) return { refuse: `Flow #${flow.id} 不是 Flow issue` };
+  if (flow?.status === "done") return { refuse: `Flow #${flow.id} 已完成，不能恢复` };
+  if (flow?.status === "ready") {
+    const state = String(pr?.state ?? "").toUpperCase();
+    if (state !== "CLOSED") {
+      return { refuse: pr === null
+        ? `Flow #${flow.id} 未找到 PR，不能恢复`
+        : `Flow #${flow.id} PR 待合并/已合并，不需要恢复：${pr.url ?? "PR URL 未找到"}` };
+    }
+  }
+  if (flow?.status !== "active" && flow?.status !== "stopped" && flow?.status !== "ready") {
+    return { refuse: `Flow #${flow.id} 是 ${flow?.status ?? "未知状态"}，不能恢复` };
+  }
+  if ((coordinatorHandles ?? []).length > 0) {
+    return { refuse: `Flow #${flow.id} Coordinator 仍在线（handle ${coordinatorHandles.join("、")}），不能同时起第二个` };
+  }
+  const remove = flow.status === "stopped" ? ["flow:stopped"] : flow.status === "ready" ? ["flow:ready"] : [];
+  const plan = { labels: { add: ["flow:active"], remove }, worktree: "main" };
+  if (worktree !== null && worktree !== undefined) plan.worktree = "keep";
+  else if (branch === "local") plan.worktree = "branch";
+  else if (branch === "remote") plan.worktree = "remote";
+  else plan.warning = `flow-${flow.id} 分支已不存在，从 main 重建；之前的提交不在新分支上`;
+  return plan;
+}
+
 export function classifyFlow(flow, info = {}) {
   if (flow.status === "active") {
     return { status: "active", description: info.coordinatorOnline ? "Coordinator 在线" : `已中断 → /flow resume ${flow.id}` };
@@ -483,6 +509,16 @@ async function flowWorktree(flowId, git = callGit) {
   return null;
 }
 
+async function flowBranchLocation(flowId, git = callGit) {
+  try {
+    await git(["show-ref", "--verify", "--quiet", `refs/heads/flow-${flowId}`]);
+    return "local";
+  } catch { /* A missing local branch is not an error; check the remote next. */
+  }
+  const remote = await git(["ls-remote", "--heads", "origin", `flow-${flowId}`]);
+  return String(remote).trim() === "" ? null : "remote";
+}
+
 async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
@@ -529,6 +565,21 @@ async function flowCoordinatorHandles(flowId, runList, worktree, orca) {
   if (handles.length === 0) return [];
   const terminals = await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]);
   return liveCoordinatorHandles(shows, terminals);
+}
+
+async function createWorktreeFromBranch(flowId, root, orca = callOrca) {
+  await orca("worktree", [
+    "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
+    "--base-branch", `flow-${flowId}`, "--no-parent", "--json",
+  ], { timeout: 300_000 });
+}
+
+async function createWorktreeFromMain(flowId, root, { orca = callOrca, git = callGit } = {}) {
+  await git(["fetch", "origin", "main"], { timeout: 120_000 });
+  await orca("worktree", [
+    "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
+    "--base-branch", "origin/main", "--issue", String(flowId), "--no-parent", "--json",
+  ], { timeout: 300_000 });
 }
 
 async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
@@ -597,6 +648,15 @@ async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } 
   // Close the Coordinator first so it cannot react to its Workers being stopped.
   const handles = await flowCoordinatorHandles(flowId, runList, worktree, orca);
   for (const handle of handles) await orca("terminal", ["close", "--terminal", handle, "--tab", "--json"]);
+  const workers = await stopFlowWorkers(flowId, runList, worktree, orca);
+  const remove = ["flow:active", "flow:ready"].filter((label) => (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label));
+  const args = ["issue", "edit", String(flowId), "--add-label", "flow:stopped"];
+  if (remove.length > 0) args.push("--remove-label", remove.join(","));
+  await gh(args);
+  return `Flow #${flowId} 已停止：停了 ${workers} 个 Worker，${handles.length > 0 ? "已关闭 Coordinator" : "Coordinator 不在线"}，worktree ${worktree ?? "未找到"} 仍保留`;
+}
+
+async function stopFlowWorkers(flowId, runList, worktree, orca) {
   let workers = 0;
   for (const runId of candidateRunIds(flowId, runList)) {
     const workerList = await orca("orchestration", ["worker-list", "--run", runId, "--json"]);
@@ -605,11 +665,7 @@ async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } 
       workers += 1;
     }
   }
-  const remove = ["flow:active", "flow:ready"].filter((label) => (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label));
-  const args = ["issue", "edit", String(flowId), "--add-label", "flow:stopped"];
-  if (remove.length > 0) args.push("--remove-label", remove.join(","));
-  await gh(args);
-  return `Flow #${flowId} 已停止：停了 ${workers} 个 Worker，${handles.length > 0 ? "已关闭 Coordinator" : "Coordinator 不在线"}，worktree ${worktree ?? "未找到"} 仍保留`;
+  return workers;
 }
 
 export async function stopFlows(flowId, io = {}) {
@@ -618,6 +674,52 @@ export async function stopFlows(flowId, io = {}) {
   if (issues.length === 0) return ["没有进行中的 Flow"];
   if (issues.length === 1) return [await stopFlow(issues[0].number, io)];
   return [...await statusFlows(issues, io), "有多个进行中的 Flow，请用 /flow stop <ID> 指定"];
+}
+
+export async function resumeFlow(flowId, {
+  orca = callOrca, gh = callGh, git = callGit, launch = launchCoordinator, preflight: prepare = preflight,
+} = {}) {
+  const { routes, root, text } = await prepare();
+  const issue = await viewIssue(flowId, gh);
+  const flow = flowFromIssue(flowId, issue);
+  const worktree = await flowWorktree(flowId, git);
+  const branch = await flowBranchLocation(flowId, git);
+  const pr = flow.status === "ready" ? await flowPullRequest(flowId, gh) : null;
+  let runList = worktree === null ? null : await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
+  const handles = worktree === null ? [] : await flowCoordinatorHandles(flowId, runList, worktree, orca);
+  const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch });
+  if (plan.refuse) throw new Error(plan.refuse);
+
+  if (plan.worktree === "branch") {
+    await createWorktreeFromBranch(flowId, root, orca);
+  } else if (plan.worktree === "remote") {
+    await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
+    await createWorktreeFromBranch(flowId, root, orca);
+  } else if (plan.worktree === "main") {
+    await createWorktreeFromMain(flowId, root, { orca, git });
+  }
+  const nextWorktree = await flowWorktree(flowId, git);
+  if (nextWorktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  if (runList === null) runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
+  const workers = await stopFlowWorkers(flowId, runList, nextWorktree, orca);
+
+  const args = ["issue", "edit", String(flowId), "--add-label", ...plan.labels.add];
+  if (plan.labels.remove.length > 0) args.push("--remove-label", plan.labels.remove.join(","));
+  await gh(args);
+  await launch(flowId, issue.url, nextWorktree, routes);
+  const origin = plan.worktree === "keep" ? "保留"
+    : plan.worktree === "branch" ? "从本地分支重建"
+      : plan.worktree === "remote" ? "从远程分支重建" : "从 main 重建";
+  return [
+    `Flow ID: ${flowId}`,
+    `Worktree: ${nextWorktree}（${origin}）`,
+    `Stage: ${flow.stage ?? "?"}`,
+    `Workers stopped: ${workers}`,
+    ...(plan.warning ? [`Warning: ${plan.warning}`] : []),
+    "Routes:",
+    ...String(text ?? DEFAULT_ROUTES_TEXT).split("\n"),
+    "Coordinator 已在 Orca 标签页启动，本会话到此结束",
+  ];
 }
 
 async function execDispatch(flowId, action) {
@@ -696,6 +798,10 @@ async function runStatus() {
 
 async function runStop(flowId) {
   for (const line of await stopFlows(flowId)) console.log(line);
+}
+
+async function runResume(flowId) {
+  for (const line of await resumeFlow(flowId)) console.log(line);
 }
 
 async function runExec(flowId, actionJson) {
@@ -844,8 +950,8 @@ async function preflight() {
   for (const name of ["flow", ...MATTPCCOCK_SKILLS]) {
     await assertSymlink(path.join(home, ".agents", "skills", name), `agent skill ${name}`);
   }
-  let routes;
-  try { ({ routes } = await readAndParseRoutes()); }
+  let routes, text;
+  try { ({ routes, text } = await readAndParseRoutes()); }
   catch (error) { throw preflightFailure(error.message, "fix the Route table, or recreate it from flowctl routes default"); }
   const root = await gitRepoRoot();
   try {
@@ -864,7 +970,7 @@ async function preflight() {
   }
   const warning = await upstreamWarning();
   if (warning) console.error(`warning: ${warning}`);
-  return { routes, root };
+  return { routes, root, text };
 }
 
 async function runPreflight() {
@@ -895,11 +1001,7 @@ async function runStart(kind, description) {
   const issueUrl = (await callGh(["issue", "create", "--title", title, "--body", description, "--label", "flow:fix,flow:active,stage:diagnose"])).trim();
   const flowId = Number(issueUrl.split("/").at(-1));
   if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
-  await callGit(["fetch", "origin", "main"], { timeout: 120_000 });
-  await callOrca("worktree", [
-    "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
-    "--base-branch", "origin/main", "--issue", String(flowId), "--no-parent", "--json",
-  ], { timeout: 300_000 });
+  await createWorktreeFromMain(flowId, root);
   const worktree = await flowWorktree(flowId);
   if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
   await launchCoordinator(flowId, issueUrl, worktree, routes);
@@ -1005,6 +1107,7 @@ async function runCli() {
     next: () => runNext(flowIdArgument(first)),
     status: runStatus,
     stop: () => runStop(first === undefined ? null : flowIdArgument(first)),
+    resume: () => runResume(flowIdArgument(first)),
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
   };

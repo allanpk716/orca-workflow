@@ -1,0 +1,275 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import {
+  DEFAULT_ROUTES_TEXT,
+  decideNext,
+  parseRoutes,
+  resumeFlow,
+  resumePlan,
+} from "../skills/flow/flowctl.mjs";
+
+function json(name) {
+  return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
+}
+
+const WORKTREE = "/worktrees/flow-7";
+const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const runList = json("orca-run-list-flow.json");
+const runShow = json("orca-run-show-flow.json");
+const workerList = json("orca-worker-list-flow.json");
+
+function flow(overrides = {}) {
+  return {
+    id: 7, kind: "fix", status: "stopped", stage: "implement", diagnosis: false,
+    title: "Fix greeting output", url: "https://example.test/issues/7", ...overrides,
+  };
+}
+
+function planInput(overrides = {}) {
+  return {
+    flow: flow(), pr: null, coordinatorHandles: [], worktree: WORKTREE, branch: "local", ...overrides,
+  };
+}
+
+test("resumePlan：stopped → active 并去掉 flow:stopped", () => {
+  assert.deepEqual(resumePlan(planInput()), {
+    labels: { add: ["flow:active"], remove: ["flow:stopped"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：active 且已中断 → 幂等加 flow:active", () => {
+  assert.deepEqual(resumePlan(planInput({ flow: flow({ status: "active" }) })), {
+    labels: { add: ["flow:active"], remove: [] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：ready 且 PR 已关闭 → 去掉 flow:ready", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { url: "https://example.test/pull/9", state: "closed" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：ready 且 PR 待合并或已合并 → 拒绝恢复", () => {
+  for (const state of ["OPEN", "MERGED"]) {
+    const plan = resumePlan(planInput({
+      flow: flow({ status: "ready", stage: "pr" }),
+      pr: { url: "https://example.test/pull/9", state },
+    }));
+    assert.equal(plan.refuse, "Flow #7 PR 待合并/已合并，不需要恢复：https://example.test/pull/9");
+  }
+});
+
+test("resumePlan：ready 但未找到 PR → 拒绝恢复", () => {
+  assert.deepEqual(resumePlan(planInput({ flow: flow({ status: "ready", stage: "pr" }) })), {
+    refuse: "Flow #7 未找到 PR，不能恢复",
+  });
+});
+
+test("resumePlan：done 和非 Flow issue → 拒绝恢复", () => {
+  assert.deepEqual(resumePlan(planInput({ flow: flow({ status: "done" }) })), {
+    refuse: "Flow #7 已完成，不能恢复",
+  });
+  assert.deepEqual(resumePlan(planInput({ flow: flow({ kind: null }) })), {
+    refuse: "Flow #7 不是 Flow issue",
+  });
+});
+
+test("resumePlan：Coordinator 在线 → 拒绝起第二个 Coordinator", () => {
+  assert.deepEqual(resumePlan(planInput({ coordinatorHandles: ["term_coord"] })), {
+    refuse: "Flow #7 Coordinator 仍在线（handle term_coord），不能同时起第二个",
+  });
+});
+
+test("resumePlan：worktree 和分支位置决定恢复起点", () => {
+  assert.equal(resumePlan(planInput({ worktree: WORKTREE })).worktree, "keep");
+  assert.equal(resumePlan(planInput({ worktree: null, branch: "local" })).worktree, "branch");
+  assert.equal(resumePlan(planInput({ worktree: null, branch: "remote" })).worktree, "remote");
+  assert.deepEqual(resumePlan(planInput({ worktree: null, branch: null })), {
+    labels: { add: ["flow:active"], remove: ["flow:stopped"] }, worktree: "main",
+    warning: "flow-7 分支已不存在，从 main 重建；之前的提交不在新分支上",
+  });
+});
+
+function snapshot({ flow: flowOverride, ...overrides } = {}) {
+  return {
+    flow: flow({ status: "active", ...flowOverride }), tickets: [], reviews: [], commits: 0,
+    pr: null, lastEvent: null, routes, run: { id: "run_new" }, tasks: [], ...overrides,
+  };
+}
+
+function task(stage, status, result = null) {
+  return { id: `task_${stage}_${status}`, stage, attempt: 1, status, result };
+}
+
+test("resume 到 stage:diagnose：新 Coordinator 先绑定新 Run", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "diagnose" }, run: null })), { type: "bind_run" });
+});
+
+test("resume 到 stage:diagnose：诊断标记推进到 implement", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "diagnose", diagnosis: true } })), {
+    type: "set_stage", stage: "implement",
+  });
+});
+
+test("resume 到 stage:diagnose：没有诊断标记时重新派发", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "diagnose" } })), {
+    type: "dispatch", stage: "diagnose", attempt: 1,
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+});
+
+test("resume 到 stage:implement：新 Run 没有任务时重新派发", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "implement" } })), {
+    type: "dispatch", stage: "implement", attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("resume 到 stage:review：round=1 标记推进到 pr", () => {
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }],
+  })), { type: "set_stage", stage: "pr" });
+});
+
+test("resume 到 stage:review：没有标记时重新派发", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" } })), {
+    type: "dispatch", stage: "review", attempt: 1,
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+});
+
+test("resume 到 stage:pr：PR 已关闭时重新派发 PR Worker", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "CLOSED" } })), {
+    type: "dispatch", stage: "pr", attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("resume 到 stage:pr：PR OPEN 时 finish", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN" } })), { type: "finish" });
+});
+
+test("resume 快照：旧 Run 的任务不出现在新 Run 任务里", () => {
+  const oldRunTask = task("implement", "active");
+  const newSnapshot = snapshot({ flow: { stage: "implement" }, tasks: [] });
+  assert.equal(newSnapshot.tasks.includes(oldRunTask), false);
+  assert.deepEqual(decideNext(newSnapshot), {
+    type: "dispatch", stage: "implement", attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+function makeIo({
+  worktree = WORKTREE, issue = {
+    number: 7, title: "Fix greeting output", url: "https://example.test/issues/7", body: "",
+    labels: [{ name: "flow:fix" }, { name: "flow:stopped" }, { name: "stage:implement" }], comments: [],
+  }, local = true, remote = false, coordinatorLive = false, pr = null,
+} = {}) {
+  const calls = [];
+  const record = (tool, command, args) => calls.push({ tool, command, args });
+  let created = false;
+  const offlineTerminals = { terminals: [{ ...json("orca-terminal-list-flow.json").terminals[0], verdict: "exited" }] };
+  return {
+    calls,
+    preflight: async () => {
+      record("preflight", "preflight", []);
+      return { routes, root: "/repo", text: DEFAULT_ROUTES_TEXT };
+    },
+    launch: async (...args) => record("launch", "launch", args),
+    orca: async (command, args) => {
+      record("orca", command, args);
+      if (command === "orchestration" && args[0] === "run-list") return runList;
+      if (command === "orchestration" && args[0] === "run-show") return runShow;
+      if (command === "terminal" && args[0] === "list") return coordinatorLive ? json("orca-terminal-list-flow.json") : offlineTerminals;
+      if (command === "orchestration" && args[0] === "worker-list") {
+        return args[2] === "run_7_other"
+          ? { workers: workerList.workers.filter((worker) => worker.dispatchId === "ctx_other") }
+          : workerList;
+      }
+      if (command === "worktree" && args[0] === "create") created = true;
+      return {};
+    },
+    gh: async (args) => {
+      record("gh", args[0], args);
+      if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
+      if (args[0] === "pr" && args[1] === "list") return JSON.stringify(pr === null ? [] : [pr]);
+      return "";
+    },
+    git: async (args) => {
+      record("git", args[0], args);
+      if (args[0] === "worktree" && args[1] === "list") {
+        return worktree !== null || created ? `worktree ${WORKTREE}\nbranch refs/heads/flow-7\n` : "";
+      }
+      if (args[0] === "show-ref") {
+        if (local) return "refs/heads/flow-7";
+        throw new Error("unknown reference");
+      }
+      if (args[0] === "ls-remote") return remote ? "abc123 refs/heads/flow-7\n" : "";
+      return "";
+    },
+  };
+}
+
+function commandText(call) {
+  const args = call.tool === "gh" || call.tool === "git" ? call.args.slice(1) : call.args;
+  return `${call.tool} ${call.command ?? ""} ${args.join(" ")}`.replace(/\s+/g, " ").trim();
+}
+
+test("resumeFlow：先停遗留 Worker，再改标签，最后启动 Coordinator", async () => {
+  const io = makeIo();
+  const lines = await resumeFlow(7, io);
+  const milestones = io.calls
+    .filter((call) => (call.tool === "orca" && call.args[0] === "worker-stop") ||
+      (call.tool === "gh" && call.args[1] === "edit") || call.tool === "launch")
+    .map((call) => call.tool);
+  assert.deepEqual(milestones, ["orca", "gh", "launch"]);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.args[1] === "edit").map(commandText), [
+    "gh issue edit 7 --add-label flow:active --remove-label flow:stopped",
+  ]);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "launch").map((call) => call.args), [[
+    7, "https://example.test/issues/7", WORKTREE, routes,
+  ]]);
+  assert.equal(lines.includes("Worktree: /worktrees/flow-7（保留）"), true);
+  assert.equal(lines.includes("Stage: implement"), true);
+  assert.equal(lines.includes("Workers stopped: 1"), true);
+});
+
+test("resumeFlow：Coordinator 在线时拒绝且不做任何写操作", async () => {
+  const io = makeIo({ coordinatorLive: true });
+  await assert.rejects(() => resumeFlow(7, io), /Coordinator 仍在线/);
+  assert.equal(io.calls.some((call) =>
+    (call.tool === "orca" && (call.args[0] === "worker-stop" || call.command === "worktree")) ||
+    (call.tool === "gh" && call.args[1] === "edit") || call.tool === "launch"), false);
+});
+
+test("resumeFlow：本地分支在时用已有分支重建 worktree", async () => {
+  const io = makeIo({ worktree: null });
+  await resumeFlow(7, io);
+  const create = io.calls.find((call) => call.tool === "orca" && call.command === "worktree");
+  assert.equal(commandText(create), "orca worktree create --repo path:/repo --name flow-7 --branch flow-7 --base-branch flow-7 --no-parent --json");
+});
+
+test("resumeFlow：远程分支在时先 fetch 再用本地分支重建", async () => {
+  const io = makeIo({ worktree: null, local: false, remote: true });
+  await resumeFlow(7, io);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "git" && call.args[0] === "fetch").map(commandText), [
+    "git fetch origin refs/heads/flow-7:refs/heads/flow-7",
+  ]);
+  assert.equal(io.calls.some((call) => commandText(call).includes("--base-branch flow-7")), true);
+});
+
+test("resumeFlow：worktree 和分支都不在时从 main 重建并提示警告", async () => {
+  const io = makeIo({ worktree: null, local: false, remote: false });
+  const lines = await resumeFlow(7, io);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "git" && call.args[0] === "fetch").map(commandText), [
+    "git fetch origin main",
+  ]);
+  assert.equal(io.calls.some((call) => commandText(call).includes("--base-branch origin/main")), true);
+  assert.equal(lines.includes("Worktree: /worktrees/flow-7（从 main 重建）"), true);
+  assert.equal(lines.includes("Warning: flow-7 分支已不存在，从 main 重建；之前的提交不在新分支上"), true);
+});

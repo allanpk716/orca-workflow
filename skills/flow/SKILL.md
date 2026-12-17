@@ -5,7 +5,8 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow routes`, `/flow fix`, and `/flow stop` are implemented.
+Only `/flow`, `/flow routes`, `/flow fix`, `/flow resume`, and `/flow stop` are
+implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -37,7 +38,9 @@ Every other command below must answer: "not implemented yet".
   - A natural-language request such as "review uses sonnet high" or "report
     every 15 minutes" becomes the same single `routes set` command.
 - `/flow resume <ID>`: resume a Flow.
-  - Reply: "not implemented yet"
+  - Run `node <this skill directory>/flowctl.mjs resume <ID>`.
+  - Relay its output verbatim, then end this conversation turn. Do not wait
+    for orchestration messages and do not check any mailbox.
 - `/flow stop [ID]`: stop a Flow.
   - Run `node <this skill directory>/flowctl.mjs stop [ID]`.
   - Relay its output verbatim. If it lists multiple Flows, ask the user for a

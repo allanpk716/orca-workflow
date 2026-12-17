@@ -29,8 +29,9 @@ hook runs the L0 tests and budget check.
 - `/flow resume <ID>`: resume a Flow.
 - `/flow stop <ID>`: stop a Flow.
 
-The entry skill implements `/flow`, `/flow routes`, `/flow fix`, and `/flow
-stop`; unimplemented commands answer "not implemented yet". It calls
+The entry skill implements `/flow`, `/flow routes`, `/flow fix`, `/flow
+resume`, and `/flow stop`; unimplemented commands answer "not implemented
+yet". It calls
 `skills/flow/flowctl.mjs` relative to the skill directory; it is not installed
 into `PATH`.
 

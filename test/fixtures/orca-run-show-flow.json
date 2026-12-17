@@ -1,0 +1,7 @@
+{
+  "run": {
+    "id": "run_7",
+    "objective": "flow-7: Fix greeting output",
+    "coordinator_handle": "term_coord"
+  }
+}

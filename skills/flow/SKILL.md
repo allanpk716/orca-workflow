@@ -5,8 +5,8 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow routes` and `/flow fix` are implemented. Every other command below
-must answer: "not implemented yet".
+Only `/flow`, `/flow routes`, `/flow fix`, and `/flow stop` are implemented.
+Every other command below must answer: "not implemented yet".
 
 ## Commands
 
@@ -17,7 +17,8 @@ must answer: "not implemented yet".
   - Relay its output verbatim, then end this conversation turn. Do not wait
     for orchestration messages and do not check any mailbox.
 - `/flow`: list Flows.
-  - Reply: "not implemented yet"
+  - Run `node <this skill directory>/flowctl.mjs status`.
+  - Relay its output verbatim.
 - `/flow routes`: change Route settings.
   - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.
   - Step 1: number the five Stages plus `report_interval` and show current
@@ -37,8 +38,10 @@ must answer: "not implemented yet".
     every 15 minutes" becomes the same single `routes set` command.
 - `/flow resume <ID>`: resume a Flow.
   - Reply: "not implemented yet"
-- `/flow stop <ID>`: stop a Flow.
-  - Reply: "not implemented yet"
+- `/flow stop [ID]`: stop a Flow.
+  - Run `node <this skill directory>/flowctl.mjs stop [ID]`.
+  - Relay its output verbatim. If it lists multiple Flows, ask the user for a
+    Flow ID, then run `stop <ID>` and relay that output.
 
 Always call `flowctl.mjs` by its path relative to this skill directory. It is
 never installed into `PATH`.

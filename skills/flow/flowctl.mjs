@@ -203,6 +203,49 @@ export function flowTasks(flowId, taskResult) {
     });
 }
 
+export function candidateRunIds(flowId, runList) {
+  return (runList?.runs ?? [])
+    .filter((run) => String(run?.objective ?? "").startsWith(`flow-${flowId}: `))
+    .map((run) => run.id)
+    .filter(Boolean);
+}
+
+export function liveCoordinatorHandles(runShows, terminalList) {
+  const handles = new Set((runShows ?? []).map((show) => show?.run?.coordinator_handle).filter(Boolean));
+  return [...new Set((terminalList?.terminals ?? [])
+    .filter((terminal) => terminal?.handle && terminal.verdict === "live" && handles.has(terminal.handle))
+    .map((terminal) => terminal.handle))];
+}
+
+export function workersToStop(workerList, worktree) {
+  return (workerList?.workers ?? []).filter((worker) =>
+    worktree !== null && worker?.dispatchId && worker.liveness !== "exited" &&
+    String(worker.workspace ?? "").endsWith(`::${worktree}`));
+}
+
+export function classifyFlow(flow, info = {}) {
+  if (flow.status === "active") {
+    return { status: "active", description: info.coordinatorOnline ? "Coordinator 在线" : `已中断 → /flow resume ${flow.id}` };
+  }
+  if (flow.status !== "ready") return { status: "unknown", description: "未知状态" };
+  const state = String(info.pr?.state ?? "").toUpperCase();
+  if (state === "OPEN") return { status: "pr_open", description: `PR 待合并 ${info.pr.url}` };
+  if (state === "MERGED") {
+    if (info.cleanup?.error) return { status: "cleanup_failed", description: `已合并，清理失败：${info.cleanup.error}` };
+    if (info.cleanup?.ok) return { status: "done", description: "已合并，已清理（flow:done，issue 已关闭）" };
+    return { status: "merged", description: "已合并" };
+  }
+  if (state === "CLOSED") return { status: "pr_closed", description: `PR 已关闭未合并 → 可 /flow resume ${flow.id}` };
+  return { status: "no_pr", description: "未找到 PR" };
+}
+
+export function flowStatusLine(flow, info = {}) {
+  const tickets = Number(info.tickets?.total ?? 0) > 0
+    ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}`
+    : "-";
+  return `#${flow.id}  ${flow.kind ?? "?"}  ${flow.title}  stage:${flow.stage ?? "?"}  票 ${tickets}  ${classifyFlow(flow, info).description}`;
+}
+
 export function renderReviewMarker({ round, findings, tradeoff }) {
   return `<!-- flow:review round=${round} findings=${findings} tradeoff=${tradeoff ? "yes" : "no"} -->`;
 }
@@ -425,14 +468,14 @@ export async function fetchRoutesCatalog(call = callOrca) {
   return normalizeCatalog(installed, results.filter(Boolean));
 }
 
-async function viewIssue(flowId) {
-  return JSON.parse(await callGh(["issue", "view", String(flowId), "--json", "labels,body,title,url,comments"]));
+async function viewIssue(flowId, gh = callGh) {
+  return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,body,title,url,comments"]));
 }
 
-async function flowWorktree(flowId) {
+async function flowWorktree(flowId, git = callGit) {
   const wanted = `branch refs/heads/flow-${flowId}`;
   let worktree = null;
-  const text = await callGit(["worktree", "list", "--porcelain"]);
+  const text = await git(["worktree", "list", "--porcelain"]);
   for (const line of text.split("\n")) {
     if (line.startsWith("worktree ")) worktree = line.slice("worktree ".length);
     if (line === wanted && worktree) return worktree;
@@ -463,9 +506,118 @@ async function countFlowCommits(flowId) {
   return text.split("\n").filter(Boolean).length;
 }
 
-async function flowPullRequest(flowId) {
-  const prs = JSON.parse(await callGh(["pr", "list", "--head", `flow-${flowId}`, "--state", "all", "--json", "number,url,state", "--limit", "1"]));
+async function flowPullRequest(flowId, gh = callGh) {
+  const prs = JSON.parse(await gh(["pr", "list", "--head", `flow-${flowId}`, "--state", "all", "--json", "number,url,state", "--limit", "1"]));
   return prs[0] ?? null;
+}
+
+async function listFlowIssues(label, gh = callGh) {
+  return JSON.parse(await gh(["issue", "list", "--state", "open", "--label", label, "--json", "number,title,labels,url"]));
+}
+
+async function ticketSummary(flowId, gh = callGh) {
+  const value = parseJson(await gh(["api", `repos/{owner}/{repo}/issues/${flowId}`, "--jq", ".sub_issues_summary"]));
+  return { completed: Number(value?.completed ?? 0), total: Number(value?.total ?? 0) };
+}
+
+async function flowCoordinatorHandles(flowId, runList, worktree, orca) {
+  if (worktree === null) return [];
+  const runIds = candidateRunIds(flowId, runList);
+  const shows = await Promise.all(runIds.map((runId) =>
+    orca("orchestration", ["run-show", "--id", runId, "--full", "--json"])));
+  const handles = [...new Set(shows.map((show) => show?.run?.coordinator_handle).filter(Boolean))];
+  if (handles.length === 0) return [];
+  const terminals = await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]);
+  return liveCoordinatorHandles(shows, terminals);
+}
+
+async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
+  const branch = `flow-${flow.id}`;
+  const steps = [
+    ["worktree rm", async () => { if (worktree !== null) await orca("worktree", ["rm", "--worktree", `path:${worktree}`, "--json"]); }],
+    ["删除本地分支", async () => {
+      if ((await git(["branch", "--list", branch, "--format=%(refname:short)"])).trim() !== "") await git(["branch", "-D", branch]);
+    }],
+    ["删除远程分支", async () => {
+      try { await git(["push", "origin", "--delete", branch]); }
+      catch (error) { if (!/remote ref does not exist/i.test(error.message)) throw error; }
+    }],
+    ["更新标签", async () => { await gh(["issue", "edit", String(flow.id), "--add-label", "flow:done", "--remove-label", "flow:ready"]); }],
+    ["关闭 issue", async () => { await gh(["issue", "close", String(flow.id)]); }],
+  ];
+  for (const [step, run] of steps) {
+    try { await run(); } catch (error) { return { error: `${step}：${String(error.message).split("\n")[0]}` }; }
+  }
+  return { ok: true };
+}
+
+export async function statusFlows(issues, { orca = callOrca, gh = callGh, git = callGit } = {}) {
+  const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
+  const runList = flows.some((flow) => flow.status === "active")
+    ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
+    : { runs: [] };
+  const lines = [];
+  // One Flow's query failure must not hide the others (or a cleanup already done).
+  for (const flow of flows) try {
+    const [tickets, worktree] = await Promise.all([ticketSummary(flow.id, gh), flowWorktree(flow.id, git)]);
+    if (flow.status === "active") {
+      const handles = await flowCoordinatorHandles(flow.id, runList, worktree, orca);
+      lines.push(flowStatusLine(flow, { tickets, coordinatorOnline: handles.length > 0 }));
+      continue;
+    }
+    const pr = await flowPullRequest(flow.id, gh);
+    const info = { tickets, pr };
+    if (flow.status === "ready" && String(pr?.state ?? "").toUpperCase() === "MERGED") {
+      info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
+    }
+    lines.push(flowStatusLine(flow, info));
+  } catch (error) {
+    lines.push(`#${flow.id}  ${flow.title}  查询失败：${String(error.message).split("\n")[0]}`);
+  }
+  return lines;
+}
+
+export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit } = {}) {
+  const [active, ready] = await Promise.all([
+    listFlowIssues("flow:active", gh),
+    listFlowIssues("flow:ready", gh),
+  ]);
+  const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()]
+    .sort((left, right) => left.number - right.number);
+  return issues.length === 0 ? ["当前仓库没有进行中的 Flow"] : statusFlows(issues, { orca, gh, git });
+}
+
+async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
+  const issue = await viewIssue(flowId, gh);
+  const flow = flowFromIssue(flowId, issue);
+  if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
+  if (flow.status !== "active" && flow.status !== "ready") throw new Error(`Flow #${flowId} 是 ${flow.status ?? "未知状态"}，不能 stop`);
+  const worktree = await flowWorktree(flowId, git);
+  const runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
+  // Close the Coordinator first so it cannot react to its Workers being stopped.
+  const handles = await flowCoordinatorHandles(flowId, runList, worktree, orca);
+  for (const handle of handles) await orca("terminal", ["close", "--terminal", handle, "--tab", "--json"]);
+  let workers = 0;
+  for (const runId of candidateRunIds(flowId, runList)) {
+    const workerList = await orca("orchestration", ["worker-list", "--run", runId, "--json"]);
+    for (const worker of workersToStop(workerList, worktree)) {
+      await orca("orchestration", ["worker-stop", "--dispatch", String(worker.dispatchId), "--json"]);
+      workers += 1;
+    }
+  }
+  const remove = ["flow:active", "flow:ready"].filter((label) => (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label));
+  const args = ["issue", "edit", String(flowId), "--add-label", "flow:stopped"];
+  if (remove.length > 0) args.push("--remove-label", remove.join(","));
+  await gh(args);
+  return `Flow #${flowId} 已停止：停了 ${workers} 个 Worker，${handles.length > 0 ? "已关闭 Coordinator" : "Coordinator 不在线"}，worktree ${worktree ?? "未找到"} 仍保留`;
+}
+
+export async function stopFlows(flowId, io = {}) {
+  if (flowId !== null && flowId !== undefined) return [await stopFlow(flowId, io)];
+  const issues = await listFlowIssues("flow:active", io.gh ?? callGh);
+  if (issues.length === 0) return ["没有进行中的 Flow"];
+  if (issues.length === 1) return [await stopFlow(issues[0].number, io)];
+  return [...await statusFlows(issues, io), "有多个进行中的 Flow，请用 /flow stop <ID> 指定"];
 }
 
 async function execDispatch(flowId, action) {
@@ -536,6 +688,14 @@ function flowIdArgument(value) {
 
 async function runNext(flowId) {
   console.log(JSON.stringify(decideNext(await collectSnapshot(flowId))));
+}
+
+async function runStatus() {
+  for (const line of await collectStatus()) console.log(line);
+}
+
+async function runStop(flowId) {
+  for (const line of await stopFlows(flowId)) console.log(line);
 }
 
 async function runExec(flowId, actionJson) {
@@ -843,6 +1003,8 @@ async function runCli() {
     uninstall: () => runUninstall(process.argv.slice(3)),
     start: () => runStart(first, rest.join(" ")),
     next: () => runNext(flowIdArgument(first)),
+    status: runStatus,
+    stop: () => runStop(first === undefined ? null : flowIdArgument(first)),
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
   };

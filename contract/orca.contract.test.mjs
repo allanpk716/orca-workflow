@@ -52,3 +52,42 @@ test("real Orca responses match the Route catalog contract", async () => {
   const catalog = normalizeCatalog(installed, [codex, claude]);
   validateRoutes(parseRoutes(DEFAULT_ROUTES_TEXT), catalog);
 });
+
+test("real Orca keeps the status and stop response fields", async () => {
+  const runs = await callOrca("orchestration", ["run-list", "--json", "--limit", "10"]);
+  assert.ok(Array.isArray(runs.runs));
+  assert.ok(runs.runs.length > 0);
+  for (const run of runs.runs) {
+    assert.equal(typeof run.id, "string");
+    assert.equal(typeof run.objective, "string");
+  }
+
+  const shown = await callOrca("orchestration", ["run-show", "--id", runs.runs[0].id, "--full", "--json"]);
+  assert.ok(shown.run);
+  assert.equal(typeof shown.run.id, "string");
+  assert.equal(typeof shown.run.objective, "string");
+  assert.ok(Object.hasOwn(shown.run, "coordinator_handle"));
+
+  let workerRow = null;
+  for (const run of runs.runs) {
+    const workers = await callOrca("orchestration", ["worker-list", "--run", run.id, "--json"]);
+    assert.ok(Array.isArray(workers.workers));
+    if (workers.workers.length > 0) {
+      workerRow = workers.workers[0];
+      break;
+    }
+  }
+  assert.ok(workerRow, "no run with workers found");
+  assert.equal(typeof workerRow.dispatchId, "string");
+  assert.equal(typeof workerRow.liveness, "string");
+  assert.equal(typeof workerRow.workspace, "string");
+
+  const terminals = await callOrca("terminal", ["list", "--worktree", `path:${process.cwd()}`, "--json"]);
+  assert.ok(Array.isArray(terminals.terminals));
+  assert.ok(terminals.terminals.length > 0, "no terminal in this worktree");
+  for (const terminal of terminals.terminals) {
+    assert.equal(typeof terminal.handle, "string");
+    assert.equal(typeof terminal.verdict, "string");
+    assert.equal(typeof terminal.worktreePath, "string");
+  }
+});

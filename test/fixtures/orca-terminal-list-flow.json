@@ -1,0 +1,10 @@
+{
+  "terminals": [
+    {
+      "handle": "term_coord",
+      "worktreePath": "/worktrees/flow-7",
+      "connected": true,
+      "verdict": "live"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "number": 7,
+  "title": "Fix greeting output",
+  "url": "https://github.com/allanpk716/orca-workflow-toy/issues/7",
+  "body": "",
+  "labels": [
+    { "name": "flow:fix" },
+    { "name": "flow:active" },
+    { "name": "stage:implement" }
+  ],
+  "comments": []
+}

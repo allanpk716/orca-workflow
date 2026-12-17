@@ -1,0 +1,31 @@
+{
+  "workers": [
+    {
+      "dispatchId": "ctx_match",
+      "taskId": "task_match",
+      "state": "running",
+      "liveness": "alive",
+      "terminal": "term_match",
+      "terminalState": "active",
+      "workspace": "repo::/worktrees/flow-7"
+    },
+    {
+      "dispatchId": "ctx_exited",
+      "taskId": "task_exited",
+      "state": "succeeded",
+      "liveness": "exited",
+      "terminal": "term_exited",
+      "terminalState": "released",
+      "workspace": "repo::/worktrees/flow-7"
+    },
+    {
+      "dispatchId": "ctx_other",
+      "taskId": "task_other",
+      "state": "running",
+      "liveness": "alive",
+      "terminal": "term_other",
+      "terminalState": "active",
+      "workspace": "repo::/worktrees/other/flow-7"
+    }
+  ]
+}

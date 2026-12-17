@@ -165,8 +165,11 @@ export const FLOW_LABELS = [
 
 export const WAIT_LIMIT_MS = 1_440_000;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
+const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
+const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/;
 const FIX_STAGES = new Set(["diagnose", "implement", "review", "pr"]);
+const FEATURE_STAGES = new Set(["design", "implement", "review", "pr"]);
 const STAGE_FAILURES = {
   diagnose: "诊断 Worker 任务失败", implement: "实现 Worker 任务失败", review: "审查 Worker 任务失败", pr: "PR Worker 任务失败",
 };
@@ -188,16 +191,59 @@ export function flowFromIssue(id, issue) {
   };
 }
 
+export function ticketsFromGraphql(json) {
+  return (json?.data?.repository?.issue?.subIssues?.nodes ?? []).map((node) => ({
+    number: node.number,
+    state: String(node.state).toLowerCase() === "closed" ? "closed" : "open",
+    skipped: (node.labels?.nodes ?? []).some((label) => label?.name === "flow:skipped"),
+    blockedBy: (node.blockedBy?.nodes ?? []).map((entry) => entry.number),
+  }));
+}
+
+export function ticketOrder(tickets) {
+  const byId = new Map(tickets.map((entry) => [entry.number, entry]));
+  const depths = new Map();
+  const visiting = new Set();
+  const depth = (id) => {
+    if (depths.has(id)) return depths.get(id);
+    if (visiting.has(id)) return null;
+    visiting.add(id);
+    let value = 0;
+    for (const blocker of (byId.get(id)?.blockedBy ?? []).filter((number) => byId.has(number))) {
+      const blockerDepth = depth(blocker);
+      if (blockerDepth === null) return null;
+      value = Math.max(value, blockerDepth + 1);
+    }
+    visiting.delete(id);
+    depths.set(id, value);
+    return value;
+  };
+  const rows = [];
+  for (const id of byId.keys()) {
+    const value = depth(id);
+    if (value === null) return null;
+    rows.push([value, id]);
+  }
+  return rows.sort((left, right) => left[0] - right[0] || left[1] - right[1]).map((row) => row[1]);
+}
+
+function designSessionsFromComments(comments) {
+  return (comments ?? []).flatMap((comment) =>
+    [...String(comment?.body ?? "").matchAll(DESIGN_SESSION_RE)]
+      .map((match) => ({ handle: match[1], reason: match[2], live: false })));
+}
+
 export function flowTasks(flowId, taskResult) {
   const prefix = `flow-${flowId} `;
   return (taskResult?.tasks ?? [])
     .map((task) => ({ task, title: task.task_title ?? task.title ?? "" }))
     .filter(({ title }) => title.startsWith(prefix))
     .map(({ task, title }) => {
-      const match = /^flow-\d+ (\w+) attempt=(\d+)$/.exec(title);
+      const match = /^flow-\d+ (\w+) attempt=(\d+)(?: ticket=(\d+))?$/.exec(title);
       return {
         id: task.id,
         stage: match?.[1] ?? null, attempt: match ? Number(match[2]) : null,
+        ...(match?.[3] !== undefined ? { ticket: Number(match[3]) } : {}),
         status: TASK_STATUSES[task.status] ?? "active", result: task.result ?? null,
       };
     });
@@ -286,10 +332,39 @@ export function parseReviewMarkers(comments) {
 export function decideNext(snapshot) {
   const flow = snapshot.flow;
   if (flow.status !== "active") return { type: "exit", reason: `Flow #${flow.id} is ${flow.status ?? "not labeled active"}` };
-  if (flow.kind !== "fix" || !FIX_STAGES.has(flow.stage)) {
+  const stages = flow.kind === "feature" ? FEATURE_STAGES : FIX_STAGES;
+  if ((flow.kind !== "feature" && flow.kind !== "fix") || !stages.has(flow.stage)) {
     return { type: "escalate", message: `stage:${flow.stage ?? "?"} 尚未实现（见 #6/#8）` };
   }
+  if (flow.kind === "feature" && flow.stage === "design") {
+    if (snapshot.designDone) return { type: "set_stage", stage: "implement" };
+    if (snapshot.run === null) return { type: "bind_run" };
+    if (snapshot.designSessions?.some((session) => session.live)) return { type: "wait" };
+    return {
+      type: "launch_design", reason: snapshot.designSessions?.length > 0 ? "resume" : "initial",
+      route: snapshot.routes.routes.design,
+    };
+  }
   if (snapshot.run === null) return { type: "bind_run" };
+  if (flow.kind === "feature" && flow.stage === "implement") {
+    const tickets = snapshot.tickets ?? [];
+    if (tickets.length === 0) return { type: "escalate", message: `Flow #${flow.id} 没有子 issue（票），无法实现` };
+    const order = ticketOrder(tickets);
+    if (order === null) return { type: "escalate", message: `Flow #${flow.id} 的票依赖有环：${tickets.map((entry) => entry.number).join(", ")}` };
+    const byId = new Map(tickets.map((entry) => [entry.number, entry]));
+    const todo = order.filter((number) => byId.get(number).state === "open" && !byId.get(number).skipped);
+    if (todo.length === 0) return { type: "set_stage", stage: "review" };
+    const ticket = todo[0];
+    const tasks = (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
+    if (tasks.some((entry) => entry.status === "active")) return { type: "wait" };
+    const last = tasks.at(-1) ?? null;
+    if (last?.status === "failed") return { type: "escalate", message: last.result ?? `票 #${ticket} 实现 Worker 任务失败` };
+    if (last?.status === "done") {
+      if ((snapshot.commitRefs ?? []).includes(ticket)) return { type: "close_ticket", ticket };
+      return { type: "escalate", message: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交` };
+    }
+    return { type: "dispatch", stage: "implement", ticket, attempt: 1, route: snapshot.routes.routes.implement };
+  }
   const tasks = (snapshot.tasks ?? []).filter((task) => task.stage === flow.stage);
   const active = tasks.some((task) => task.status === "active");
   const last = tasks.at(-1) ?? null;
@@ -522,14 +597,45 @@ async function flowBranchLocation(flowId, git = callGit) {
 async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
-  const { routes } = await readAndParseRoutes();
-  const current = await callOrca("orchestration", ["run-current", "--json"]);
+  const sessions = await liveDesignSessions(flow, issue.comments, flowId);
+  const [{ routes }, current, tickets, commits, commitRefs, pr] = await Promise.all([
+    readAndParseRoutes(),
+    callOrca("orchestration", ["run-current", "--json"]),
+    flow.kind === "feature" ? fetchFlowTickets(flowId) : [],
+    countFlowCommits(flowId),
+    flow.kind === "feature" && flow.stage === "implement" ? flowCommitRefs(flowId) : [],
+    flowPullRequest(flowId),
+  ]);
   const run = current?.runId ? { id: current.runId } : null;
   const tasks = run === null ? [] : flowTasks(flowId, await callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]));
   return {
-    flow, tickets: [], reviews: parseReviewMarkers(issue.comments), commits: await countFlowCommits(flowId),
-    pr: await flowPullRequest(flowId), lastEvent: null, routes, run, tasks,
+    flow, tickets, reviews: parseReviewMarkers(issue.comments), commits, commitRefs, pr,
+    designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
+    designSessions: sessions, lastEvent: null, routes, run, tasks,
   };
+}
+
+async function liveDesignSessions(flow, comments, flowId) {
+  const sessions = designSessionsFromComments(comments);
+  if (flow.kind !== "feature" || flow.stage !== "design" || sessions.length === 0) return sessions;
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) return sessions;
+  const live = new Set((await callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"])).terminals
+    .filter((terminal) => terminal.verdict === "live").map((terminal) => terminal.handle));
+  return sessions.map((session) => ({ ...session, live: live.has(session.handle) }));
+}
+
+async function fetchFlowTickets(flowId) {
+  const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){subIssues(first:100){nodes{number state labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
+  return ticketsFromGraphql(JSON.parse(await callGh(["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", `number=${flowId}`, "-f", `query=${query}`])));
+}
+
+async function flowCommitRefs(flowId) {
+  const text = await callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%B"]).catch((error) => {
+    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
+    return "";
+  });
+  return [...new Set([...text.matchAll(/#(\d+)/g)].map((match) => Number(match[1])))];
 }
 
 async function countFlowCommits(flowId) {
@@ -731,18 +837,62 @@ async function execDispatch(flowId, action) {
   if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
   const worktree = await flowWorktree(flowId);
   if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
-  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", `${action.stage}.md`), "utf8"), {
+  const template = action.ticket === undefined ? `${action.stage}.md` : "ticket.md";
+  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", template), "utf8"), {
     FLOW_ID: flowId,
     ISSUE_URL: issue.url,
+    TICKET: action.ticket,
+    TICKET_URL: action.ticket === undefined ? undefined : issue.url.replace(/\/\d+$/, `/${action.ticket}`),
     REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
     WORKTREE: worktree,
     SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
   });
   const args = ["worker-start", "--run", runId, "--agent", route.agent, "--model", route.model];
   if (route.effort !== undefined) args.push("--effort", route.effort);
-  args.push("--worktree", `path:${worktree}`, "--task-title", `flow-${flowId} ${action.stage} attempt=${action.attempt}`, "--spec-file", "-", "--json");
+  const title = action.ticket === undefined
+    ? `flow-${flowId} ${action.stage} attempt=${action.attempt}`
+    : `flow-${flowId} ${action.stage} attempt=${action.attempt} ticket=${action.ticket}`;
+  args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
   const receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
-  return { runId: receipt.runId, taskId: receipt.taskId, dispatchId: receipt.dispatchId, say: `本 Stage（${action.stage}）使用 ${formatRoute(route)}` };
+  return {
+    runId: receipt.runId, taskId: receipt.taskId, dispatchId: receipt.dispatchId,
+    say: action.ticket === undefined ? `本 Stage（${action.stage}）使用 ${formatRoute(route)}` : `票 #${action.ticket} 使用 ${formatRoute(route)}`,
+  };
+}
+
+async function launchTerminal(route, worktree, prompt) {
+  const args = ["launch", "--agent", route.agent, "--model", route.model];
+  if (route.effort !== undefined) args.push("--effort", route.effort);
+  args.push("--surface", "terminal", "--worktree", `path:${worktree}`, "--prompt", prompt, "--json");
+  const env = { ...process.env };
+  delete env.ORCA_TERMINAL_HANDLE;
+  return callOrca("agent", args, { env, timeout: 120_000 });
+}
+
+async function execLaunchDesign(flowId, action) {
+  const issue = await viewIssue(flowId);
+  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
+  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const route = action.route ?? (await readAndParseRoutes()).routes.routes.design;
+  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", "design.md"), "utf8"), {
+    FLOW_ID: flowId, ISSUE_URL: issue.url, REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
+    WORKTREE: worktree, SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
+    RUN_ID: runId, REASON: action.reason,
+  });
+  const handle = (await launchTerminal(route, worktree, spec))?.outcome?.handle;
+  if (!handle) throw new Error("agent launch receipt has no result.outcome.handle");
+  await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:design-session handle=${handle} reason=${action.reason} -->\nDesign session 已启动（${action.reason}）`]);
+  return { handle, say: `Design session 已在 Orca 标签页启动（${formatRoute(route)}），请到该标签页参与讨论` };
+}
+
+async function execCloseTicket(flowId, action) {
+  const commit = (await callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%H", "-E", "--grep", `#${action.ticket}([^0-9]|$)`]))
+    .split("\n").filter(Boolean)[0];
+  if (commit === undefined) throw new Error(`flow-${flowId} 上没有引用 #${action.ticket} 的提交，按 Worker 失败处理`);
+  await callGh(["issue", "close", String(action.ticket), "--comment", `已由 flow-${flowId} 的提交 ${commit.slice(0, 10)} 完成（Flow #${flowId}）`]);
+  return { ticket: action.ticket, commit, say: `票 #${action.ticket} 已关闭（${commit.slice(0, 10)}）` };
 }
 
 async function execSetStage(flowId, stage) {
@@ -773,6 +923,8 @@ async function executeAction(flowId, action) {
     return { runId: receipt.runId };
   }
   if (action?.type === "dispatch") return execDispatch(flowId, action);
+  if (action?.type === "launch_design") return execLaunchDesign(flowId, action);
+  if (action?.type === "close_ticket") return execCloseTicket(flowId, action);
   if (action?.type === "set_stage") return execSetStage(flowId, action.stage);
   if (action?.type === "finish") return execFinish(flowId);
   if (action?.type === "reply") {
@@ -986,12 +1138,7 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
     : `node "${dir}/flowctl.mjs"`;
   const prompt = `You are the Coordinator for Flow #${flowId} (${issueUrl}).\n` +
     `First read ${dir}/coordinator.md completely and follow it.\nRun flowctl as: ${flowctl}\n`;
-  const args = ["launch", "--agent", route.agent, "--model", route.model];
-  if (route.effort !== undefined) args.push("--effort", route.effort);
-  args.push("--surface", "terminal", "--worktree", `path:${worktree}`, "--prompt", prompt, "--json");
-  const env = { ...process.env };
-  delete env.ORCA_TERMINAL_HANDLE;
-  await callOrca("agent", args, { env, timeout: 120_000 });
+  await launchTerminal(route, worktree, prompt);
 }
 
 async function runStart(kind, description) {

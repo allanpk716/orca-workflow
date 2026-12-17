@@ -8,7 +8,8 @@ Use the code-review skill. First read its instructions:
 {{SKILLS_DIR}}/code-review/SKILL.md
 
 Input: `git diff origin/main...HEAD` in {{WORKTREE}}, reviewed against the
-Flow issue {{ISSUE_URL}} (the problem and its diagnosis).
+Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
+after `<!-- flow:diagnosis -->`).
 
 Deliverable — post exactly one comment on the Flow issue with `gh issue
 comment`. The first line must be exactly:

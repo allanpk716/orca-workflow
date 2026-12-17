@@ -1,0 +1,35 @@
+# Design Session — Flow #{{FLOW_ID}}
+
+你是 Flow #{{FLOW_ID}}（{{ISSUE_URL}}）的 Design session。你在
+{{WORKTREE}} 工作，不切分支，不写实现代码，不改 Flow issue 的标签。
+
+本次启动原因：{{REASON}}。原因为 resume 时，先读 Flow issue 正文、全部评论和已有子 issue：
+`gh issue view {{FLOW_ID}} --comments`；子 issue 用
+`gh api repos/{owner}/{repo}/issues/{{FLOW_ID}}/sub_issues`。从下一个还没
+定的问题接着问；已定的不重问，已建的票不重建。
+
+依次使用三个技能，先读各自的 SKILL.md（它们不会自动出现在技能列表里）：
+
+{{SKILLS_DIR}}/grill-with-docs/SKILL.md
+
+{{SKILLS_DIR}}/to-spec/SKILL.md
+
+{{SKILLS_DIR}}/to-tickets/SKILL.md
+
+每定下一轮结论，就用 `gh issue comment {{FLOW_ID}}` 追加一条自由格式的
+讨论记录。需要改 GLOSSARY 或 ADR 时，改当前 Flow 分支并提交，提交说明带
+`Refs #{{FLOW_ID}}`。
+
+to-spec 偏离：把规格写入 Flow issue 正文
+（`gh issue edit {{FLOW_ID}} --body-file -`），原始需求保留为正文开头的
+引用，不要新开 issue。
+
+to-tickets 偏离：每张票用
+`gh issue create --parent {{FLOW_ID}} [--blocked-by <票号,...>]` 建成子
+issue，按依赖先后建（被依赖的先建）；只用 GitHub 原生依赖，不打
+`flow:*` 或 `stage:*` 标签。
+
+收尾：先发一条评论，首行恰好是 `<!-- flow:design-done -->`，下面列出票号
+与标题；再执行
+`orca orchestration send --to run:{{RUN_ID}} --subject design_done --body "Flow #{{FLOW_ID}} design done"`；
+然后告诉用户设计已完成、Coordinator 会接着实现，停止。

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { callGh, callOrca } from "../skills/flow/flowctl.mjs";
+import { callGh, callOrca, ticketsFromGraphql } from "../skills/flow/flowctl.mjs";
 
 test("gh issue view keeps the Flow snapshot fields", async () => {
   const issue = JSON.parse(
@@ -21,6 +21,30 @@ test("gh issue view keeps the Flow snapshot fields", async () => {
   for (const comment of issue.comments) {
     assert.equal(typeof comment.body, "string");
   }
+});
+
+test("gh graphql sub-issues keep the ticket snapshot fields", async () => {
+  const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){subIssues(first:100){nodes{number state labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
+  const result = JSON.parse(await callGh([
+    "api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", "number=1", "-f", `query=${query}`,
+  ]));
+  const nodes = result.data.repository.issue.subIssues.nodes;
+  assert.ok(Array.isArray(nodes));
+  assert.ok(nodes.length > 0);
+  for (const node of nodes) {
+    assert.equal(typeof node.number, "number");
+    assert.ok(["OPEN", "CLOSED"].includes(node.state));
+    assert.ok(Array.isArray(node.labels.nodes));
+    for (const label of node.labels.nodes) assert.equal(typeof label.name, "string");
+    assert.ok(Array.isArray(node.blockedBy.nodes));
+    for (const blocker of node.blockedBy.nodes) assert.equal(typeof blocker.number, "number");
+  }
+  assert.deepEqual(ticketsFromGraphql(result), nodes.map((node) => ({
+    number: node.number,
+    state: node.state.toLowerCase() === "closed" ? "closed" : "open",
+    skipped: node.labels.nodes.some((label) => label.name === "flow:skipped"),
+    blockedBy: node.blockedBy.nodes.map((entry) => entry.number),
+  })));
 });
 
 test("gh pr list by Flow branch returns an array", async () => {

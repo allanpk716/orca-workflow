@@ -7,8 +7,8 @@ Use the pr skill to write the PR body. First read its instructions:
 
 {{SKILLS_DIR}}/pr/SKILL.md
 
-Input: the body and comments of {{ISSUE_URL}} — the problem, its diagnosis,
-and the latest review comment.
+Input: the body and comments of {{ISSUE_URL}} — the specification or
+diagnosis, and the latest review comment.
 
 Push the current branch: `git push -u origin flow-{{FLOW_ID}}`. Then create
 the PR with `gh pr create --base main --head flow-{{FLOW_ID}}`; its body must

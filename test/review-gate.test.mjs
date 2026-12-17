@@ -147,7 +147,7 @@ test("flowTasks 解析 round/findings 尾段，gate 任务不属于任何 Stage"
   assert.equal(tasks.some((entry) => ["diagnose", "implement", "review", "pr"].includes(entry.stage)), true);
 });
 
-test("审查、Gate 决定和 Gate-open 标记都能解析并保留评论 URL", () => {
+test("审查标记与 Gate 决定标记都能解析（gate-open 旧标记被忽略）并保留评论 URL", () => {
   assert.deepEqual(parseReviewMarkers([
     { body: "<!-- flow:review round=2 findings=1 tradeoff=no -->\n- x", url: "https://example.test/c/8" },
   ]), [{ round: 2, findings: 1, tradeoff: false, url: "https://example.test/c/8" }]);
@@ -155,7 +155,6 @@ test("审查、Gate 决定和 Gate-open 标记都能解析并保留评论 URL", 
     { body: "<!-- flow:gate-open round=2 -->", url: "https://example.test/c/9" },
     { body: "<!-- flow:gate round=2 choice=fix -->\n用户选择：再修一轮", url: "https://example.test/c/10" },
   ]), [
-    { round: 2, url: "https://example.test/c/9" },
     { round: 2, choice: "fix", url: "https://example.test/c/10" },
   ]);
 });

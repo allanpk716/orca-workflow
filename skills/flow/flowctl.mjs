@@ -168,7 +168,7 @@ export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
 const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
-const GATE_MARKER_RE = /<!--\s*flow:gate(?:-open)? round=(\d+)(?: choice=(pr|fix|stop))?\s*-->/g;
+const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
 export const GATE_OPTIONS = [
   { id: "pr", label: "带遗留 findings 开 PR" },
   { id: "fix", label: "再修一轮" },
@@ -989,11 +989,7 @@ async function execOpenGate(flowId, action) {
   if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
   const taskId = pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", `flow-${flowId} gate round=${action.round}`, "--spec", action.question, "--json"]), "task");
   const gateId = pickId(await callOrca("orchestration", ["gate-create", "--task", taskId, "--question", action.question, "--options", JSON.stringify((action.options ?? GATE_OPTIONS).map((option) => option.label)), "--json"]), "gate");
-  const login = (await callGh(["api", "user", "--jq", ".login"])).trim();
-  if (!login) throw new Error("gh api user returned no login");
-  const options = (action.options ?? GATE_OPTIONS).map((option, index) => `${index + 1}. ${option.label}`).join("\n");
-  await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate-open round=${action.round} -->\n@${login} Flow #${flowId} 需要你决定：${action.question}\n${options}\n请在 Coordinator 标签页回复`]);
-  return { gateId, say: `已开 Gate 并在 Flow issue 提醒 @${login}` };
+  return { gateId, say: "已开 Gate，请在本标签页回复" };
 }
 
 async function execResolveGate(flowId, action) {

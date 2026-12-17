@@ -22,16 +22,16 @@ hook runs the L0 tests and budget check.
 
 ## Flow commands
 
-- `/flow <description>` or `/flow #<issue>`: start a feature Flow.
+- `/flow <description>`: start a feature Flow.
+- `/flow #<issue>`: adopt an existing issue as a Flow (asks feature or fix if
+  its labels do not say).
 - `/flow fix <symptom>`: start a fix Flow.
 - `/flow`: list Flows.
 - `/flow routes`: show the numbered Route menu.
 - `/flow resume <ID>`: resume a Flow.
 - `/flow stop <ID>`: stop a Flow.
 
-The entry skill implements `/flow`, `/flow routes`, `/flow fix`, `/flow
-resume`, and `/flow stop`; unimplemented commands answer "not implemented
-yet". It calls
+The entry skill implements every command above. It calls
 `skills/flow/flowctl.mjs` relative to the skill directory; it is not installed
 into `PATH`.
 

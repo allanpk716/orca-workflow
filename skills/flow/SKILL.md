@@ -5,14 +5,22 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow routes`, `/flow fix`, `/flow resume`, and `/flow stop` are
-implemented.
+Only `/flow`, `/flow routes`, `/flow <description>`, `/flow #<issue>`,
+`/flow fix`, `/flow resume`, and `/flow stop` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
 
-- `/flow <description>` or `/flow #<issue>`: start a feature Flow.
-  - Reply: "not implemented yet"
+- `/flow <description>`: start a feature Flow.
+  - Run `node <this skill directory>/flowctl.mjs start feature "<description>"`.
+  - Relay its output verbatim, then end this conversation turn. Do not wait
+    for orchestration messages and do not check any mailbox.
+- `/flow #<issue>`: adopt an existing issue as a Flow issue.
+  - Run `node <this skill directory>/flowctl.mjs start adopt <issue-number>`.
+  - If the output is "需要类型", ask `#<issue> 是功能还是修复？`; rerun with
+    `--kind feature` or `--kind fix` from the answer.
+  - Relay its output verbatim, then end this conversation turn. Do not wait
+    for orchestration messages and do not check any mailbox.
 - `/flow fix <symptom>`: start a fix Flow.
   - Run `node <this skill directory>/flowctl.mjs start fix "<symptom>"`.
   - Relay its output verbatim, then end this conversation turn. Do not wait

@@ -191,6 +191,22 @@ export function flowFromIssue(id, issue) {
   };
 }
 
+export function adoptPlan({ issue, kind }) {
+  const names = (issue?.labels ?? []).map((label) => (typeof label === "string" ? label : label?.name));
+  const id = issue?.number ?? Number(String(issue?.url ?? "").split("/").at(-1));
+  if (String(issue?.state ?? "").toUpperCase() !== "OPEN") return { refuse: `#${id} 已关闭，不能认领` };
+  const status = ["flow:active", "flow:ready", "flow:stopped", "flow:done"].find((label) => names.includes(label));
+  if (status !== undefined) {
+    return { refuse: `#${id} 已是 Flow（${FLOW_STATUSES[status]}），用 /flow resume ${id} 或 /flow 查看` };
+  }
+  if (kind !== undefined && kind !== "feature" && kind !== "fix") return { refuse: "--kind 只能是 feature 或 fix" };
+  const flowKind = ["flow:feature", "flow:fix"].find((label) => names.includes(label))?.slice("flow:".length);
+  const resolved = kind ?? flowKind ?? (names.includes("bug") ? "fix" : names.includes("enhancement") || names.includes("feature") ? "feature" : undefined);
+  return resolved === undefined ? { needKind: true } : {
+    kind: resolved, labels: [`flow:${resolved}`, "flow:active", resolved === "feature" ? "stage:design" : "stage:diagnose"],
+  };
+}
+
 export function ticketsFromGraphql(json) {
   return (json?.data?.repository?.issue?.subIssues?.nodes ?? []).map((node) => ({
     number: node.number,
@@ -570,7 +586,7 @@ export async function fetchRoutesCatalog(call = callOrca) {
 }
 
 async function viewIssue(flowId, gh = callGh) {
-  return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,body,title,url,comments"]));
+  return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,state,body,title,url,comments"]));
 }
 
 async function flowWorktree(flowId, git = callGit) {
@@ -1141,24 +1157,48 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
   await launchTerminal(route, worktree, prompt);
 }
 
-async function runStart(kind, description) {
-  if (kind !== "fix" || !description) throw new Error('usage: start fix "<symptom>"');
-  const { routes, root } = await preflight();
-  const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
-  const issueUrl = (await callGh(["issue", "create", "--title", title, "--body", description, "--label", "flow:fix,flow:active,stage:diagnose"])).trim();
-  const flowId = Number(issueUrl.split("/").at(-1));
-  if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> [--kind feature|fix]';
+
+async function finishStart(flowId, issueUrl, kind, { routes, root, text }) {
   await createWorktreeFromMain(flowId, root);
   const worktree = await flowWorktree(flowId);
   if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
   await launchCoordinator(flowId, issueUrl, worktree, routes);
-  const { text } = await readAndParseRoutes();
   console.log(`Flow ID: ${flowId}`);
   console.log(`Issue: ${issueUrl}`);
   console.log(`Worktree: ${worktree}`);
+  console.log(`Type: ${kind}`);
   console.log("Routes:");
   process.stdout.write(text);
   console.log("Coordinator 已在 Orca 标签页启动，本会话到此结束");
+}
+
+async function runStart(kind, args = []) {
+  if (kind === "adopt") {
+    const [issueValue, flag, requestedKind, ...extra] = args;
+    if (issueValue === undefined || extra.length > 0 || (flag !== undefined && (flag !== "--kind" || requestedKind === undefined))) throw new Error(START_USAGE);
+    const flowId = flowIdArgument(issueValue);
+    const issue = await viewIssue(flowId);
+    const plan = adoptPlan({ issue, kind: requestedKind });
+    if (plan.needKind) {
+      console.log(`需要类型：#${flowId} 是功能还是修复？用 start adopt ${flowId} --kind feature|fix 重跑`);
+      process.exitCode = 3;
+      return;
+    }
+    if (plan.refuse) throw new Error(plan.refuse);
+    const prepared = await preflight();
+    await callGh(["issue", "edit", String(flowId), "--add-label", plan.labels.join(",")]);
+    return finishStart(flowId, issue.url, plan.kind, prepared);
+  }
+  const description = args.join(" ").trim();
+  if ((kind !== "feature" && kind !== "fix") || !description) throw new Error(START_USAGE);
+  const prepared = await preflight();
+  const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
+  const labels = [`flow:${kind}`, "flow:active", kind === "feature" ? "stage:design" : "stage:diagnose"].join(",");
+  const issueUrl = (await callGh(["issue", "create", "--title", title, "--body", description, "--label", labels])).trim();
+  const flowId = Number(issueUrl.split("/").at(-1));
+  if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+  return finishStart(flowId, issueUrl, kind, prepared);
 }
 
 function lineCount(content) {
@@ -1250,7 +1290,7 @@ async function runCli() {
     preflight: runPreflight,
     install: () => runInstall(process.argv.slice(3)),
     uninstall: () => runUninstall(process.argv.slice(3)),
-    start: () => runStart(first, rest.join(" ")),
+    start: () => runStart(first, rest),
     next: () => runNext(flowIdArgument(first)),
     status: runStatus,
     stop: () => runStop(first === undefined ? null : flowIdArgument(first)),

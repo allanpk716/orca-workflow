@@ -130,15 +130,18 @@ test("resume 到 stage:implement：新 Run 没有任务时重新派发", () => {
   });
 });
 
-test("resume 到 stage:review：round=1 标记推进到 pr", () => {
+test("resume 到 stage:review：round=1 findings=2 派发修复", () => {
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }],
-  })), { type: "set_stage", stage: "pr" });
+  })), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
 });
 
 test("resume 到 stage:review：没有标记时重新派发", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" } })), {
-    type: "dispatch", stage: "review", attempt: 1,
+    type: "dispatch", stage: "review", attempt: 1, round: 1,
     route: { agent: "claude", model: "opus", effort: "high" },
   });
 });

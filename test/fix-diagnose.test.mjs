@@ -27,7 +27,7 @@ function json(name) {
 function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "fix", status: "active", stage: "diagnose", diagnosis: false, ...flow },
-    tickets: [], reviews: [], commits: 0, pr: null, lastEvent: null,
+    tickets: [], reviews: [], commits: 0, fixRounds: [], gateChoices: [], pendingGate: null, pr: null, lastEvent: null,
     routes: parseRoutes(DEFAULT_ROUTES_TEXT),
     run: { id: "run_6dec4d2e47b7" }, tasks: [],
     ...overrides,
@@ -104,7 +104,7 @@ test("implement task failed → escalate with the raw task result", () => {
 
 test("stage:review with no tasks → dispatch review attempt 1", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" } })), {
-    type: "dispatch", stage: "review", attempt: 1,
+    type: "dispatch", stage: "review", attempt: 1, round: 1,
     route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
@@ -113,11 +113,14 @@ test("stage:review with an active review task → wait", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("review", "active")] })), { type: "wait" });
 });
 
-test("review round=1 marker → set_stage pr", () => {
+test("review round=1 findings=2 → dispatch review-fix Worker", () => {
   const action = decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }], tasks: [task("review", "done")],
   }));
-  assert.deepEqual(action, { type: "set_stage", stage: "pr" });
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
 });
 
 test("review done without a round=1 marker → escalate", () => {
@@ -126,11 +129,11 @@ test("review done without a round=1 marker → escalate", () => {
   assert.match(action.message, /没有 flow:review round=1 标记/);
 });
 
-test("review done with only a round=2 marker → escalate", () => {
+test("review round=2 findings=1 → open a Gate", () => {
   const action = decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 2, findings: 1, tradeoff: false }], tasks: [task("review", "done")],
   }));
-  assert.equal(action.type, "escalate");
+  assert.equal(action.type, "open_gate");
 });
 
 test("review task failed → escalate with the raw task result", () => {
@@ -211,7 +214,10 @@ test("review markers render and parse back", () => {
   assert.deepEqual(parseReviewMarkers([
     { body: "Findings:\n<!-- flow:review round=1 findings=3 tradeoff=yes -->\n- x" },
     { body: renderReviewMarker({ round: 2, findings: 0, tradeoff: false }) },
-  ]), [{ round: 1, findings: 3, tradeoff: true }, { round: 2, findings: 0, tradeoff: false }]);
+  ]), [
+    { round: 1, findings: 3, tradeoff: true, url: null },
+    { round: 2, findings: 0, tradeoff: false, url: null },
+  ]);
 });
 
 test("comments without review markers are ignored", () => {

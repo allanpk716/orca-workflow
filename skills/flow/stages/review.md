@@ -14,10 +14,13 @@ after `<!-- flow:diagnosis -->`).
 Deliverable — post exactly one comment on the Flow issue with `gh issue
 comment`. The first line must be exactly:
 
-`<!-- flow:review round=1 findings=<K> tradeoff=<yes|no> -->`
+`<!-- flow:review round={{ROUND}} findings=<K> tradeoff=<yes|no> -->`
 
 K is the number of findings; use tradeoff=yes when a human must weigh
 something. Write the findings below that line.
+
+For round 2 or later, the previous round's findings already have review-fix
+commits; review the complete diff again.
 
 Do not change code, do not commit, and do not touch labels.
 

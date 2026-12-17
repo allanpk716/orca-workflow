@@ -19,7 +19,8 @@ function ticket(number, overrides = {}) {
 function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "feature", status: "active", stage: "design", ...flow },
-    tickets: [], commitRefs: [], designDone: false, designSessions: [],
+    tickets: [], commitRefs: [], fixRounds: [], gateChoices: [], pendingGate: null,
+    designDone: false, designSessions: [],
     reviews: [], commits: 0, pr: null, lastEvent: null, routes,
     run: { id: "run_1" }, tasks: [], ...overrides,
   };
@@ -148,6 +149,12 @@ test("flowTasks：解析 ticket，fix 标题的 ticket 为 null", () => {
 });
 
 test("feature 的 review 与 pr 复用 fix 路径", () => {
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }],
+  })), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 0, tradeoff: false }],
   })), { type: "set_stage", stage: "pr" });

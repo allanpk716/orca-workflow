@@ -11,6 +11,11 @@ Loop:
    - `exit` → tell the user the reason and stop.
    - `escalate` → show `message` verbatim, then stop and wait for user
      instructions; if the user says continue, restart the loop.
+   - `await_gate` → print `question` and numbered `options`, then wait for the
+     user's natural-language answer. Map it to one option id; if unclear, ask
+     once. Run `flowctl exec <ID>` with
+     `{"type":"resolve_gate","gateId":"<id>","round":<round>,"choice":"<id>"}`,
+     then restart the loop.
    - `finish` → run `flowctl exec <ID> '<action JSON verbatim>'`; it prints
      the result and closes this tab itself, so do nothing afterwards.
    - any other action → run `flowctl exec <ID> '<action JSON verbatim>'`.

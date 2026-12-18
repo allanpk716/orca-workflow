@@ -11,6 +11,7 @@ import {
   createRoutesFile,
   createSubIssue,
   createTerminal,
+  dumpFailureTerminals,
   drive,
   flowPRs,
   formatDuration,
@@ -133,6 +134,7 @@ async function runTryStage({ name, spec, driveOptions, verify }) {
   } catch (error) {
     failure = error;
   } finally {
+    if (failure) await dumpFailureTerminals(context, failure).catch((error) => log(`terminal dump failed: ${error.message}`));
     const cleanupErrors = await cleanup(context);
     if (cleanupErrors.length > 0 && failure === null) failure = new Error(`cleanup failed:\n- ${cleanupErrors.join("\n- ")}`);
     else if (cleanupErrors.length > 0) log(`cleanup warnings: ${cleanupErrors.join(" | ")}`);

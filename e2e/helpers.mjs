@@ -313,6 +313,7 @@ export function makeDesignInteractor({ maxSends = 3, minAgeMs = 30_000, cooldown
   const state = { sent: 0, lastAt: 0, bornAt: Date.now() };
   return async (context) => {
     if (!context.designHandle || state.sent >= maxSends) return;
+    if (context.flowId && hasDesignDone((await issueView(context.flowId, "comments")).comments)) return;
     const age = Date.now() - state.bornAt;
     if (age < minAgeMs || Date.now() - state.lastAt < cooldownMs) return;
     const terminal = await readTerminal(context.designHandle, 100).catch(() => ({}));
@@ -324,6 +325,105 @@ export function makeDesignInteractor({ maxSends = 3, minAgeMs = 30_000, cooldown
     state.sent += 1;
     state.lastAt = Date.now();
   };
+}
+
+export function hasDesignDone(comments) {
+  return (comments ?? []).some((comment) => String(comment.body ?? "").trim().startsWith("<!-- flow:design-done -->"));
+}
+
+export function designSessionHandles(comments) {
+  const handles = [];
+  for (const comment of comments ?? []) {
+    const match = String(comment.body ?? "").match(/<!--\s*flow:design-session handle=(term_[^ ]+)/);
+    if (match) handles.push(match[1]);
+  }
+  return [...new Set(handles)];
+}
+
+async function runIdsFor(context) {
+  const listed = context.flowId ? await runListFor(context.flowId).catch(() => []) : [];
+  return [...new Set([...(context.runId ? [context.runId] : []), ...listed.map((run) => run.id)])].filter(Boolean);
+}
+
+async function addRunCoordinatorTargets(context, targets) {
+  for (const runId of await runIdsFor(context)) {
+    const handle = (await runShow(runId).catch(() => null))?.run?.coordinator_handle;
+    if (handle) targets.push({ role: "coordinator", handle, runId });
+  }
+}
+
+async function addWorkerTargets(context, targets) {
+  for (const runId of await runIdsFor(context)) {
+    const workers = await orca(["orchestration", "worker-list", "--run", runId, "--json"], { timeout: 60_000 }).catch(() => null);
+    for (const worker of workers?.workers ?? []) {
+      if (!worker.terminal) continue;
+      targets.push({
+        role: "worker",
+        handle: worker.terminal,
+        runId,
+        taskId: worker.taskId ?? null,
+        dispatchId: worker.dispatchId ?? null,
+        liveness: worker.liveness ?? null,
+      });
+    }
+  }
+}
+
+function dumpFileSafe(value) {
+  return String(value).replace(/[^a-zA-Z0-9_.-]/g, "_");
+}
+
+export async function dumpFailureTerminals(context, failure) {
+  if (!context?.flowId && !context?.worktree) return null;
+  const directory = (await run("mktemp", ["-d"])).trim();
+  const targets = [];
+  if (context.coordinatorHandle) targets.push({ role: "coordinator", handle: context.coordinatorHandle, runId: context.runId ?? null });
+  else if (context.terminalHandle) targets.push({ role: "coordinator", handle: context.terminalHandle, runId: context.runId ?? null });
+  await addRunCoordinatorTargets(context, targets).catch(() => {});
+  const issue = context.flowId ? await issueView(context.flowId, "comments").catch(() => ({})) : {};
+  const designHandles = new Set([
+    ...(context.designHandle ? [context.designHandle] : []),
+    ...designSessionHandles(issue.comments),
+  ]);
+  for (const handle of designHandles) targets.push({ role: "design", handle, runId: context.runId ?? null });
+  await addWorkerTargets(context, targets).catch(() => {});
+
+  const seen = new Set();
+  const unique = targets.filter((target) => {
+    if (!target.handle || seen.has(`${target.role}:${target.handle}`)) return false;
+    seen.add(`${target.role}:${target.handle}`);
+    return true;
+  });
+  const summary = { directory, failure: String(failure?.message ?? failure ?? ""), flowId: context.flowId ?? null, worktree: context.worktree ?? null, terminals: [] };
+
+  for (const [index, target] of unique.entries()) {
+    const read = await readTerminal(target.handle, 240).catch((error) => ({ readError: String(error.message) }));
+    const tail = (read.tail ?? []).map((line) => String(line));
+    const metadata = [
+      `role: ${target.role}`,
+      `handle: ${target.handle}`,
+      `runId: ${target.runId ?? "unknown"}`,
+      ...target.taskId ? [`taskId: ${target.taskId}`] : [],
+      ...target.dispatchId ? [`dispatchId: ${target.dispatchId}`] : [],
+      ...target.liveness ? [`liveness: ${target.liveness}`] : [],
+      `status: ${read.status ?? "unknown"}`,
+      `source: ${read.source ?? "unknown"}`,
+      `truncated: ${read.truncated ?? "unknown"}`,
+      `limited: ${read.limited ?? "unknown"}`,
+      `returnedLineCount: ${read.returnedLineCount ?? tail.length}`,
+      ...read.readError ? [`readError: ${read.readError}`] : [],
+      "tail:",
+    ];
+    const file = path.join(directory, `${String(index + 1).padStart(2, "0")}-${dumpFileSafe(target.role)}-${dumpFileSafe(target.handle)}.txt`);
+    await fs.writeFile(file, [...metadata, ...tail].join("\n"), "utf8");
+    summary.terminals.push({ role: target.role, handle: target.handle, file, status: read.status ?? "unknown" });
+    log(`failure terminal dump: ${file}`);
+    console.log(`===== ${target.role} ${target.handle} (last ${Math.min(40, tail.length)} lines) =====`);
+    console.log(tail.slice(-40).join("\n") || "(no terminal output)");
+  }
+  await fs.writeFile(path.join(directory, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+  log(`failure terminal dump directory: ${directory}${unique.length === 0 ? " (no terminals found)" : ""}`);
+  return directory;
 }
 
 async function stopLiveWorkers(flowId, worktree) {

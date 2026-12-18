@@ -8,9 +8,11 @@ import {
   closeTerminal,
   createRoutesFile,
   createTerminal,
+  dumpFailureTerminals,
   flowPRs,
   flowctl,
   formatDuration,
+  hasDesignDone,
   issueView,
   log,
   pendingGates,
@@ -48,6 +50,7 @@ function designHandle(issue) {
 async function answerDesign(issue, sent) {
   const handle = designHandle(issue);
   if (handle === null) return;
+  if (hasDesignDone(issue.comments)) return;
   if (!sent.has(handle)) sent.set(handle, { at: Date.now(), count: 0, lastAt: 0 });
   const state = sent.get(handle);
   if (state.count >= 3) return;
@@ -125,9 +128,11 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
       if (runId === null) {
         const [run] = await runListFor(flowId);
         if (run) runId = run.id;
+        context.runId = runId;
       }
       if (runId !== null && coordinatorHandle === null) {
         coordinatorHandle = (await runShow(runId))?.run?.coordinator_handle ?? null;
+        context.coordinatorHandle = coordinatorHandle;
       }
       if (runId !== null && coordinatorHandle !== null && !bindingChecked) {
         assert.equal(await runCurrentFor(coordinatorHandle), runId, "Coordinator terminal is not bound to the Flow Run");
@@ -167,6 +172,9 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
   } catch (error) {
     failure = error;
   } finally {
+    if (failure && context) {
+      await dumpFailureTerminals(context, failure).catch((error) => log(`terminal dump failed: ${error.message}`));
+    }
     if (launcherHandle) await closeTerminal(launcherHandle);
     if (context) {
       const errors = await cleanup(context);

@@ -148,6 +148,7 @@ export const FLOW_LABELS = [
 ];
 
 export const WAIT_LIMIT_MS = 1_440_000;
+export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
 const CHANGE_REQUEST_MARKER = "<!-- flow:change-request -->";
@@ -188,9 +189,7 @@ export function adoptPlan({ issue, kind }) {
   const id = issue?.number ?? Number(String(issue?.url ?? "").split("/").at(-1));
   if (String(issue?.state ?? "").toUpperCase() !== "OPEN") return { refuse: `#${id} 已关闭，不能认领` };
   const status = ["flow:active", "flow:ready", "flow:stopped", "flow:done"].find((label) => names.includes(label));
-  if (status !== undefined) {
-    return { refuse: `#${id} 已是 Flow（${FLOW_STATUSES[status]}），用 /flow resume ${id} 或 /flow 查看` };
-  }
+  if (status !== undefined) return { refuse: `#${id} 已是 Flow（${FLOW_STATUSES[status]}），用 /flow resume ${id} 或 /flow 查看` };
   if (kind !== undefined && kind !== "feature" && kind !== "fix") return { refuse: "--kind 只能是 feature 或 fix" };
   const flowKind = ["flow:feature", "flow:fix"].find((label) => names.includes(label))?.slice("flow:".length);
   const resolved = kind ?? flowKind ?? (names.includes("bug") ? "fix" : names.includes("enhancement") || names.includes("feature") ? "feature" : undefined);
@@ -568,6 +567,15 @@ export function parseDurationMs(value) {
 }
 
 export const reportWaitMs = (reportedAt, intervalMs, now) => reportedAt == null ? 0 : Number(reportedAt) + Number(intervalMs) - Number(now);
+
+export async function retryTransient(attempt, delaysMs = [1_000, 2_000, 4_000, 8_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  for (const delay of [...delaysMs, null]) {
+    const run = await attempt();
+    if (run.code === 0 || delay === null || !TRANSIENT_ORCA_RE.test(`${run.stderr}\n${run.stdout}`)) return run;
+    await sleep(delay);
+  }
+}
+
 function checkMessage(message) {
   const type = typeof message?.type === "string" ? message.type : "other";
   const kind = type === "question" || type === "worker_done" ? type : "other";
@@ -1195,7 +1203,8 @@ async function runWait(flowId) {
   const remaining = reportWaitMs(previous?.reportedAt, intervalMs, Date.now());
   if (remaining <= 0) return reportDue();
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const run = await runProcess("orca", ["orchestration", "check", "--wait", "--timeout-ms", String(timeoutMs), "--json"], { timeoutMs: timeoutMs + 60_000 });
+  const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(timeoutMs), "--json"];
+  const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: timeoutMs + 60_000 }));
   if (run.signal === "SIGINT" || run.code === 130) return console.log(JSON.stringify({ type: "interrupted" }));
   if (run.code !== 0) throw new Error([run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`);
   const result = parseCheckOutput(run.stdout);
@@ -1416,23 +1425,12 @@ async function runStart(kind, args = []) {
 }
 
 async function runRoutes(command, args = []) {
-  if (command === "default") {
-    process.stdout.write(DEFAULT_ROUTES_TEXT);
-    return;
-  }
-
-  if (command === "show") {
-    const { text } = await readAndParseRoutes();
-    process.stdout.write(text);
-    return;
-  }
-
+  if (command === "default") return process.stdout.write(DEFAULT_ROUTES_TEXT);
+  if (command === "show") return process.stdout.write((await readAndParseRoutes()).text);
   if (command === "menu" && args[0] === "--json") {
-    const { routes } = await readAndParseRoutes();
-    console.log(JSON.stringify(buildRoutesMenu(routes, await fetchRoutesCatalog()), null, 2));
+    console.log(JSON.stringify(buildRoutesMenu((await readAndParseRoutes()).routes, await fetchRoutesCatalog()), null, 2));
     return;
   }
-
   if (command === "set") {
     const { text } = await readAndParseRoutes(routesFilePath(), { complete: false });
     const [key, ...values] = args;

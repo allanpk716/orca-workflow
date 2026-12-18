@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import fs from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -152,6 +153,9 @@ const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
 const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
+const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
+const PROGRESS_STAGE_RE = /^(\w+)@(\d+)@(\S+)$/;
+const PROGRESS_ROUTE_KEYS = { design: "design", diagnose: "diagnose", implement: "implement", review: "review", pr: "implement" };
 const option = (id, label) => ({ id, label });
 export const GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
 const failureOptions = (id, label) => [option("retry", "再试一次"), option("reroute", "先改 Route 再试"), option(id, label)];
@@ -361,6 +365,61 @@ export function parseGateMarkers(comments) {
     .map((match) => ({ round: Number(match[1]), ...(match[2] ? { choice: match[2] } : {}), url: comment?.url ?? null })));
 }
 
+export function parseProgress(comments) {
+  for (const comment of comments ?? []) {
+    const match = PROGRESS_MARKER_RE.exec(String(comment?.body ?? "").split("\n")[0].trim());
+    if (!match) continue;
+    const entries = String(match[2]).split(",").filter(Boolean);
+    const stages = entries.map((entry) => PROGRESS_STAGE_RE.exec(entry))
+      .filter(Boolean).map((entry) => ({ stage: entry[1], at: Number(entry[2]), route: entry[3] }));
+    if (stages.length !== entries.length) continue;
+    return { commentUrl: comment?.url ?? null, reportedAt: Number(match[1]), stages, done: match[3] === undefined ? null : Number(match[3]) };
+  }
+  return null;
+}
+
+const progressRoute = (route) => typeof route === "string" ? route.replaceAll(" ", "") : [route?.agent, route?.model, route?.effort].filter(Boolean).join("/");
+function formatElapsed(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (minutes < 60) return minutes === 0 ? "<1m" : `${minutes}m`;
+  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+const ticketState = (ticket, tasks) => ticket.state === "closed" ? "已完成" : ticket.skipped ? "已放下" :
+  (tasks ?? []).some((task) => task.status === "active" && task.ticket === ticket.number) ? "进行中" : "待做";
+const taskUnit = (task) => task.ticket != null ? `票 #${task.ticket}` : task.findingsRound != null ? `第 ${task.findingsRound} 轮修复` :
+  task.round != null ? `第 ${task.round} 轮` : "整个 Flow";
+const outputAge = (task, now) => typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
+
+export function progressReport(snapshot, previous = null, { done = false } = {}) {
+  const flow = snapshot.flow ?? {};
+  const stages = (previous?.stages ?? []).map(({ stage, at, route }) => ({ stage, at, route }));
+  if (flow.stage !== null && flow.stage !== undefined && (stages.length === 0 || stages.at(-1).stage !== flow.stage)) {
+    stages.push({ stage: flow.stage, at: snapshot.now, route: progressRoute(snapshot.routes?.routes?.[PROGRESS_ROUTE_KEYS[flow.stage] ?? flow.stage]) });
+  }
+  const state = { reportedAt: snapshot.now, stages, done: done ? snapshot.now : previous?.done ?? null };
+  const rows = state.stages.map((entry, index) => ({ ...entry, duration: (state.stages[index + 1]?.at ?? state.done ?? snapshot.now) - entry.at }));
+  const lines = [done ? `Flow #${flow.id} 完成汇总` : `Flow #${flow.id} 进度`];
+  if (!done) {
+    const current = state.stages.at(-1);
+    if (current !== undefined) lines.push(`当前 Stage：${current.stage}，已持续 ${formatElapsed(snapshot.now - current.at)}`);
+    if (state.stages[0] !== undefined) lines.push(`Flow 已运行 ${formatElapsed(snapshot.now - state.stages[0].at)}`);
+    const tickets = (snapshot.tickets ?? []).map((ticket) => `#${ticket.number} ${ticketState(ticket, snapshot.tasks)}`).join("、");
+    if (flow.kind === "feature") lines.push(`票状态：${tickets || "无"}`);
+    const active = (snapshot.tasks ?? []).filter((task) => task.status === "active");
+    lines.push(active.length > 0 ? "Worker：" : "Worker：无");
+    for (const task of active) {
+      lines.push(`- Stage ${task.stage}，${taskUnit(task)}，attempt ${task.attempt ?? "?"}，最近输出 ${outputAge(task, snapshot.now)}`);
+    }
+  }
+  lines.push("Stage 记录：");
+  for (const row of rows) lines.push(`- Stage ${row.stage}：Route ${row.route}，耗时 ${formatElapsed(row.duration)}`);
+  if (done) lines.push(`总耗时：${formatElapsed((state.done ?? snapshot.now) - (state.stages[0]?.at ?? snapshot.now))}`);
+  const stagesText = state.stages.map(({ stage, at, route }) => `${stage}@${at}@${route}`).join(",");
+  const marker = `<!-- flow:progress reported=${state.reportedAt} stages=${stagesText}${state.done === null ? "" : ` done=${state.done}`} -->`;
+  return { state, body: `${marker}\n${lines.join("\n")}`, text: lines.join("\n") };
+}
+
 const unitDispatch = (snapshot, unit, attempt, previous) => ({ type: "dispatch", ...unit.dispatch, attempt, route: snapshot.routes.routes[unit.routeKey], ...(attempt > 1 ? { previous } : {}) });
 
 function failureGate(snapshot, unit, last, reason, quota) {
@@ -498,6 +557,7 @@ export function parseDurationMs(value) {
   return Number(match[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[match[2]];
 }
 
+export const reportWaitMs = (reportedAt, intervalMs, now) => reportedAt == null ? 0 : Number(reportedAt) + Number(intervalMs) - Number(now);
 function checkMessage(message) {
   const type = typeof message?.type === "string" ? message.type : "other";
   const kind = type === "question" || type === "worker_done" ? type : "other";
@@ -676,7 +736,7 @@ async function collectSnapshot(flowId) {
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
   const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
   return {
-    flow, tickets, reviews: parseReviewMarkers(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
+    flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
     commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
@@ -1024,13 +1084,14 @@ async function execSetStage(flowId, stage) {
     .map((label) => label.name ?? label)
     .filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
   await callGh(issueEditArgs(flowId, `stage:${stage}`, remove));
-  return { stage };
+  return { stage, report: await writeProgress(flowId) };
 }
 
 async function execFinish(flowId) {
   const pr = await flowPullRequest(flowId);
   await callGh(issueEditArgs(flowId, "flow:ready", ["flow:active"]));
-  console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出` }));
+  const report = await writeProgress(flowId, { done: true });
+  console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出`, report }));
   // Without --terminal Orca closes the worktree's active tab, not the caller's.
   const self = process.env.ORCA_TERMINAL_HANDLE;
   if (self) await callOrca("terminal", ["close", "--terminal", self, "--tab", "--json"]).catch(() => {});
@@ -1058,6 +1119,16 @@ async function executeAction(flowId, action) {
   throw new Error(`exec action not implemented: ${action?.type ?? "(missing type)"}`);
 }
 
+async function writeProgress(flowId, { done = false } = {}) {
+  const snapshot = await collectSnapshot(flowId);
+  const { body, text } = progressReport(snapshot, snapshot.progress, { done });
+  const commentId = Number(String(snapshot.progress?.commentUrl ?? "").match(/(?:issues\/comments\/|issuecomment-)(\d+)/)?.[1]);
+  const args = commentId > 0 ? ["api", "-X", "PATCH", `repos/{owner}/{repo}/issues/comments/${commentId}`, "-f", `body=${body}`] :
+    ["issue", "comment", String(flowId), "--body", body];
+  await callGh(args);
+  return text;
+}
+
 function flowIdArgument(value) {
   const flowId = Number(value);
   if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`invalid Flow ID: ${value ?? "(missing)"}`);
@@ -1079,12 +1150,22 @@ async function runExec(flowId, actionJson) {
 
 async function runWait(flowId) {
   flowIdArgument(flowId);
+  const previous = parseProgress((await viewIssue(flowId)).comments);
   const { routes } = await readAndParseRoutes();
-  const timeoutMs = Math.min(parseDurationMs(routes.reportInterval), WAIT_LIMIT_MS);
+  const intervalMs = parseDurationMs(routes.reportInterval);
+  const reportDue = async () => console.log(JSON.stringify({ type: "report_due", report: await writeProgress(flowId) }));
+  const remaining = reportWaitMs(previous?.reportedAt, intervalMs, Date.now());
+  if (remaining <= 0) return reportDue();
+  const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
   const run = await runProcess("orca", ["orchestration", "check", "--wait", "--timeout-ms", String(timeoutMs), "--json"], { timeoutMs: timeoutMs + 60_000 });
   if (run.signal === "SIGINT" || run.code === 130) return console.log(JSON.stringify({ type: "interrupted" }));
   if (run.code !== 0) throw new Error([run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`);
-  console.log(JSON.stringify(parseCheckOutput(run.stdout)));
+  const result = parseCheckOutput(run.stdout);
+  if (result.type === "messages") {
+    return console.log(JSON.stringify({ type: "messages", messages: result.messages, report: await writeProgress(flowId) }));
+  }
+  if (reportWaitMs(previous?.reportedAt, intervalMs, Date.now()) <= 0) return reportDue();
+  console.log(JSON.stringify({ type: "timeout" }));
 }
 
 function preflightFailure(message, fix) {
@@ -1341,6 +1422,7 @@ async function runCli() {
     resume: () => printLines(resumeFlow(flowIdArgument(first))),
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
+    report: async () => console.log(await writeProgress(flowIdArgument(first))),
   };
   if (!Object.hasOwn(commands, command)) {
     console.error(`not implemented: ${command ?? "(missing subcommand)"}`);
@@ -1350,11 +1432,11 @@ async function runCli() {
   await commands[command]();
 }
 
-const invokedDirectly =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+function invokedDirectly() {
+  try { return process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; }
+}
 
-if (invokedDirectly) {
+if (invokedDirectly()) {
   runCli().catch((error) => {
     console.error(`flowctl: ${error.message}`);
     if (error.fix) console.error(`fix: ${error.fix}`);

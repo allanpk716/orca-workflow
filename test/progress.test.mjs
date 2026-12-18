@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DEFAULT_ROUTES_TEXT,
+  parseProgress,
+  parseRoutes,
+  progressReport,
+  reportWaitMs,
+} from "../skills/flow/flowctl.mjs";
+
+const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const now = 1_700_000_000_000;
+const commentUrl = "https://github.com/allanpk716/orca-workflow/issues/7#issuecomment-123";
+
+function ticket(number, overrides = {}) {
+  return { number, state: "open", skipped: false, blockedBy: [], ...overrides };
+}
+
+function task(overrides = {}) {
+  return { id: "task_1", stage: "implement", ticket: 5, attempt: 1, status: "active", ...overrides };
+}
+
+function snapshot(overrides = {}) {
+  return {
+    flow: { id: 7, kind: "feature", status: "active", stage: "implement", title: "Progress reporting" },
+    tickets: [], reviews: [], pendingGate: null, commits: 0, commitRefs: [], fixRounds: [],
+    gateChoices: [], designDone: false, designSessions: [], lastEvent: null,
+    routes, run: { id: "run_1" }, tasks: [], now, ...overrides,
+  };
+}
+
+test("reportWaitMs：无上次汇报、未到点、到点和超过", () => {
+  assert.equal(reportWaitMs(null, 10 * 60_000, now), 0);
+  assert.equal(reportWaitMs(now - 5 * 60_000, 10 * 60_000, now), 5 * 60_000);
+  assert.equal(reportWaitMs(now - 10 * 60_000, 10 * 60_000, now), 0);
+  assert.equal(reportWaitMs(now - 11 * 60_000, 10 * 60_000, now), -60_000);
+});
+
+test("progressReport：首次追加当前 Stage，同 Stage 不重复，Stage 变化追加", () => {
+  const first = progressReport(snapshot());
+  assert.deepEqual(first.state, {
+    reportedAt: now, stages: [{ stage: "implement", at: now, route: "codex/glm-5.3/high" }], done: null,
+  });
+  const same = progressReport(snapshot(), first.state);
+  assert.equal(same.state.stages.length, 1);
+  const changed = progressReport(snapshot({ flow: { ...snapshot().flow, stage: "review" } }), same.state);
+  assert.deepEqual(changed.state.stages, [
+    { stage: "implement", at: now, route: "codex/glm-5.3/high" },
+    { stage: "review", at: now, route: "claude/opus/high" },
+  ]);
+});
+
+test("progressReport：票状态、active 任务和最近输出", () => {
+  const data = snapshot({
+    tickets: [ticket(1, { state: "closed" }), ticket(2), ticket(3), ticket(4, { skipped: true })],
+    tasks: [
+      task({ id: "task_2", ticket: 2, attempt: 2, lastOutputAt: now - 5 * 60_000 }),
+      task({ id: "task_3", stage: "review", ticket: undefined, round: 1 }),
+    ],
+  });
+  const report = progressReport(data);
+  assert.match(report.text, /#1 已完成/);
+  assert.match(report.text, /#2 进行中/);
+  assert.match(report.text, /#3 待做/);
+  assert.match(report.text, /#4 已放下/);
+  assert.match(report.text, /Stage review，第 1 轮，attempt 1，最近输出 无输出记录/);
+  assert.match(report.text, /Stage implement，票 #2，attempt 2，最近输出 5m 前/);
+});
+
+test("progressReport：fix Flow 没有票也不报错", () => {
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, kind: "fix", stage: "diagnose" },
+    tasks: [task({ stage: "diagnose", ticket: undefined })],
+  }));
+  assert.match(report.text, /Flow #7 进度/);
+  assert.doesNotMatch(report.text, /票状态/);
+  assert.match(report.text, /Stage diagnose，整个 Flow/);
+});
+
+test("progressReport：完成汇总包含每个 Stage 的 Route、耗时和总耗时", () => {
+  const previous = {
+    reportedAt: now - 5 * 60_000,
+    stages: [
+      { stage: "design", at: now - 65 * 60_000, route: "claude/opus/high" },
+      { stage: "implement", at: now - 5 * 60_000, route: "codex/glm-5.3/high" },
+    ],
+    done: null,
+  };
+  const report = progressReport(snapshot(), previous, { done: true });
+  assert.match(report.text, /Flow #7 完成汇总/);
+  assert.match(report.text, /Stage design：Route claude\/opus\/high，耗时 1h00m/);
+  assert.match(report.text, /Stage implement：Route codex\/glm-5\.3\/high，耗时 5m/);
+  assert.match(report.text, /总耗时：1h05m/);
+});
+
+test("progressReport body 可以解析回同一份 state，多条标记取第一条，无标记返回 null", () => {
+  const report = progressReport(snapshot(), null, { done: true });
+  assert.deepEqual(parseProgress([{ body: report.body, url: commentUrl }]), { commentUrl, ...report.state });
+  const first = progressReport(snapshot({ now: now - 20_000 })).body;
+  const second = progressReport(snapshot({ now: now - 10_000 })).body;
+  assert.equal(parseProgress([{ body: first }, { body: second }]).reportedAt, now - 20_000);
+  assert.equal(parseProgress([{ body: "普通评论" }, { body: "<!-- flow:review round=1 findings=0 tradeoff=no -->" }]), null);
+});
+
+test("软链调用 flowctl 与真实路径行为一致", async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "flowctl-progress-"));
+  try {
+    const skillDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../skills/flow");
+    const link = path.join(temp, "flow");
+    await fs.symlink(skillDir, link, "dir");
+    const args = [path.join(link, "flowctl.mjs"), "definitely-not-a-command"];
+    const linked = spawnSync(process.execPath, args, { encoding: "utf8" });
+    const real = spawnSync(process.execPath, [path.join(skillDir, "flowctl.mjs"), "definitely-not-a-command"], { encoding: "utf8" });
+    assert.equal(linked.status, real.status);
+    assert.equal(linked.stdout, real.stdout);
+    assert.equal(linked.stderr, real.stderr);
+    assert.notEqual(linked.status, 0);
+    assert.match(linked.stderr, /not implemented: definitely-not-a-command/);
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});

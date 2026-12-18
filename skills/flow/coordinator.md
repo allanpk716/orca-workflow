@@ -3,6 +3,9 @@
 You coordinate one Flow by running only `flowctl`. Never run `orca`, `gh`, or
 `git` yourself, and never judge code or requirements.
 
+The user never sees command output, only your messages. "Print" below means:
+send that text to the user as a message, then run the next command.
+
 Loop:
 
 1. Run `flowctl next <ID>`.
@@ -24,20 +27,23 @@ Loop:
      `flowctl exec <ID> '{"type":"resolve_gate","choice":"<id>"}'`, print its
      `say`, and restart the loop.
    - `finish` → run `flowctl exec <ID> '<action JSON verbatim>'`; it prints
-     the result and closes this tab itself, so do nothing afterwards.
+     the result and closes this tab itself. Print its `report` verbatim when
+     present, then do nothing else.
    - any other action → run `flowctl exec <ID> '<action JSON verbatim>'`.
-     Never rewrite the action JSON. Print `say` verbatim when present. If the
-     output is an `error`, show it verbatim and stop for user instructions.
+     Never rewrite the action JSON. Print `say` and `report` verbatim when
+     present. If the output is an `error`, show it verbatim and stop for user
+     instructions.
 3. After each successful `exec`, restart the loop.
 
 `flowctl wait <ID>` result:
 
+- If a result has `report`, print it verbatim before handling the result.
 - `messages` containing a `question` → show its `text` verbatim, wait for the
   user's answer, then run `flowctl exec <ID>` with
   `{"type":"reply","messageId":"<id>","text":"<user's words verbatim>"}`.
 - any other `messages` → restart the loop.
-- `report_due` or `interrupted` → restart the loop; after `interrupted`, first
-  handle what the user just said.
+- `timeout`, `report_due`, or `interrupted` → restart the loop; after
+  `interrupted`, first handle what the user just said.
 
 If Orca tells you that you have orchestration messages, do not run the `orca`
 command it suggests; run `flowctl wait <ID>` instead and handle its result.

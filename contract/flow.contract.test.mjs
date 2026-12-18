@@ -5,11 +5,12 @@ import { callGh, callOrca, ticketsFromGraphql } from "../skills/flow/flowctl.mjs
 
 test("gh issue view keeps the Flow snapshot fields", async () => {
   const issue = JSON.parse(
-    await callGh(["issue", "view", "1", "--json", "labels,body,title,url,comments"]),
+    await callGh(["issue", "view", "1", "--json", "labels,state,body,title,url,comments"]),
   );
 
   assert.equal(typeof issue.title, "string");
   assert.ok(issue.title.length > 0);
+  assert.ok(["OPEN", "CLOSED"].includes(issue.state));
   assert.equal(typeof issue.body, "string");
   assert.match(issue.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/);
   assert.ok(Array.isArray(issue.labels));
@@ -47,11 +48,57 @@ test("gh graphql sub-issues keep the ticket snapshot fields", async () => {
   })));
 });
 
-test("gh pr list by Flow branch returns an array", async () => {
+test("gh pr list by Flow branch returns the fields flowctl reads", async () => {
   const prs = JSON.parse(
     await callGh(["pr", "list", "--head", "flow-999999", "--state", "all", "--json", "number,url,state", "--limit", "1"]),
   );
   assert.ok(Array.isArray(prs));
+  assert.equal(prs.length, 0);
+
+  const toy = JSON.parse(
+    await callGh(["-R", "allanpk716/orca-workflow-toy", "pr", "list", "--head", "flow-26", "--state", "all", "--json", "number,url,state", "--limit", "1"]),
+  );
+  assert.equal(toy.length, 1);
+  assert.equal(typeof toy[0].number, "number");
+  assert.match(toy[0].url, /^https:\/\/github\.com\/allanpk716\/orca-workflow-toy\/pull\/\d+$/);
+  assert.ok(["OPEN", "CLOSED", "MERGED"].includes(toy[0].state));
+});
+
+test("gh label list and issue list by label keep the Flow fields", async () => {
+  const labels = JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"]));
+  assert.ok(Array.isArray(labels));
+  assert.ok(labels.length > 0);
+  for (const label of labels) {
+    assert.equal(typeof label.name, "string");
+    assert.ok(label.name.length > 0);
+  }
+
+  const active = JSON.parse(
+    await callGh(["issue", "list", "--state", "open", "--label", "flow:active", "--json", "number,title,labels,url"]),
+  );
+  assert.ok(Array.isArray(active));
+  // 当前仓库没有进行中的 Flow；用玩具仓库的同类查询覆盖非空行的字段形状。
+  const rows = JSON.parse(
+    await callGh(["-R", "allanpk716/orca-workflow-toy", "issue", "list", "--state", "closed", "--label", "flow:done", "--json", "number,title,labels,url"]),
+  );
+  assert.ok(rows.length > 0);
+  for (const issue of rows) {
+    assert.equal(typeof issue.number, "number");
+    assert.equal(typeof issue.title, "string");
+    assert.ok(Array.isArray(issue.labels));
+    for (const label of issue.labels) assert.equal(typeof label.name, "string");
+    assert.match(issue.url, /^https:\/\/github\.com\/allanpk716\/orca-workflow-toy\/issues\/\d+$/);
+  }
+});
+
+test("gh issue sub_issues_summary keeps the ticket counters", async () => {
+  const summary = JSON.parse(
+    await callGh(["api", "repos/allanpk716/orca-workflow-toy/issues/26", "--jq", ".sub_issues_summary"]),
+  );
+  assert.equal(typeof summary.completed, "number");
+  assert.equal(typeof summary.total, "number");
+  assert.ok(summary.total > 0);
+  assert.ok(summary.completed <= summary.total);
 });
 
 test("orchestration run-list and task-list keep the Flow fields", async () => {

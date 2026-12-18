@@ -95,3 +95,29 @@ test("real Orca keeps the status and stop response fields", async () => {
     assert.equal(typeof terminal.worktreePath, "string");
   }
 });
+
+test("real Orca keeps the snapshot query and inbox message fields", async () => {
+  const current = await callOrca("orchestration", ["run-current", "--json"]);
+  if (current?.runId !== null && current?.runId !== undefined) {
+    assert.equal(typeof current.runId, "string");
+    assert.ok(current.runId.length > 0);
+  }
+
+  const runs = await callOrca("orchestration", ["run-list", "--json", "--limit", "10"]);
+  assert.ok(runs.runs.length > 0);
+  const gates = await callOrca("orchestration", ["gate-list", "--run", runs.runs[0].id, "--status", "pending", "--json"]);
+  assert.ok(Array.isArray(gates.gates));
+  for (const gate of gates.gates) assert.equal(typeof gate.id, "string");
+
+  // check --all 是 flowctl check --wait 的只读同类查询：不标记已读。
+  const terminals = await callOrca("terminal", ["list", "--worktree", `path:${process.cwd()}`, "--json"]);
+  assert.ok(terminals.terminals.length > 0, "no terminal in this worktree");
+  const checked = await callOrca("orchestration", ["check", "--all", "--terminal", terminals.terminals[0].handle, "--json"]);
+  assert.ok(Array.isArray(checked.messages));
+  for (const message of checked.messages) {
+    assert.equal(typeof message.id, "string");
+    assert.equal(typeof message.type, "string");
+    assert.equal(typeof (message.from_handle ?? message.from), "string");
+    assert.equal(typeof (message.body ?? message.subject), "string");
+  }
+});

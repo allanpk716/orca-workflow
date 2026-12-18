@@ -2,7 +2,7 @@
 
 import fs from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -598,11 +598,21 @@ export function renderDispatchSpec(template, values) {
   return String(template).replace(/\{\{(\w+)\}\}/g, (whole, key) => (Object.hasOwn(values, key) ? String(values[key]) : whole));
 }
 
+export function verifyLayers(paths, flowctlDiff = "") {
+  const has = (re) => paths.some((file) => re.test(file));
+  return {
+    l0: has(/^(skills\/flow\/flowctl\.mjs|install\.sh|uninstall\.sh|test\/)/),
+    contract: has(/^(contract|test\/fixtures)\//) || /^[+-](?![+-]{2}).*\b(callOrca|callGh|callGit|captureTool|runProcess)\b/m.test(flowctlDiff),
+    tryStages: [...new Set(paths.map((file) => /^skills\/flow\/stages\/(.+)\.md$/.exec(file)?.[1]).filter(Boolean))].sort(),
+    smoke: has(/^skills\/flow\/(coordinator|SKILL)\.md$/),
+  };
+}
+
 // Adapter layer. All orca/gh calls are collected here.
 
-function runProcess(file, args, { input, env, timeoutMs = 60_000 } = {}) {
+function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(file, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(file, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     const output = { stdout: "", stderr: "", code: null, signal: null, error: null };
     // Grandchildren (e.g. git-remote-https) can keep the pipes open after a kill, so never wait on "close" alone.
     const timer = timeoutMs > 0 ? setTimeout(() => {
@@ -624,7 +634,7 @@ function runProcess(file, args, { input, env, timeoutMs = 60_000 } = {}) {
 
 async function capture(file, args, options = {}) {
   const invocation = `${file} ${args.join(" ")}`;
-  const run = await runProcess(file, args, { input: options.input, timeoutMs: options.timeout ?? 60_000 });
+  const run = await runProcess(file, args, { input: options.input, cwd: options.cwd, timeoutMs: options.timeout ?? 60_000 });
   if (run.error) throw new Error(`${invocation} failed: ${run.error.message}`);
   if (run.code === 0) return run.stdout;
   throw new Error(processDetail(run) || `${invocation} failed (exit ${run.code})`);
@@ -797,13 +807,10 @@ async function ticketSummary(flowId, gh = callGh) {
 
 async function flowCoordinatorHandles(flowId, runList, worktree, orca) {
   if (worktree === null) return [];
-  const runIds = candidateRunIds(flowId, runList);
-  const shows = await Promise.all(runIds.map((runId) =>
+  const shows = await Promise.all(candidateRunIds(flowId, runList).map((runId) =>
     orca("orchestration", ["run-show", "--id", runId, "--full", "--json"])));
-  const handles = [...new Set(shows.map((show) => show?.run?.coordinator_handle).filter(Boolean))];
-  if (handles.length === 0) return [];
-  const terminals = await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]);
-  return liveCoordinatorHandles(shows, terminals);
+  if (shows.every((show) => !show?.run?.coordinator_handle)) return [];
+  return liveCoordinatorHandles(shows, await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
 }
 
 async function createWorktree(flowId, root, { fromMain = false, orca = callOrca, git = callGit } = {}) {
@@ -918,14 +925,9 @@ export async function resumeFlow(flowId, {
   const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch });
   if (plan.refuse) throw new Error(plan.refuse);
 
-  if (plan.worktree === "branch") {
-    await createWorktree(flowId, root, { orca });
-  } else if (plan.worktree === "remote") {
-    await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
-    await createWorktree(flowId, root, { orca });
-  } else if (plan.worktree === "main") {
-    await createWorktree(flowId, root, { fromMain: true, orca, git });
-  }
+  if (plan.worktree === "remote") await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
+  if (plan.worktree === "branch" || plan.worktree === "remote") await createWorktree(flowId, root, { orca });
+  if (plan.worktree === "main") await createWorktree(flowId, root, { fromMain: true, orca, git });
   const nextWorktree = await requiredFlowWorktree(flowId, git);
   if (runList === null) runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const workers = await stopFlowWorkers(flowId, runList, nextWorktree, orca);
@@ -1204,6 +1206,24 @@ async function runWait(flowId) {
   console.log(JSON.stringify({ type: "timeout" }));
 }
 
+async function runVerify(base = "HEAD") {
+  const git = async (...args) => (await callGit(args, { cwd: REPO_ROOT })).split("\n").filter(Boolean);
+  const paths = [...await git("diff", "--name-only", base), ...await git("ls-files", "--others", "--exclude-standard")];
+  const layers = verifyLayers(paths, (await git("diff", base, "--", "skills/flow/flowctl.mjs")).join("\n"));
+  const local = [layers.l0 && "test/", layers.contract && "contract/"].filter(Boolean);
+  const background = [...layers.tryStages.map((stage) => `npm run try -- ${stage}`), ...(layers.smoke ? ["npm run smoke"] : [])];
+  for (const dir of local) {
+    console.log(`verify: node --test ${dir}`);
+    if (spawnSync(process.execPath, ["--test", dir], { cwd: REPO_ROOT, stdio: "inherit" }).status !== 0) process.exitCode = 1;
+  }
+  const route = background.length > 0 ? (await readAndParseRoutes()).routes.routes.coordinator : null;
+  for (const command of background) {
+    await launchTerminal(route, REPO_ROOT, `在 ${REPO_ROOT} 运行 \`${command}\`，完成后报告通过或失败；失败时附上失败输出的末尾`);
+    console.log(`verify: ${command} → 后台 Orca 标签页`);
+  }
+  if (local.length + background.length === 0) console.log("verify: nothing to run");
+}
+
 function preflightFailure(message, fix) {
   return Object.assign(new Error(message), { fix });
 }
@@ -1337,10 +1357,8 @@ async function preflight() {
     await callOrca("repo", ["add", "--path", root, "--json"]);
     console.log(`preflight: registered Orca repo ${root}`);
   }
-  const labels = JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"]));
-  const existing = new Set(labels.map((label) => label.name));
-  for (const name of FLOW_LABELS) {
-    if (existing.has(name)) continue;
+  const existing = new Set(JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"])).map((label) => label.name));
+  for (const name of FLOW_LABELS) if (!existing.has(name)) {
     await callGh(["label", "create", name]);
     console.log(`preflight: created label ${name}`);
   }
@@ -1352,9 +1370,7 @@ async function preflight() {
 async function launchCoordinator(flowId, issueUrl, worktree, routes) {
   const route = routes.routes.coordinator;
   const dir = SKILL_DIR;
-  const flowctl = process.env.FLOW_ROUTES_FILE
-    ? `FLOW_ROUTES_FILE="${process.env.FLOW_ROUTES_FILE}" node "${dir}/flowctl.mjs"`
-    : `node "${dir}/flowctl.mjs"`;
+  const flowctl = `${process.env.FLOW_ROUTES_FILE ? `FLOW_ROUTES_FILE="${process.env.FLOW_ROUTES_FILE}" ` : ""}node "${dir}/flowctl.mjs"`;
   const prompt = `You are the Coordinator for Flow #${flowId} (${issueUrl}).\n` +
     `First read ${dir}/coordinator.md completely and follow it.\nRun flowctl as: ${flowctl}\n`;
   await launchTerminal(route, worktree, prompt);
@@ -1422,8 +1438,7 @@ async function runRoutes(command, args = []) {
     const [key, ...values] = args;
     if (key === "report_interval") {
       if (values.length !== 1) throw new Error("usage: routes set report_interval <duration>");
-      const next = setRoutesText(text, key, values[0]);
-      await fs.writeFile(routesFilePath(), next, "utf8");
+      await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
       console.log(`report_interval = ${values[0]}`);
       return;
     }
@@ -1432,8 +1447,7 @@ async function runRoutes(command, args = []) {
     const route = { agent: values[0], model: values[1] };
     if (values[2] !== undefined) route.effort = values[2];
     validateRoute(route, await fetchRoutesCatalog());
-    const next = setRoutesText(text, key, route);
-    await fs.writeFile(routesFilePath(), next, "utf8");
+    await fs.writeFile(routesFilePath(), setRoutesText(text, key, route), "utf8");
     console.log(`${key} = ${formatRoute(route)}`);
     return;
   }
@@ -1459,6 +1473,7 @@ async function runCli() {
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
     report: async () => console.log(await writeProgress(flowIdArgument(first))),
+    verify: () => runVerify(first),
   };
   if (!Object.hasOwn(commands, command)) {
     console.error(`not implemented: ${command ?? "(missing subcommand)"}`);

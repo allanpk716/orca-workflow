@@ -37,6 +37,12 @@ into `PATH`.
 
 ## Maintenance
 
+The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
+(`allanpk716/orca-workflow-toy`, private). Verification layers:
+`node --test test/` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
+`npm run smoke` (L3), and `node skills/flow/flowctl.mjs verify [base]`
+(selects a layer from the diff; L2/L3 run in background Orca tabs).
+
 Run `node --test test/` for L0 tests and
 `node test/budget.mjs` for the budget check. Hard limits:
 

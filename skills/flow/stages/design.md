@@ -8,6 +8,13 @@
 `gh api repos/{owner}/{repo}/issues/{{FLOW_ID}}/sub_issues`。从下一个还没
 定的问题接着问；已定的不重问，已建的票不重建。
 
+原因为 change_request 时，是实现中途改需求：先读 Flow issue 正文（原规格）、
+最后一条以 `<!-- flow:change-request -->` 开头的评论（用户原话）和全部子
+issue。只围绕这次改动 grill，然后修订 Flow issue 正文（原规格保留，写明改了
+什么），增删票：新票照下面的方式建；作废的开着的票用
+`gh issue close <票号> --reason "not planned" --comment "<原因>"` 关闭；已关闭的
+票一律不动，受影响时建新票补；开着且仍有效的票可以改正文。
+
 依次使用三个技能，先读各自的 SKILL.md（它们不会自动出现在技能列表里）：
 
 {{SKILLS_DIR}}/grill-with-docs/SKILL.md

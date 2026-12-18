@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   DEFAULT_ROUTES_TEXT,
   decideNext,
+  designState,
   flowTasks,
   parseRoutes,
   ticketOrder,
@@ -20,7 +21,7 @@ function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "feature", status: "active", stage: "design", ...flow },
     tickets: [], commitRefs: [], fixRounds: [], gateChoices: [], pendingGate: null,
-    designDone: false, designSessions: [],
+    designDone: false, changeRequested: false, designSessions: [],
     reviews: [], commits: 0, pr: null, lastEvent: null, routes,
     run: { id: "run_1" }, tasks: [], ...overrides,
   };
@@ -77,6 +78,40 @@ test("design：有 live session 时 wait", () => {
   assert.deepEqual(decideNext(snapshot({ designSessions: [{ handle: "term_1", reason: "initial", live: true }] })), { type: "wait" });
 });
 
+test("designState：按评论先后判定改需求与设计完成", () => {
+  const comments = [
+    { body: "<!-- flow:design-session handle=term_1 reason=initial -->" },
+    { body: "<!-- flow:design-done -->" },
+  ];
+  assert.equal(designState(comments).designDone, true);
+  assert.equal(designState(comments).changeRequested, false);
+  comments.push({ body: "<!-- flow:change-request -->" });
+  assert.equal(designState(comments).designDone, false);
+  assert.equal(designState(comments).changeRequested, true);
+  comments.push({ body: "<!-- flow:design-session handle=term_2 reason=change_request -->" });
+  assert.equal(designState(comments).changeRequested, false);
+  assert.deepEqual(designState(comments).designSessions, [
+    { handle: "term_1", reason: "initial", live: false },
+    { handle: "term_2", reason: "change_request", live: false },
+  ]);
+  comments.push({ body: "<!-- flow:design-done -->" });
+  assert.equal(designState(comments).designDone, true);
+});
+
+test("design：changeRequested 时重开 Design session，旧 live session 不阻塞", () => {
+  assert.deepEqual(decideNext(snapshot({ changeRequested: true })), {
+    type: "launch_design", reason: "change_request",
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+  assert.equal(decideNext(snapshot({
+    changeRequested: true, designSessions: [{ handle: "term_1", reason: "initial", live: true }],
+  })).type, "launch_design");
+});
+
+test("design：有 active 实现任务时先 wait，避免并发改 worktree", () => {
+  assert.deepEqual(decideNext(snapshot({ tasks: [task("active")] })), { type: "wait" });
+});
+
 test("design：没有标记时启动 initial Design session", () => {
   assert.deepEqual(decideNext(snapshot()), {
     type: "launch_design", reason: "initial", route: { agent: "claude", model: "opus", effort: "high" },
@@ -96,6 +131,23 @@ test("implement：resume 时跳过已关票，派发第一张待做票", () => {
     type: "dispatch", stage: "implement", ticket: 5, attempt: 1,
     route: { agent: "codex", model: "glm-5.3", effort: "high" },
   });
+});
+
+test("implement：改需求后按新票图继续，作废 blocker 不影响", () => {
+  const tickets = [
+    ticket(3, { state: "closed" }),
+    ticket(4, { state: "closed" }),
+    ticket(5),
+    ticket(8, { blockedBy: [3] }),
+    ticket(9, { blockedBy: [8] }),
+  ];
+  assert.equal(decideNext(snapshot({ flow: { stage: "implement" }, tickets })).ticket, 5);
+  assert.equal(decideNext(snapshot({
+    flow: { stage: "implement" }, tickets: tickets.map((entry) => entry.number === 5 ? { ...entry, state: "closed" } : entry),
+  })).ticket, 8);
+  assert.equal(decideNext(snapshot({
+    flow: { stage: "implement" }, tickets: [ticket(4, { state: "closed" }), ticket(10, { blockedBy: [4] })],
+  })).ticket, 10);
 });
 
 test("implement：当前票有 active 任务时 wait", () => {

@@ -150,7 +150,8 @@ export const FLOW_LABELS = [
 export const WAIT_LIMIT_MS = 1_440_000;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
-const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume)\s*-->/g;
+const CHANGE_REQUEST_MARKER = "<!-- flow:change-request -->";
+const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume|change_request)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
@@ -232,10 +233,18 @@ export function ticketOrder(tickets) {
   return rows.sort((left, right) => left[0] - right[0] || left[1] - right[1]).map((row) => row[1]);
 }
 
-function designSessionsFromComments(comments) {
-  return (comments ?? []).flatMap((comment) =>
-    [...String(comment?.body ?? "").matchAll(DESIGN_SESSION_RE)]
-      .map((match) => ({ handle: match[1], reason: match[2], live: false })));
+export function designState(comments) {
+  const sessions = [];
+  let sessionAt = -1;
+  (comments ?? []).forEach((comment, index) => {
+    const matches = [...String(comment?.body ?? "").matchAll(DESIGN_SESSION_RE)];
+    if (matches.length > 0) sessionAt = index;
+    sessions.push(...matches.map((match) => ({ handle: match[1], reason: match[2], live: false })));
+  });
+  const markerAt = (marker) => (comments ?? []).reduce(
+    (last, comment, index) => String(comment?.body ?? "").trim().startsWith(marker) ? index : last, -1);
+  const doneAt = markerAt(DESIGN_DONE_MARKER), requestAt = markerAt(CHANGE_REQUEST_MARKER);
+  return { designDone: doneAt > requestAt, changeRequested: requestAt > sessionAt, designSessions: sessions };
 }
 
 export function flowTasks(flowId, taskResult) {
@@ -465,9 +474,10 @@ export function decideNext(snapshot) {
   if (flow.kind === "feature" && flow.stage === "design") {
     if (snapshot.designDone) return { type: "set_stage", stage: "implement" };
     if (snapshot.run === null) return { type: "bind_run" };
-    if (snapshot.designSessions?.some((session) => session.live)) return { type: "wait" };
+    if (snapshot.tasks?.some((task) => task.status === "active")) return { type: "wait" };
+    if (!snapshot.changeRequested && snapshot.designSessions?.some((session) => session.live)) return { type: "wait" };
     return {
-      type: "launch_design", reason: snapshot.designSessions?.length > 0 ? "resume" : "initial",
+      type: "launch_design", reason: snapshot.changeRequested ? "change_request" : snapshot.designSessions?.length > 0 ? "resume" : "initial",
       route: snapshot.routes.routes.design,
     };
   }
@@ -717,7 +727,8 @@ async function requiredFlowWorktree(flowId, git = callGit) {
 async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
-  const sessions = await liveDesignSessions(flow, issue.comments, flowId);
+  const state = designState(issue.comments);
+  const sessions = await liveDesignSessions(flow, state.designSessions, flowId);
   const [{ routes }, current, tickets, log, pr] = await Promise.all([
     readAndParseRoutes(),
     callOrca("orchestration", ["run-current", "--json"]),
@@ -739,13 +750,11 @@ async function collectSnapshot(flowId) {
     flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
     commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
-    designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
-    designSessions: sessions, lastEvent: null, routes, run, tasks, now: Date.now(),
+    ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, now: Date.now(),
   };
 }
 
-async function liveDesignSessions(flow, comments, flowId) {
-  const sessions = designSessionsFromComments(comments);
+async function liveDesignSessions(flow, sessions, flowId) {
   if (flow.kind !== "feature" || flow.stage !== "design" || sessions.length === 0) return sessions;
   const worktree = await flowWorktree(flowId);
   if (worktree === null) return sessions;
@@ -1085,10 +1094,24 @@ async function execSetStage(flowId, stage) {
     .filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
   await callGh(issueEditArgs(flowId, `stage:${stage}`, remove));
   // Design is over once implement starts; a tab the user already closed is fine.
-  if (stage === "implement") for (const { handle } of designSessionsFromComments(issue.comments)) {
+  if (stage === "implement") for (const { handle } of designState(issue.comments).designSessions) {
     await callOrca("terminal", ["close", "--terminal", handle, "--tab", "--json"]).catch(() => {});
   }
   return { stage, report: await writeProgress(flowId) };
+}
+
+async function execChangeRequest(flowId, action) {
+  const issue = await viewIssue(flowId);
+  const flow = flowFromIssue(flowId, issue);
+  if (flow.kind !== "feature" || flow.status !== "active" || flow.stage !== "implement") {
+    throw new Error(`只能在功能 Flow 的实现阶段改需求（当前 stage:${flow.stage}）`);
+  }
+  const text = String(action?.text ?? "").trim();
+  if (!text) throw new Error("change_request 需要 text");
+  await callGh(["issue", "comment", String(flowId), "--body",
+    `${CHANGE_REQUEST_MARKER}\n用户原话：\n\n${text.split("\n").map((line) => `> ${line}`).join("\n")}`]);
+  const { report } = await execSetStage(flowId, "design");
+  return { stage: "design", say: "已记下新需求，Flow 回到 stage:design，将重开 Design session 修订规格和票", report };
 }
 
 async function execFinish(flowId) {
@@ -1123,6 +1146,7 @@ async function executeAction(flowId, action) {
   if (action?.type === "launch_design") return execLaunchDesign(flowId, action);
   if (action?.type === "close_ticket") return execCloseTicket(flowId, action);
   if (action?.type === "set_stage") return execSetStage(flowId, action.stage);
+  if (action?.type === "change_request") return execChangeRequest(flowId, action);
   if (action?.type === "finish") return execFinish(flowId);
   if (action?.type === "reply") {
     await callOrca("orchestration", ["reply", "--id", String(action.messageId), "--body-file", "-", "--json"], { input: String(action.text ?? "") });

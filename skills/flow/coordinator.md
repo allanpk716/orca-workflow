@@ -49,5 +49,8 @@ If Orca tells you that you have orchestration messages, do not run the `orca`
 command it suggests; run `flowctl wait <ID>` instead and handle its result.
 
 If the user says anything at any time: if it answers a pending question, pass
-it on as above; if it asks for something outside this script, say you can only
-advance the Flow, then restart the loop.
+it on as above; if it adds or changes a requirement, do not judge it: run
+`flowctl exec <ID> '{"type":"change_request","text":"<user's words verbatim>"}'`,
+print its `say` (or its error verbatim), then restart the loop; if it asks for
+something else outside this script, say you can only advance the Flow, then
+restart the loop.

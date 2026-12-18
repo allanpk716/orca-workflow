@@ -30,6 +30,8 @@ Every other command below must answer: "not implemented yet".
   - Relay its output verbatim.
 - `/flow routes`: change Route settings.
   - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.
+  - Wherever a step below says Enter, also accept `-` and say so in the
+    prompt: codex does not submit an empty input.
   - Step 1: number the five Stages plus `report_interval` and show current
     values. Accept multiple numbers (for example `1 3`); pressing Enter ends
     with no changes. For `report_interval`, ask directly for a duration such as

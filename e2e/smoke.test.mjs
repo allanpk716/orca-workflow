@@ -114,6 +114,7 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
     const stageAt = new Map([["design", startedAt]]);
     const designSent = new Map();
     const gateSent = new Map();
+    const progressSeen = new Set();
     let runId = null;
     let coordinatorHandle = null;
     let bindingChecked = false;
@@ -124,6 +125,10 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
       const stage = stageOf(issue);
       if (stage !== undefined && !stageAt.has(stage)) stageAt.set(stage, Date.now());
       if (stage === "design") await answerDesign(issue, designSent);
+      const progressComments = (issue.comments ?? []).filter((c) => /^<!--\s*flow:progress /.test(String(c.body ?? "")));
+      assert.ok(progressComments.length <= 1, `Flow issue has ${progressComments.length} progress comments`);
+      const reported = /reported=(\d+)/.exec(progressComments[0]?.body ?? "")?.[1];
+      if (reported) progressSeen.add(reported);
 
       if (runId === null) {
         const [run] = await runListFor(flowId);
@@ -153,6 +158,8 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
         const progress = (finalIssue.comments ?? []).filter((comment) =>
           /^<!--\s*flow:progress .*done=\d+/.test(String(comment.body ?? "").split("\n")[0])).at(-1);
         assert.ok(progress, "finish did not write a done progress report");
+        assert.ok(progressSeen.size >= 2, `progress comment was updated only ${progressSeen.size} time(s)`);
+        log(`progress comment: 1 comment, ${progressSeen.size} distinct reports observed`);
         const order = ["design", "implement", "review", "pr"];
         const timings = order.map((stageName, index) => {
           const at = stageAt.get(stageName);

@@ -1126,8 +1126,8 @@ async function execChangeRequest(flowId, action) {
 
 async function execFinish(flowId) {
   const pr = await flowPullRequest(flowId);
+  const report = await writeProgress(flowId, { done: true }); // before flow:ready, which observers treat as final
   await callGh(issueEditArgs(flowId, "flow:ready", ["flow:active"]));
-  const report = await writeProgress(flowId, { done: true });
   // The PR Worker's tab outlives its report, and worker-stop is a no-op once settled: close the tab.
   await callOrca("orchestration", ["run-list", "--limit", "100", "--json"]).then(async (runList) => {
     const worktree = await flowWorktree(flowId);

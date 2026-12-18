@@ -68,11 +68,10 @@ export function isReportInterval(value) {
 }
 function replaceRouteLine(text, key, replacement) {
   const lines = text.split("\n");
-  for (const { index, key: lineKey } of routeEntries(text)) {
-    if (lineKey === key) {
-      lines[index] = replacement;
-      return lines.join("\n");
-    }
+  const entry = routeEntries(text).find(({ key: lineKey }) => lineKey === key);
+  if (entry) {
+    lines[entry.index] = replacement;
+    return lines.join("\n");
   }
   if (text.endsWith("\n")) lines.pop();
   if (lines.length === 1 && lines[0] === "") lines.pop();
@@ -140,8 +139,10 @@ export function buildRoutesMenu(routes, catalog) {
   };
 }
 
+const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
+const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
 export const FLOW_LABELS = [
-  "flow:feature", "flow:fix", "flow:active", "flow:ready", "flow:done", "flow:stopped", "flow:skipped",
+  ...Object.keys(FLOW_KINDS), ...Object.keys(FLOW_STATUSES), "flow:skipped",
   "stage:design", "stage:diagnose", "stage:implement", "stage:review", "stage:pr",
 ];
 
@@ -151,12 +152,9 @@ const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
 const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
-export const GATE_OPTIONS = [
-  { id: "pr", label: "带遗留 findings 开 PR" },
-  { id: "fix", label: "再修一轮" },
-  { id: "stop", label: "停止" },
-];
-const failureOptions = (id, label) => [{ id: "retry", label: "再试一次" }, { id: "reroute", label: "先改 Route 再试" }, { id, label }];
+const option = (id, label) => ({ id, label });
+export const GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
+const failureOptions = (id, label) => [option("retry", "再试一次"), option("reroute", "先改 Route 再试"), option(id, label)];
 export const FAILURE_OPTIONS_TICKET = failureOptions("skip", "放下这张票，其他票继续");
 export const FAILURE_OPTIONS_STAGE = failureOptions("stop", "停止 Flow");
 export const STALL_MS = 15 * 60_000;
@@ -164,9 +162,8 @@ export const QUOTA_RE = /quota|usage limit|rate limit|insufficient (?:balance|cr
 const FIX_STAGES = new Set(["diagnose", "implement", "review", "pr"]);
 const FEATURE_STAGES = new Set(["design", "implement", "review", "pr"]);
 
-const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
-const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
 const TASK_STATUSES = { completed: "done", failed: "failed" };
+const flowLabels = (kind) => [`flow:${kind}`, "flow:active", kind === "feature" ? "stage:design" : "stage:diagnose"];
 
 export function flowFromIssue(id, issue) {
   const names = (issue?.labels ?? []).map((label) => (typeof label === "string" ? label : label?.name));
@@ -192,9 +189,7 @@ export function adoptPlan({ issue, kind }) {
   if (kind !== undefined && kind !== "feature" && kind !== "fix") return { refuse: "--kind 只能是 feature 或 fix" };
   const flowKind = ["flow:feature", "flow:fix"].find((label) => names.includes(label))?.slice("flow:".length);
   const resolved = kind ?? flowKind ?? (names.includes("bug") ? "fix" : names.includes("enhancement") || names.includes("feature") ? "feature" : undefined);
-  return resolved === undefined ? { needKind: true } : {
-    kind: resolved, labels: [`flow:${resolved}`, "flow:active", resolved === "feature" ? "stage:design" : "stage:diagnose"],
-  };
+  return resolved === undefined ? { needKind: true } : { kind: resolved, labels: flowLabels(resolved) };
 }
 
 export function ticketsFromGraphql(json) {
@@ -324,10 +319,8 @@ export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch }) {
   }
   const remove = flow.status === "stopped" ? ["flow:stopped"] : flow.status === "ready" ? ["flow:ready"] : [];
   const plan = { labels: { add: ["flow:active"], remove }, worktree: "main" };
-  if (worktree !== null && worktree !== undefined) plan.worktree = "keep";
-  else if (branch === "local") plan.worktree = "branch";
-  else if (branch === "remote") plan.worktree = "remote";
-  else plan.warning = `flow-${flow.id} 分支已不存在，从 main 重建；之前的提交不在新分支上`;
+  plan.worktree = worktree !== null && worktree !== undefined ? "keep" : ({ local: "branch", remote: "remote" })[branch] ?? "main";
+  if (plan.worktree === "main") plan.warning = `flow-${flow.id} 分支已不存在，从 main 重建；之前的提交不在新分支上`;
   return plan;
 }
 
@@ -586,27 +579,14 @@ function processDetail(run) {
   return [run.stderr, run.stdout].filter(Boolean).join("\n").trim();
 }
 
-export async function callGh(args, options = {}) {
-  return capture("gh", args, options);
-}
-
-function callGit(args, options = {}) {
-  return capture("git", args, options);
-}
+const captureTool = (file) => async (args, options = {}) => capture(file, args, options);
+export const callGh = captureTool("gh");
+const callGit = captureTool("git");
 
 // Local file I/O needed by the skeleton commands.
 
-function skillDir() {
-  return path.dirname(fileURLToPath(import.meta.url));
-}
-
-function repoRoot() {
-  return path.resolve(skillDir(), "../..");
-}
-
-async function gitRepoRoot() {
-  return (await callGit(["rev-parse", "--show-toplevel"])).trim();
-}
+const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SKILL_DIR, "../..");
 
 function routesFilePath() {
   if (process.env.FLOW_ROUTES_FILE) return process.env.FLOW_ROUTES_FILE;
@@ -614,14 +594,10 @@ function routesFilePath() {
   return path.join(configHome, "orca-workflow", "routes");
 }
 
-async function readRoutesFile(filePath = routesFilePath()) {
-  return fs.readFile(filePath, "utf8");
-}
-
 async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
   let text;
   try {
-    text = await readRoutesFile(filePath);
+    text = await fs.readFile(filePath, "utf8");
   } catch (error) {
     throw new Error(`cannot read Route table ${filePath}: ${error.message}`);
   }
@@ -638,6 +614,11 @@ export async function fetchRoutesCatalog(call = callOrca) {
 
 async function viewIssue(flowId, gh = callGh) {
   return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,state,body,title,url,comments"]));
+}
+
+function issueEditArgs(id, add, remove = []) {
+  const labels = Array.isArray(add) ? add : [add];
+  return ["issue", "edit", String(id), "--add-label", ...labels, ...(remove.length > 0 ? ["--remove-label", remove.join(",")] : [])];
 }
 
 async function flowWorktree(flowId, git = callGit) {
@@ -661,6 +642,18 @@ async function flowBranchLocation(flowId, git = callGit) {
   return String(remote).trim() === "" ? null : "remote";
 }
 
+async function boundRunId() {
+  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
+  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  return runId;
+}
+
+async function requiredFlowWorktree(flowId, git = callGit) {
+  const worktree = await flowWorktree(flowId, git);
+  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  return worktree;
+}
+
 async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
@@ -681,9 +674,10 @@ async function collectSnapshot(flowId) {
     worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
+  const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
   return {
-    flow, tickets, reviews: parseReviewMarkers(issue.comments), pendingGate: run === null ? null : firstPendingGate(pendingGate),
-    commits: countFlowCommits(log, flowId), commitRefs: flowCommitRefs(log), fixRounds: reviewFixRounds(log), pr,
+    flow, tickets, reviews: parseReviewMarkers(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
+    commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
     designSessions: sessions, lastEvent: null, routes, run, tasks, now: Date.now(),
@@ -716,14 +710,7 @@ function logNumbers(text, pattern) {
   return [...new Set([...text.matchAll(pattern)].map((match) => Number(match[1])))];
 }
 
-function flowCommitRefs(log) { return logNumbers(log, /#(\d+)/g); }
-function reviewFixRounds(log) { return logNumbers(log, /review-fix round=(\d+)/g); }
 function countFlowCommits(log, flowId) { return log.split("\0").filter((body) => new RegExp(`#${flowId}([^0-9]|$)`).test(body)).length; }
-
-function firstPendingGate(result) {
-  const gate = (result?.gates ?? result ?? [])[0];
-  return gate?.id ? { id: gate.id } : null;
-}
 
 async function flowPullRequest(flowId, gh = callGh) {
   const prs = JSON.parse(await gh(["pr", "list", "--head", `flow-${flowId}`, "--state", "all", "--json", "number,url,state", "--limit", "1"]));
@@ -770,7 +757,7 @@ async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
       try { await git(["push", "origin", "--delete", branch]); }
       catch (error) { if (!/remote ref does not exist/i.test(error.message)) throw error; }
     }],
-    ["更新标签", async () => { await gh(["issue", "edit", String(flow.id), "--add-label", "flow:done", "--remove-label", "flow:ready"]); }],
+    ["更新标签", async () => { await gh(issueEditArgs(flow.id, "flow:done", ["flow:ready"])); }],
     ["关闭 issue", async () => { await gh(["issue", "close", String(flow.id)]); }],
   ];
   for (const [step, run] of steps) {
@@ -806,10 +793,7 @@ export async function statusFlows(issues, { orca = callOrca, gh = callGh, git = 
 }
 
 export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit } = {}) {
-  const [active, ready] = await Promise.all([
-    listFlowIssues("flow:active", gh),
-    listFlowIssues("flow:ready", gh),
-  ]);
+  const [active, ready] = await Promise.all(["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)));
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()]
     .sort((left, right) => left.number - right.number);
   return issues.length === 0 ? ["当前仓库没有进行中的 Flow"] : statusFlows(issues, { orca, gh, git });
@@ -827,9 +811,7 @@ async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } 
   for (const handle of handles) await orca("terminal", ["close", "--terminal", handle, "--tab", "--json"]);
   const workers = await stopFlowWorkers(flowId, runList, worktree, orca);
   const remove = ["flow:active", "flow:ready"].filter((label) => (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label));
-  const args = ["issue", "edit", String(flowId), "--add-label", "flow:stopped"];
-  if (remove.length > 0) args.push("--remove-label", remove.join(","));
-  await gh(args);
+  await gh(issueEditArgs(flowId, "flow:stopped", remove));
   return `Flow #${flowId} 已停止：停了 ${workers} 个 Worker，${handles.length > 0 ? "已关闭 Coordinator" : "Coordinator 不在线"}，worktree ${worktree ?? "未找到"} 仍保留`;
 }
 
@@ -875,18 +857,13 @@ export async function resumeFlow(flowId, {
   } else if (plan.worktree === "main") {
     await createWorktree(flowId, root, { fromMain: true, orca, git });
   }
-  const nextWorktree = await flowWorktree(flowId, git);
-  if (nextWorktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const nextWorktree = await requiredFlowWorktree(flowId, git);
   if (runList === null) runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const workers = await stopFlowWorkers(flowId, runList, nextWorktree, orca);
 
-  const args = ["issue", "edit", String(flowId), "--add-label", ...plan.labels.add];
-  if (plan.labels.remove.length > 0) args.push("--remove-label", plan.labels.remove.join(","));
-  await gh(args);
+  await gh(issueEditArgs(flowId, plan.labels.add, plan.labels.remove));
   await launch(flowId, issue.url, nextWorktree, routes);
-  const origin = plan.worktree === "keep" ? "保留"
-    : plan.worktree === "branch" ? "从本地分支重建"
-      : plan.worktree === "remote" ? "从远程分支重建" : "从 main 重建";
+  const origin = ({ keep: "保留", branch: "从本地分支重建", remote: "从远程分支重建" })[plan.worktree] ?? "从 main 重建";
   return [
     `Flow ID: ${flowId}`,
     `Worktree: ${nextWorktree}（${origin}）`,
@@ -905,16 +882,14 @@ async function execDispatch(flowId, action) {
   const routes = (await readAndParseRoutes()).routes;
   const route = action.route ?? routes.routes[action.stage];
   if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
-  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
-  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
-  const worktree = await flowWorktree(flowId);
-  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const runId = await boundRunId();
+  const worktree = await requiredFlowWorktree(flowId);
   const template = action.findingsRound !== undefined ? "review-fix.md"
     : action.ticket === undefined ? `${action.stage}.md` : "ticket.md";
   const skipped = action.stage === "pr" && flow.kind === "feature"
     ? (await fetchFlowTickets(flowId)).filter((ticket) => ticket.skipped).map((ticket) => `#${ticket.number}`).join("、")
     : "无";
-  const rendered = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", template), "utf8"), {
+  const rendered = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"), {
     FLOW_ID: flowId,
     ISSUE_URL: issue.url,
     TICKET: action.ticket, TICKET_URL: action.ticket === undefined ? undefined : issue.url.replace(/\/\d+$/, `/${action.ticket}`),
@@ -963,12 +938,10 @@ async function launchTerminal(route, worktree, prompt) {
 
 async function execLaunchDesign(flowId, action) {
   const issue = await viewIssue(flowId);
-  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
-  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
-  const worktree = await flowWorktree(flowId);
-  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const runId = await boundRunId();
+  const worktree = await requiredFlowWorktree(flowId);
   const route = action.route ?? (await readAndParseRoutes()).routes.routes.design;
-  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", "design.md"), "utf8"), {
+  const spec = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", "design.md"), "utf8"), {
     FLOW_ID: flowId, ISSUE_URL: issue.url, REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
     WORKTREE: worktree, SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
     RUN_ID: runId, REASON: action.reason,
@@ -988,8 +961,7 @@ async function execCloseTicket(flowId, action) {
 }
 
 async function execStopWorker(flowId, action) {
-  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
-  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  const runId = await boundRunId();
   const worktree = await flowWorktree(flowId);
   const [workers, terminals] = await Promise.all([
     callOrca("orchestration", ["worker-list", "--run", runId, "--json"]),
@@ -1013,8 +985,7 @@ function pickId(result, kind) {
 }
 
 async function execOpenGate(flowId, action) {
-  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
-  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  const runId = await boundRunId();
   const taskId = pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", `flow-${flowId} gate ${action.kind === "failure" ? "failure" : `round=${action.round}`}`, "--spec", action.question, "--json"]), "task");
   const gateId = pickId(await callOrca("orchestration", ["gate-create", "--task", taskId, "--question", action.question, "--options", JSON.stringify((action.options ?? GATE_OPTIONS).map((option) => option.label)), "--json"]), "gate");
   return { gateId, say: "已开 Gate，请在本标签页回复" };
@@ -1030,7 +1001,7 @@ async function execResolveGate(flowId, action) {
     const label = (gate.options ?? []).find((option) => option.id === action.choice)?.label ?? action.choice;
     await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate round=${gate.round} choice=${action.choice} -->\n用户选择：${label}`]);
     if (action.choice === "pr") await execSetStage(flowId, "pr");
-    if (action.choice === "stop") await callGh(["issue", "edit", String(flowId), "--add-label", "flow:stopped", "--remove-label", "flow:active"]);
+    if (action.choice === "stop") await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
     return { choice: action.choice, say: action.choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr" : action.choice === "fix" ? "用户选择：再修一轮" : `用户选择：停止，Flow #${flowId} 已停止` };
   }
   if (action.choice === "retry" || action.choice === "reroute") {
@@ -1040,10 +1011,10 @@ async function execResolveGate(flowId, action) {
   }
   if (action.choice === "skip") {
     const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
-    for (const number of numbers) await callGh(["issue", "edit", String(number), "--add-label", "flow:skipped"]);
+    for (const number of numbers) await callGh(issueEditArgs(number, "flow:skipped"));
     return { choice: action.choice, say: `已放下票 #${numbers[0]}${numbers.length > 1 ? `（连带 ${numbers.slice(1).map((number) => `#${number}`).join("、")}）` : ""}，其他票继续` };
   }
-  await callGh(["issue", "edit", String(flowId), "--add-label", "flow:stopped", "--remove-label", "flow:active"]);
+  await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
   return { choice: action.choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
 }
 
@@ -1052,15 +1023,13 @@ async function execSetStage(flowId, stage) {
   const remove = (issue.labels ?? [])
     .map((label) => label.name ?? label)
     .filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
-  const args = ["issue", "edit", String(flowId), "--add-label", `stage:${stage}`];
-  if (remove.length > 0) args.push("--remove-label", remove.join(","));
-  await callGh(args);
+  await callGh(issueEditArgs(flowId, `stage:${stage}`, remove));
   return { stage };
 }
 
 async function execFinish(flowId) {
   const pr = await flowPullRequest(flowId);
-  await callGh(["issue", "edit", String(flowId), "--add-label", "flow:ready", "--remove-label", "flow:active"]);
+  await callGh(issueEditArgs(flowId, "flow:ready", ["flow:active"]));
   console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出` }));
   // Without --terminal Orca closes the worktree's active tab, not the caller's.
   const self = process.env.ORCA_TERMINAL_HANDLE;
@@ -1135,10 +1104,9 @@ async function assertSymlink(link, label) {
 
 async function upstreamWarning() {
   try {
-    const pairs = (await fs.readFile(path.join(repoRoot(), "UPSTREAM"), "utf8"))
+    const upstream = Object.fromEntries((await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8"))
       .split("\n").filter((line) => line.includes("="))
-      .map((line) => [line.slice(0, line.indexOf("=")).trim(), line.slice(line.indexOf("=") + 1).trim()]);
-    const upstream = Object.fromEntries(pairs);
+      .map((line) => [line.slice(0, line.indexOf("=")).trim(), line.slice(line.indexOf("=") + 1).trim()]));
     const installed = await mattpocockPlugin();
     const [version, sha] = [installed?.version ?? "unknown", installed?.gitCommitSha ?? "unknown"];
     if (version !== upstream.version || sha !== upstream.gitCommitSha) {
@@ -1185,15 +1153,14 @@ async function findMattpocockSkill(plugin, name) {
 
 async function runInstall(args = []) {
   if (args.length > 0) throw new Error("usage: flowctl install");
-  const flowSource = path.join(repoRoot(), "skills", "flow");
+  const flowSource = path.join(REPO_ROOT, "skills", "flow");
   if (!(await fs.stat(flowSource).then((stats) => stats.isDirectory()))) throw new Error(`missing skill directory: ${flowSource}`);
   const plugin = await mattpocockPlugin();
   if (!(await fs.stat(plugin.installPath).then((stats) => stats.isDirectory()))) {
     throw new Error(`mattpocock plugin installPath does not exist: ${plugin.installPath}`);
   }
   const home = process.env.HOME ?? "";
-  await installSymlink(flowSource, path.join(home, ".claude", "skills", "flow"));
-  await installSymlink(flowSource, path.join(home, ".agents", "skills", "flow"));
+  for (const scope of [".claude", ".agents"]) await installSymlink(flowSource, path.join(home, scope, "skills", "flow"));
   for (const name of MATTPCCOCK_SKILLS) {
     await installSymlink(await findMattpocockSkill(plugin, name), path.join(home, ".agents", "skills", name));
   }
@@ -1222,9 +1189,8 @@ async function runUninstall(args = []) {
   const plugin = await mattpocockPlugin();
   const cache = path.resolve(path.dirname(path.dirname(plugin.installPath)));
   const home = process.env.HOME ?? "";
-  const flowSource = path.join(repoRoot(), "skills", "flow");
-  await removeOwnedSymlink(path.join(home, ".claude", "skills", "flow"), (source) => source === flowSource);
-  await removeOwnedSymlink(path.join(home, ".agents", "skills", "flow"), (source) => source === flowSource);
+  const flowSource = path.join(REPO_ROOT, "skills", "flow");
+  for (const scope of [".claude", ".agents"]) await removeOwnedSymlink(path.join(home, scope, "skills", "flow"), (source) => source === flowSource);
   for (const name of MATTPCCOCK_SKILLS) {
     await removeOwnedSymlink(path.join(home, ".agents", "skills", name), (source) => source.startsWith(`${cache}${path.sep}`));
   }
@@ -1246,7 +1212,7 @@ async function preflight() {
   let routes, text;
   try { ({ routes, text } = await readAndParseRoutes()); }
   catch (error) { throw preflightFailure(error.message, "fix the Route table, or recreate it from flowctl routes default"); }
-  const root = await gitRepoRoot();
+  const root = (await callGit(["rev-parse", "--show-toplevel"])).trim();
   try {
     await callOrca("repo", ["show", "--repo", `path:${root}`, "--json"]);
   } catch (error) {
@@ -1266,14 +1232,9 @@ async function preflight() {
   return { routes, root, text };
 }
 
-async function runPreflight() {
-  await preflight();
-  console.log("preflight: ok");
-}
-
 async function launchCoordinator(flowId, issueUrl, worktree, routes) {
   const route = routes.routes.coordinator;
-  const dir = skillDir();
+  const dir = SKILL_DIR;
   const flowctl = process.env.FLOW_ROUTES_FILE
     ? `FLOW_ROUTES_FILE="${process.env.FLOW_ROUTES_FILE}" node "${dir}/flowctl.mjs"`
     : `node "${dir}/flowctl.mjs"`;
@@ -1286,14 +1247,9 @@ const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> 
 
 async function finishStart(flowId, issueUrl, kind, { routes, root, text }) {
   await createWorktree(flowId, root, { fromMain: true });
-  const worktree = await flowWorktree(flowId);
-  if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
+  const worktree = await requiredFlowWorktree(flowId);
   await launchCoordinator(flowId, issueUrl, worktree, routes);
-  console.log(`Flow ID: ${flowId}`);
-  console.log(`Issue: ${issueUrl}`);
-  console.log(`Worktree: ${worktree}`);
-  console.log(`Type: ${kind}`);
-  console.log("Routes:");
+  await printLines([`Flow ID: ${flowId}`, `Issue: ${issueUrl}`, `Worktree: ${worktree}`, `Type: ${kind}`, "Routes:"]);
   process.stdout.write(text);
   console.log("Coordinator 已在 Orca 标签页启动，本会话到此结束");
 }
@@ -1312,14 +1268,14 @@ async function runStart(kind, args = []) {
     }
     if (plan.refuse) throw new Error(plan.refuse);
     const prepared = await preflight();
-    await callGh(["issue", "edit", String(flowId), "--add-label", plan.labels.join(",")]);
+    await callGh(issueEditArgs(flowId, plan.labels.join(",")));
     return finishStart(flowId, issue.url, plan.kind, prepared);
   }
   const description = args.join(" ").trim();
   if ((kind !== "feature" && kind !== "fix") || !description) throw new Error(START_USAGE);
   const prepared = await preflight();
   const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
-  const labels = [`flow:${kind}`, "flow:active", kind === "feature" ? "stage:design" : "stage:diagnose"].join(",");
+  const labels = flowLabels(kind).join(",");
   const issueUrl = (await callGh(["issue", "create", "--title", title, "--body", description, "--label", labels])).trim();
   const flowId = Number(issueUrl.split("/").at(-1));
   if (!Number.isInteger(flowId) || flowId <= 0) throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
@@ -1372,7 +1328,10 @@ async function runCli() {
   const [command, first, ...rest] = process.argv.slice(2);
   const commands = {
     routes: () => runRoutes(first, rest),
-    preflight: runPreflight,
+    preflight: async () => {
+      await preflight();
+      console.log("preflight: ok");
+    },
     install: () => runInstall(process.argv.slice(3)),
     uninstall: () => runUninstall(process.argv.slice(3)),
     start: () => runStart(first, rest),

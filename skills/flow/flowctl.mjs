@@ -1084,6 +1084,10 @@ async function execSetStage(flowId, stage) {
     .map((label) => label.name ?? label)
     .filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
   await callGh(issueEditArgs(flowId, `stage:${stage}`, remove));
+  // Design is over once implement starts; a tab the user already closed is fine.
+  if (stage === "implement") for (const { handle } of designSessionsFromComments(issue.comments)) {
+    await callOrca("terminal", ["close", "--terminal", handle, "--tab", "--json"]).catch(() => {});
+  }
   return { stage, report: await writeProgress(flowId) };
 }
 
@@ -1091,6 +1095,14 @@ async function execFinish(flowId) {
   const pr = await flowPullRequest(flowId);
   await callGh(issueEditArgs(flowId, "flow:ready", ["flow:active"]));
   const report = await writeProgress(flowId, { done: true });
+  // The PR Worker's tab outlives its report, and worker-stop is a no-op once settled: close the tab.
+  await callOrca("orchestration", ["run-list", "--limit", "100", "--json"]).then(async (runList) => {
+    const worktree = await flowWorktree(flowId);
+    for (const runId of candidateRunIds(flowId, runList)) {
+      const workers = workersToStop(await callOrca("orchestration", ["worker-list", "--run", runId, "--json"]), worktree);
+      for (const { terminal } of workers) if (terminal) await callOrca("terminal", ["close", "--terminal", terminal, "--tab", "--json"]).catch(() => {});
+    }
+  }).catch(() => {});
   console.log(JSON.stringify({ finished: true, say: `Flow #${flowId} 已开 PR ${pr?.url ?? "（未找到）"}，标为 flow:ready，Coordinator 退出`, report }));
   // Without --terminal Orca closes the worktree's active tab, not the caller's.
   const self = process.env.ORCA_TERMINAL_HANDLE;

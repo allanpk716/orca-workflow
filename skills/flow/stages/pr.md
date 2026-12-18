@@ -15,6 +15,9 @@ the PR with `gh pr create --base main --head flow-{{FLOW_ID}}`; its body must
 include `Refs #{{FLOW_ID}}` (not Closes). If the latest review comment has
 findings>0, list those findings in the PR body.
 
+放下的票：{{SKIPPED}}。如果不是「无」，PR 正文要有「放下的票」小节：
+列出这些票，说明它们保持打开、未在本 PR 实现。
+
 Do not touch labels.
 
 When done, follow the Orca preamble's worker_done convention and report.

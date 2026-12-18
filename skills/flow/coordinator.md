@@ -11,11 +11,18 @@ Loop:
    - `exit` → tell the user the reason and stop.
    - `escalate` → show `message` verbatim, then stop and wait for user
      instructions; if the user says continue, restart the loop.
-   - `await_gate` → print `question` and numbered `options`, then wait for the
-     user's natural-language answer. Map it to one option id; if unclear, ask
-     once. Run `flowctl exec <ID>` with
-     `{"type":"resolve_gate","gateId":"<id>","round":<round>,"choice":"<id>"}`,
-     then restart the loop.
+   - `open_gate` → only exec it like any other action (do not ask yet), then
+     restart the loop; the next `next` returns `await_gate`.
+   - `await_gate` → print `question` and numbered `options`, then END YOUR
+     TURN and wait for the user's reply in this tab. A Gate is the user's
+     decision: never pick an option, and never change a Route, on your own,
+     however obvious the fix looks. Map the reply to one option id; if
+     unclear, ask once. If the id is `reroute`, ask the user for the new Route
+     of `routeKey` (agent / model / effort), wait for it, and run `flowctl
+     routes set <routeKey> <agent> <model> [effort]` with exactly what they
+     said; on error show it verbatim and ask again. Then run
+     `flowctl exec <ID> '{"type":"resolve_gate","choice":"<id>"}'`, print its
+     `say`, and restart the loop.
    - `finish` → run `flowctl exec <ID> '<action JSON verbatim>'`; it prints
      the result and closes this tab itself, so do nothing afterwards.
    - any other action → run `flowctl exec <ID> '<action JSON verbatim>'`.

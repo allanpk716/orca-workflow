@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   DEFAULT_ROUTES_TEXT,
+  FAILURE_OPTIONS_STAGE,
   GATE_OPTIONS,
   decideNext,
   flowTasks,
@@ -41,11 +42,22 @@ test("第 1 轮 findings>0 → 派发第 1 轮修复", () => {
 test("第 1 轮修复任务 active/done/failed 的三种结果", () => {
   const fixTask = (status, result = null) => task("implement", status, result, { findingsRound: 1 });
   assert.deepEqual(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("active")] })), { type: "wait" });
-  assert.deepEqual(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("done")] })), {
-    type: "escalate", message: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交",
+  const invalid = decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("done")] }));
+  assert.deepEqual(invalid, {
+    type: "dispatch", stage: "implement", findingsRound: 1, attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+    previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交",
   });
-  assert.deepEqual(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("failed", "quota exceeded")] })), {
-    type: "escalate", message: "quota exceeded",
+  assert.equal(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("failed", "quota exceeded")] })).type, "open_gate");
+});
+
+test("第 1 轮修复第 2 次失败 → 失败 Gate", () => {
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [review(1, 2)], tasks: [task("implement", "failed", "worker crashed", { findingsRound: 1, attempt: 2 })],
+  })), {
+    type: "open_gate", kind: "failure", question: "第 1 轮修复 第 2 次失败：worker crashed",
+    options: FAILURE_OPTIONS_STAGE, routeKey: "implement",
+    retry: { type: "dispatch", stage: "implement", findingsRound: 1, attempt: 3, route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "worker crashed" },
   });
 });
 
@@ -59,11 +71,14 @@ test("第 1 轮修复提交后 → 派发第 2 轮审查；第 2 轮审查 activ
   })), { type: "wait" });
 });
 
-test("第 2 轮审查任务 done 但没有 round=2 标记 → escalate", () => {
-  assert.deepEqual(decideNext(snapshot({
+test("第 2 轮审查任务 done 但没有 round=2 标记 → retry attempt 2", () => {
+  const action = decideNext(snapshot({
     reviews: [review(1, 2)], fixRounds: [1], tasks: [task("review", "done", null, { round: 2 })],
-  })), {
-    type: "escalate", message: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记",
+  }));
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "review", round: 2, attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review,
+    previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记",
   });
 });
 
@@ -93,7 +108,7 @@ test("第 2 轮仍有 findings 且已有 pending Gate → await_gate", () => {
   assert.deepEqual(decideNext(snapshot({
     reviews: [review(2, 3)], fixRounds: [1], pendingGate: { id: "gate_1" },
   })), {
-    type: "await_gate", gateId: "gate_1", round: 2,
+    type: "await_gate", gateId: "gate_1", kind: "review", round: 2,
     question: "审查第 2 轮后仍有 3 条 findings", options: GATE_OPTIONS,
   });
 });

@@ -156,11 +156,13 @@ export const GATE_OPTIONS = [
   { id: "fix", label: "再修一轮" },
   { id: "stop", label: "停止" },
 ];
+const failureOptions = (id, label) => [{ id: "retry", label: "再试一次" }, { id: "reroute", label: "先改 Route 再试" }, { id, label }];
+export const FAILURE_OPTIONS_TICKET = failureOptions("skip", "放下这张票，其他票继续");
+export const FAILURE_OPTIONS_STAGE = failureOptions("stop", "停止 Flow");
+export const STALL_MS = 15 * 60_000;
+export const QUOTA_RE = /quota|usage limit|rate limit|insufficient (?:balance|credit)|余额不足|额度/i;
 const FIX_STAGES = new Set(["diagnose", "implement", "review", "pr"]);
 const FEATURE_STAGES = new Set(["design", "implement", "review", "pr"]);
-const STAGE_FAILURES = {
-  diagnose: "诊断 Worker 任务失败", implement: "实现 Worker 任务失败", review: "审查 Worker 任务失败", pr: "PR Worker 任务失败",
-};
 
 const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
 const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
@@ -254,6 +256,35 @@ export function flowTasks(flowId, taskResult) {
     });
 }
 
+export function withWorkerState(tasks, workerList, terminalList) {
+  const terminals = new Map((terminalList?.terminals ?? []).map((terminal) => [terminal.handle, terminal]));
+  const workers = new Map((workerList?.workers ?? []).map((worker) => [String(worker.taskId), worker]));
+  return (tasks ?? []).map((task) => {
+    const worker = workers.get(String(task.id));
+    const terminal = worker && terminals.get(worker.terminal);
+    return worker ? { ...task, dispatchId: worker.dispatchId ?? null, liveness: worker.liveness ?? null, lastOutputAt: terminal?.lastOutputAt, screen: terminal?.preview ?? "" } : task;
+  });
+}
+
+function stalledReason(task, now) {
+  if (task?.liveness === "exited") return "Worker 进程已退出但任务仍是 active";
+  if (typeof task?.lastOutputAt === "number" && typeof now === "number" && now - task.lastOutputAt >= STALL_MS) return `Worker 已 ${Math.floor((now - task.lastOutputAt) / 60_000)} 分钟无输出`;
+  return null;
+}
+
+export function skipCascade(tickets, ticket) {
+  const children = new Map();
+  for (const entry of tickets ?? []) {
+    for (const blocker of entry.blockedBy ?? []) children.set(blocker, [...(children.get(blocker) ?? []), entry.number]);
+  }
+  const open = new Set((tickets ?? []).filter((entry) => entry.state === "open").map((entry) => entry.number));
+  const seen = new Set([ticket]);
+  for (const id of seen) {
+    for (const child of children.get(id) ?? []) if (open.has(child) && !seen.has(child)) seen.add(child);
+  }
+  return [...seen].sort((left, right) => left - right);
+}
+
 export function candidateRunIds(flowId, runList) {
   return (runList?.runs ?? [])
     .filter((run) => String(run?.objective ?? "").startsWith(`flow-${flowId}: `))
@@ -337,12 +368,32 @@ export function parseGateMarkers(comments) {
     .map((match) => ({ round: Number(match[1]), ...(match[2] ? { choice: match[2] } : {}), url: comment?.url ?? null })));
 }
 
-function taskAction(tasks, failure, done, dispatch) {
-  const last = tasks.at(-1) ?? null;
-  if (tasks.some((task) => task.status === "active")) return { type: "wait" };
-  if (last?.status === "failed") return { type: "escalate", message: last.result ?? failure };
-  if (last?.status === "done") return { type: "escalate", message: done };
-  return dispatch();
+const unitDispatch = (snapshot, unit, attempt, previous) => ({ type: "dispatch", ...unit.dispatch, attempt, route: snapshot.routes.routes[unit.routeKey], ...(attempt > 1 ? { previous } : {}) });
+
+function failureGate(snapshot, unit, last, reason, quota) {
+  const ticket = unit.dispatch.ticket, pending = snapshot.pendingGate;
+  return {
+    type: pending ? "await_gate" : "open_gate", ...(pending ? { gateId: pending.id } : {}), kind: "failure",
+    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}`,
+    options: ticket !== undefined ? FAILURE_OPTIONS_TICKET : FAILURE_OPTIONS_STAGE, routeKey: unit.routeKey,
+    ...(ticket !== undefined ? { ticket } : {}), retry: unitDispatch(snapshot, unit, last.attempt + 1, reason),
+  };
+}
+
+function settleUnit(snapshot, tasks, unit) {
+  const active = tasks.filter((task) => task.status === "active").reduce((left, right) => (Number(right.attempt) > Number(left?.attempt ?? 0) ? right : left), null);
+  if (active) {
+    const reason = stalledReason(active, snapshot.now);
+    return reason ? { type: "stop_worker", taskId: active.id, dispatchId: active.dispatchId ?? null, reason } : { type: "wait" };
+  }
+  const last = tasks.reduce((left, right) => (Number(right.attempt) > Number(left.attempt) ? right : left), tasks[0] ?? null);
+  if (last === null) return unitDispatch(snapshot, unit, 1);
+  const success = last.status === "done" ? unit.done(snapshot) : null;
+  if (success) return success;
+  const reason = last.status === "failed" ? last.result ?? `${unit.label} Worker 任务失败` : unit.failure;
+  const quota = QUOTA_RE.test(reason);
+  if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason);
+  return failureGate(snapshot, unit, last, reason, quota);
 }
 
 function reviewQuestion(review) {
@@ -379,70 +430,62 @@ export function decideNext(snapshot) {
     if (todo.length === 0) return { type: "set_stage", stage: "review" };
     const ticket = todo[0];
     const tasks = (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
-    if (tasks.some((entry) => entry.status === "active")) return { type: "wait" };
-    const last = tasks.at(-1) ?? null;
-    if (last?.status === "failed") return { type: "escalate", message: last.result ?? `票 #${ticket} 实现 Worker 任务失败` };
-    if (last?.status === "done") {
-      if ((snapshot.commitRefs ?? []).includes(ticket)) return { type: "close_ticket", ticket };
-      return { type: "escalate", message: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交` };
-    }
-    return { type: "dispatch", stage: "implement", ticket, attempt: 1, route: snapshot.routes.routes.implement };
+    return settleUnit(snapshot, tasks, {
+      dispatch: { stage: "implement", ticket }, routeKey: "implement", label: `票 #${ticket} 实现`,
+      done: () => (snapshot.commitRefs ?? []).includes(ticket) ? { type: "close_ticket", ticket } : null, failure: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交`,
+    });
   }
   const tasks = (snapshot.tasks ?? []).filter((task) => task.stage === flow.stage);
-  const active = tasks.some((task) => task.status === "active");
-  const last = tasks.at(-1) ?? null;
-  const dispatch = (route) => ({ type: "dispatch", stage: flow.stage, attempt: 1, route: route ?? snapshot.routes.routes[flow.stage] });
-  const failed = () => ({ type: "escalate", message: last?.result ?? STAGE_FAILURES[flow.stage] });
 
   if (flow.stage === "diagnose") {
     if (flow.diagnosis) return { type: "set_stage", stage: "implement" };
-    if (active) return { type: "wait" };
-    if (last?.status === "done") return { type: "escalate", message: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记` };
-    if (last?.status === "failed") return failed();
-    return dispatch();
+    return settleUnit(snapshot, tasks, {
+      dispatch: { stage: "diagnose" }, routeKey: "diagnose", label: "诊断",
+      done: () => flow.diagnosis ? { type: "set_stage", stage: "implement" } : null, failure: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记`,
+    });
   }
   if (flow.stage === "implement") {
-    if (active) return { type: "wait" };
-    if (last?.status === "failed") return failed();
-    if (last?.status === "done") {
-      if ((snapshot.commits ?? 0) > 0) return { type: "set_stage", stage: "review" };
-      return { type: "escalate", message: `实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${flow.id} 的提交` };
-    }
-    return dispatch();
+    return settleUnit(snapshot, tasks, {
+      dispatch: { stage: "implement" }, routeKey: "implement", label: "修复 Flow 实现",
+      done: () => (snapshot.commits ?? 0) > 0 ? { type: "set_stage", stage: "review" } : null, failure: `实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${flow.id} 的提交`,
+    });
   }
   if (flow.stage === "review") {
     const reviews = snapshot.reviews ?? [];
     const latest = reviews.reduce((left, right) => (right.round > left.round ? right : left), reviews[0] ?? null);
     const roundTasks = (round) => (snapshot.tasks ?? []).filter((task) => task.stage === "review" && (task.round ?? 1) === round);
-    if (latest === null) return taskAction(roundTasks(1), STAGE_FAILURES.review,
-      "审查 Worker 已结束，但评论里没有 flow:review round=1 标记",
-      () => ({ type: "dispatch", stage: "review", attempt: 1, round: 1, route: snapshot.routes.routes.review }));
+    if (latest === null) return settleUnit(snapshot, roundTasks(1), {
+      dispatch: { stage: "review", round: 1 }, routeKey: "review", label: "审查第 1 轮",
+      done: () => null, failure: "审查 Worker 已结束，但评论里没有 flow:review round=1 标记",
+    });
     const round = latest.round;
     const choice = (snapshot.gateChoices ?? []).filter((entry) => entry.round === round).at(-1)?.choice;
     if (choice === "pr" || (latest.findings === 0 && !latest.tradeoff)) return { type: "set_stage", stage: "pr" };
     if (choice === "fix" || (latest.findings > 0 && round < 2 && !latest.tradeoff)) {
       if ((snapshot.fixRounds ?? []).includes(round)) {
         const next = round + 1;
-        return taskAction(roundTasks(next), STAGE_FAILURES.review,
-          `审查 Worker 已结束，但评论里没有 flow:review round=${next} 标记`,
-          () => ({ type: "dispatch", stage: "review", attempt: 1, round: next, route: snapshot.routes.routes.review }));
+        return settleUnit(snapshot, roundTasks(next), {
+          dispatch: { stage: "review", round: next }, routeKey: "review", label: `审查第 ${next} 轮`,
+          done: () => null, failure: `审查 Worker 已结束，但评论里没有 flow:review round=${next} 标记`,
+        });
       }
       const fixTasks = (snapshot.tasks ?? []).filter((task) => task.stage === "implement" && task.findingsRound === round);
-      return taskAction(fixTasks, STAGE_FAILURES.implement,
-        `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交`,
-        () => ({ type: "dispatch", stage: "implement", attempt: 1, findingsRound: round, route: snapshot.routes.routes.implement }));
+      return settleUnit(snapshot, fixTasks, {
+        dispatch: { stage: "implement", findingsRound: round }, routeKey: "implement", label: `第 ${round} 轮修复`,
+        done: () => (snapshot.fixRounds ?? []).includes(round)
+          ? { type: "dispatch", stage: "review", round: round + 1, attempt: 1, route: snapshot.routes.routes.review }
+          : null, failure: `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交`,
+      });
     }
     const question = reviewQuestion(latest);
-    if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) {
-      return { type: "await_gate", gateId: snapshot.pendingGate.id, round, question, options: GATE_OPTIONS };
-    }
+    if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) return { type: "await_gate", gateId: snapshot.pendingGate.id, kind: "review", round, question, options: GATE_OPTIONS };
     return { type: "open_gate", kind: "review", round, question, options: GATE_OPTIONS };
   }
   if (snapshot.pr !== null && ["OPEN", "MERGED"].includes(snapshot.pr?.state)) return { type: "finish" };
-  if (active) return { type: "wait" };
-  if (last?.status === "failed") return failed();
-  if (last?.status === "done") return { type: "escalate", message: "PR Worker 已结束，但没有找到 Flow PR" };
-  return dispatch(snapshot.routes.routes.implement);
+  return settleUnit(snapshot, tasks, {
+    dispatch: { stage: "pr" }, routeKey: "implement", label: "PR",
+    done: () => snapshot.pr !== null && ["OPEN", "MERGED"].includes(snapshot.pr?.state) ? { type: "finish" } : null, failure: "PR Worker 已结束，但没有找到 Flow PR",
+  });
 }
 
 export function parseRunReceipt(result) {
@@ -630,14 +673,20 @@ async function collectSnapshot(flowId) {
     flowPullRequest(flowId),
   ]);
   const run = current?.runId ? { id: current.runId } : null;
-  const pendingGate = run === null ? null : firstPendingGate(await callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--json"]));
-  const tasks = run === null ? [] : flowTasks(flowId, await callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]));
+  const worktree = await flowWorktree(flowId);
+  const [pendingGate, taskResult, workerList, terminalList] = await Promise.all([
+    run === null ? null : callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--json"]),
+    run === null ? null : callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]),
+    run === null ? null : callOrca("orchestration", ["worker-list", "--run", run.id, "--json"]),
+    worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
+  ]);
+  const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
   return {
-    flow, tickets, reviews: parseReviewMarkers(issue.comments),
+    flow, tickets, reviews: parseReviewMarkers(issue.comments), pendingGate: run === null ? null : firstPendingGate(pendingGate),
     commits: countFlowCommits(log, flowId), commitRefs: flowCommitRefs(log), fixRounds: reviewFixRounds(log), pr,
-    gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined), pendingGate,
+    gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     designDone: (issue.comments ?? []).some((comment) => String(comment?.body ?? "").trim().startsWith(DESIGN_DONE_MARKER)),
-    designSessions: sessions, lastEvent: null, routes, run, tasks,
+    designSessions: sessions, lastEvent: null, routes, run, tasks, now: Date.now(),
   };
 }
 
@@ -852,6 +901,7 @@ export async function resumeFlow(flowId, {
 
 async function execDispatch(flowId, action) {
   const issue = await viewIssue(flowId);
+  const flow = flowFromIssue(flowId, issue);
   const routes = (await readAndParseRoutes()).routes;
   const route = action.route ?? routes.routes[action.stage];
   if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
@@ -861,17 +911,18 @@ async function execDispatch(flowId, action) {
   if (worktree === null) throw new Error(`no worktree found for branch flow-${flowId}`);
   const template = action.findingsRound !== undefined ? "review-fix.md"
     : action.ticket === undefined ? `${action.stage}.md` : "ticket.md";
-  const spec = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", template), "utf8"), {
+  const skipped = action.stage === "pr" && flow.kind === "feature"
+    ? (await fetchFlowTickets(flowId)).filter((ticket) => ticket.skipped).map((ticket) => `#${ticket.number}`).join("、")
+    : "无";
+  const rendered = renderDispatchSpec(await fs.readFile(path.join(skillDir(), "stages", template), "utf8"), {
     FLOW_ID: flowId,
     ISSUE_URL: issue.url,
-    TICKET: action.ticket,
-    TICKET_URL: action.ticket === undefined ? undefined : issue.url.replace(/\/\d+$/, `/${action.ticket}`),
-    ROUND: action.round,
-    FINDINGS_ROUND: action.findingsRound,
-    REPO: (await callGit(["remote", "get-url", "origin"])).trim(),
-    WORKTREE: worktree,
-    SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
+    TICKET: action.ticket, TICKET_URL: action.ticket === undefined ? undefined : issue.url.replace(/\/\d+$/, `/${action.ticket}`),
+    ROUND: action.round, FINDINGS_ROUND: action.findingsRound,
+    REPO: (await callGit(["remote", "get-url", "origin"])).trim(), WORKTREE: worktree,
+    SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"), SKIPPED: skipped,
   });
+  const spec = action.attempt > 1 ? `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。工作区里可能留有上一次的改动，先看 git status / git log 再接着做。\n\n${rendered}` : rendered;
   const args = ["worker-start", "--run", runId, "--agent", route.agent, "--model", route.model];
   if (route.effort !== undefined) args.push("--effort", route.effort);
   const suffix = action.ticket !== undefined ? ` ticket=${action.ticket}`
@@ -879,12 +930,26 @@ async function execDispatch(flowId, action) {
       : action.findingsRound !== undefined ? ` findings=${action.findingsRound}` : "";
   const title = `flow-${flowId} ${action.stage} attempt=${action.attempt}${suffix}`;
   args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
-  const receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
+  let receipt;
+  try {
+    receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
+  } catch (error) {
+    if (/timed out/i.test(error.message)) throw error;
+    return rejectDispatch(runId, title, error, route);
+  }
   return {
     runId: receipt.runId, taskId: receipt.taskId, dispatchId: receipt.dispatchId,
-    say: action.findingsRound !== undefined ? `第 ${action.findingsRound} 轮审查 findings 修复使用 ${formatRoute(route)}`
-      : action.ticket === undefined ? `本 Stage（${action.stage}）使用 ${formatRoute(route)}` : `票 #${action.ticket} 使用 ${formatRoute(route)}`,
+    say: action.findingsRound !== undefined ? `第 ${action.findingsRound} 轮审查 findings 修复使用 ${formatRoute(route)}` : action.ticket === undefined ? `本 Stage（${action.stage}）使用 ${formatRoute(route)}` : `票 #${action.ticket} 使用 ${formatRoute(route)}`,
   };
+}
+
+async function rejectDispatch(runId, title, error, route) {
+  const existing = ((await callOrca("orchestration", ["task-list", "--run", runId, "--full", "--json"])).tasks ?? [])
+    .find((task) => (task.task_title ?? task.title) === title);
+  const taskId = existing && !["completed", "failed"].includes(existing.status) ? String(existing.id)
+    : pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", title, "--spec", "派发被 Orca 拒绝", "--json"]), "task");
+  await callOrca("orchestration", ["task-update", "--id", taskId, "--status", "failed", "--result", `派发被 Orca 拒绝：${error.message}`, "--json"]);
+  return { rejected: true, say: `派发被 Orca 拒绝（${formatRoute(route)}）：${error.message}` };
 }
 
 async function launchTerminal(route, worktree, prompt) {
@@ -922,6 +987,25 @@ async function execCloseTicket(flowId, action) {
   return { ticket: action.ticket, commit, say: `票 #${action.ticket} 已关闭（${commit.slice(0, 10)}）` };
 }
 
+async function execStopWorker(flowId, action) {
+  const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
+  if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
+  const worktree = await flowWorktree(flowId);
+  const [workers, terminals] = await Promise.all([
+    callOrca("orchestration", ["worker-list", "--run", runId, "--json"]),
+    worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
+  ]);
+  const state = withWorkerState([{ id: String(action.taskId), status: "active" }], workers, terminals)[0];
+  const reason = stalledReason(state, Date.now());
+  if (reason === null) return { say: "Worker 又有输出了，继续等待" };
+  const dispatchId = action.dispatchId ?? state.dispatchId;
+  if (!dispatchId) throw new Error(`task ${action.taskId} has no dispatchId`);
+  await callOrca("orchestration", ["worker-stop", "--dispatch", String(dispatchId), "--json"]).catch(() => {});
+  const screen = String(state.screen ?? "").trimEnd().split(/\r?\n/).slice(-5).join("\n");
+  await callOrca("orchestration", ["task-update", "--id", String(action.taskId), "--status", "failed", "--result", `stalled：${reason}；屏幕末尾：${screen}`, "--json"]);
+  return { say: `任务 ${action.taskId} 判定 stalled（${reason}），已停止，按失败处理` };
+}
+
 function pickId(result, kind) {
   const value = result?.[`${kind}Id`] ?? result?.id ?? result?.[kind]?.id;
   if (value === undefined || value === null || value === "") throw new Error(`${kind} receipt has no id`);
@@ -931,21 +1015,36 @@ function pickId(result, kind) {
 async function execOpenGate(flowId, action) {
   const runId = (await callOrca("orchestration", ["run-current", "--json"]))?.runId;
   if (!runId) throw new Error("no Run is bound to this terminal; bind_run first");
-  const taskId = pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", `flow-${flowId} gate round=${action.round}`, "--spec", action.question, "--json"]), "task");
+  const taskId = pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", `flow-${flowId} gate ${action.kind === "failure" ? "failure" : `round=${action.round}`}`, "--spec", action.question, "--json"]), "task");
   const gateId = pickId(await callOrca("orchestration", ["gate-create", "--task", taskId, "--question", action.question, "--options", JSON.stringify((action.options ?? GATE_OPTIONS).map((option) => option.label)), "--json"]), "gate");
   return { gateId, say: "已开 Gate，请在本标签页回复" };
 }
 
 async function execResolveGate(flowId, action) {
-  if (!GATE_OPTIONS.some((option) => option.id === action.choice)) throw new Error(`invalid Gate choice: ${action.choice ?? "(missing)"}`);
-  await callOrca("orchestration", ["gate-resolve", "--id", String(action.gateId), "--resolution", action.choice, "--json"]);
-  const label = GATE_OPTIONS.find((option) => option.id === action.choice).label;
-  await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate round=${action.round} choice=${action.choice} -->\n用户选择：${label}`]);
-  if (action.choice === "pr") await execSetStage(flowId, "pr");
-  if (action.choice === "stop") await callGh(["issue", "edit", String(flowId), "--add-label", "flow:stopped", "--remove-label", "flow:active"]);
-  const say = action.choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr"
-    : action.choice === "fix" ? "用户选择：再修一轮" : `用户选择：停止，Flow #${flowId} 已停止`;
-  return { choice: action.choice, say };
+  const snapshot = await collectSnapshot(flowId);
+  const gate = decideNext(snapshot);
+  if (gate.type !== "await_gate") throw new Error("当前没有待决的 Gate");
+  if (!(gate.options ?? []).some((option) => option.id === action.choice)) throw new Error(`invalid Gate choice: ${action.choice ?? "(missing)"}`);
+  await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", action.choice, "--json"]);
+  if (gate.kind === "review") {
+    const label = (gate.options ?? []).find((option) => option.id === action.choice)?.label ?? action.choice;
+    await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate round=${gate.round} choice=${action.choice} -->\n用户选择：${label}`]);
+    if (action.choice === "pr") await execSetStage(flowId, "pr");
+    if (action.choice === "stop") await callGh(["issue", "edit", String(flowId), "--add-label", "flow:stopped", "--remove-label", "flow:active"]);
+    return { choice: action.choice, say: action.choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr" : action.choice === "fix" ? "用户选择：再修一轮" : `用户选择：停止，Flow #${flowId} 已停止` };
+  }
+  if (action.choice === "retry" || action.choice === "reroute") {
+    const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];
+    const dispatch = await execDispatch(flowId, { ...gate.retry, route });
+    return { choice: action.choice, ...dispatch, say: dispatch.rejected ? dispatch.say : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）` };
+  }
+  if (action.choice === "skip") {
+    const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
+    for (const number of numbers) await callGh(["issue", "edit", String(number), "--add-label", "flow:skipped"]);
+    return { choice: action.choice, say: `已放下票 #${numbers[0]}${numbers.length > 1 ? `（连带 ${numbers.slice(1).map((number) => `#${number}`).join("、")}）` : ""}，其他票继续` };
+  }
+  await callGh(["issue", "edit", String(flowId), "--add-label", "flow:stopped", "--remove-label", "flow:active"]);
+  return { choice: action.choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
 }
 
 async function execSetStage(flowId, stage) {
@@ -976,6 +1075,7 @@ async function executeAction(flowId, action) {
     return { runId: receipt.runId };
   }
   if (action?.type === "dispatch") return execDispatch(flowId, action);
+  if (action?.type === "stop_worker") return execStopWorker(flowId, action);
   if (action?.type === "open_gate") return execOpenGate(flowId, action);
   if (action?.type === "resolve_gate") return execResolveGate(flowId, action);
   if (action?.type === "launch_design") return execLaunchDesign(flowId, action);

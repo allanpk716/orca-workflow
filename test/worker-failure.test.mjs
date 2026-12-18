@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  DEFAULT_ROUTES_TEXT,
+  FAILURE_OPTIONS_STAGE,
+  FAILURE_OPTIONS_TICKET,
+  STALL_MS,
+  decideNext,
+  parseRoutes,
+  skipCascade,
+  withWorkerState,
+} from "../skills/flow/flowctl.mjs";
+
+const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const now = 1_700_000_000_000;
+
+function ticket(number, overrides = {}) {
+  return { number, state: "open", skipped: false, blockedBy: [], ...overrides };
+}
+
+function snapshot({ flow, ...overrides } = {}) {
+  return {
+    flow: { id: 7, kind: "feature", status: "active", stage: "implement", ...flow },
+    tickets: [], commitRefs: [], fixRounds: [], gateChoices: [], pendingGate: null,
+    designDone: false, designSessions: [], reviews: [], commits: 0, pr: null,
+    lastEvent: null, routes, run: { id: "run_1" }, tasks: [], now, ...overrides,
+  };
+}
+
+function task(overrides = {}) {
+  return {
+    id: "task_1", stage: "implement", ticket: 5, attempt: 1,
+    status: "failed", result: "worker crashed", ...overrides,
+  };
+}
+
+test("票实现第 1 次失败 → 同参数重派第 2 次并带 previous", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ status: "failed", result: "worker crashed" })],
+  })), {
+    type: "dispatch", stage: "implement", ticket: 5, attempt: 2,
+    route: routes.routes.implement, previous: "worker crashed",
+  });
+});
+
+test("票实现第 2 次仍失败 → 打开失败 Gate，可重试到第 3 次", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ attempt: 2, result: "worker crashed" })],
+  })), {
+    type: "open_gate", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
+    options: FAILURE_OPTIONS_TICKET, routeKey: "implement", ticket: 5,
+    retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
+  });
+});
+
+test("已有 pending Gate 时失败 Gate 变为 await_gate 并带 gateId", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ attempt: 2 })], pendingGate: { id: "gate_9" },
+  })), {
+    type: "await_gate", gateId: "gate_9", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
+    options: FAILURE_OPTIONS_TICKET, routeKey: "implement", ticket: 5,
+    retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
+  });
+});
+
+test("额度错误第 1 次失败也直接打开 Gate，不自动重试", () => {
+  for (const result of ["usage limit exceeded", "quota exceeded"]) {
+    const action = decideNext(snapshot({ tickets: [ticket(5)], tasks: [task({ result })] }));
+    assert.equal(action.type, "open_gate");
+    assert.equal(action.kind, "failure");
+    assert.match(action.question, /额度用尽，未自动重试/);
+    assert.equal(action.retry.attempt, 2);
+  }
+});
+
+test("stalled：无输出 16 分钟或 Worker 已退出则停止，14 分钟或无 Worker 信息则等待", () => {
+  const active = { status: "active" };
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ ...active, lastOutputAt: now - STALL_MS - 60_000, dispatchId: "dispatch_1" })],
+  })), { type: "stop_worker", taskId: "task_1", dispatchId: "dispatch_1", reason: "Worker 已 16 分钟无输出" });
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ ...active, lastOutputAt: now - 14 * 60_000 })],
+  })), { type: "wait" });
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ ...active, liveness: "exited", dispatchId: "dispatch_1" })],
+  })), { type: "stop_worker", taskId: "task_1", dispatchId: "dispatch_1", reason: "Worker 进程已退出但任务仍是 active" });
+  assert.deepEqual(decideNext(snapshot({ tickets: [ticket(5)], tasks: [task(active)] })), { type: "wait" });
+});
+
+test("产出不合约定按失败处理：各工作单元第 1 次重派", () => {
+  const cases = [
+    [snapshot({ tickets: [ticket(5)], tasks: [task({ status: "done", result: null })] }), { type: "dispatch", stage: "implement", ticket: 5, attempt: 2 }],
+    [snapshot({ flow: { kind: "fix", stage: "diagnose" }, tasks: [{ id: "task_1", stage: "diagnose", attempt: 1, status: "done" }] }), { type: "dispatch", stage: "diagnose", attempt: 2 }],
+    [snapshot({ flow: { kind: "fix", stage: "review" }, tasks: [{ id: "task_1", stage: "review", round: 1, attempt: 1, status: "done" }] }), { type: "dispatch", stage: "review", round: 1, attempt: 2 }],
+    [snapshot({ flow: { kind: "fix", stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }], tasks: [{ id: "task_1", stage: "implement", findingsRound: 1, attempt: 1, status: "done" }] }), { type: "dispatch", stage: "implement", findingsRound: 1, attempt: 2 }],
+    [snapshot({ flow: { kind: "fix", stage: "pr" }, tasks: [{ id: "task_1", stage: "pr", attempt: 1, status: "done" }] }), { type: "dispatch", stage: "pr", attempt: 2 }],
+  ];
+  for (const [input, expected] of cases) {
+    const action = decideNext(input);
+    assert.equal(action.type, "dispatch");
+    assert.equal(action.attempt, 2);
+    assert.deepEqual(Object.fromEntries(Object.entries(action).filter(([key]) => key !== "route" && key !== "previous")), expected);
+    assert.match(action.previous, /已结束|没有/);
+  }
+});
+
+test("票实现产出不合约定第 2 次仍不合约定 → 失败 Gate", () => {
+  const action = decideNext(snapshot({
+    tickets: [ticket(5)], tasks: [task({ attempt: 2, status: "done", result: null })],
+  }));
+  assert.equal(action.type, "open_gate");
+  assert.equal(action.kind, "failure");
+  assert.match(action.question, /票 #5 实现 第 2 次失败/);
+});
+
+test("非票单元第 2 次失败 → Stage 失败选项和对应 routeKey", () => {
+  const cases = [
+    ["diagnose", "diagnose"],
+    ["review", "review"],
+    ["pr", "implement"],
+  ];
+  for (const [stage, routeKey] of cases) {
+    const action = decideNext(snapshot({
+      flow: { kind: "fix", stage }, tasks: [{ id: "task_1", stage, attempt: 2, status: "failed", result: "worker crashed" }],
+    }));
+    assert.deepEqual(action, {
+      type: "open_gate", kind: "failure", question: `${stage === "diagnose" ? "诊断" : stage === "review" ? "审查第 1 轮" : "PR"} 第 2 次失败：worker crashed`,
+      options: FAILURE_OPTIONS_STAGE, routeKey, retry: {
+        type: "dispatch", stage, ...(stage === "review" ? { round: 1 } : {}), attempt: 3,
+        route: routes.routes[routeKey], previous: "worker crashed",
+      },
+    });
+  }
+});
+
+test("skipCascade：放下票时连带仍 open 的整条阻塞链", () => {
+  const tickets = [
+    ticket(5), ticket(6, { blockedBy: [5] }), ticket(7, { blockedBy: [6] }),
+    ticket(8), ticket(9, { state: "closed", blockedBy: [5] }),
+  ];
+  assert.deepEqual(skipCascade(tickets, 5), [5, 6, 7]);
+});
+
+test("放下票后其他票继续；全部放下则进入 review", () => {
+  const tickets = [
+    ticket(5, { skipped: true }), ticket(6, { skipped: true }), ticket(7, { skipped: true }), ticket(8),
+  ];
+  assert.deepEqual(decideNext(snapshot({ tickets })), {
+    type: "dispatch", stage: "implement", ticket: 8, attempt: 1, route: routes.routes.implement,
+  });
+  assert.deepEqual(decideNext(snapshot({ tickets: tickets.map((entry) => ({ ...entry, skipped: true })) })), { type: "set_stage", stage: "review" });
+});
+
+test("resume 到新 Run 时任务为空 → attempt 从 1 重新开始", () => {
+  assert.deepEqual(decideNext(snapshot({ tickets: [ticket(5)], run: { id: "run_2" }, tasks: [] })), {
+    type: "dispatch", stage: "implement", ticket: 5, attempt: 1, route: routes.routes.implement,
+  });
+});
+
+test("同一工作单元有多个任务时以 attempt 最大的任务为 last", () => {
+  const action = decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({ attempt: 2, status: "failed", result: "worker crashed" }), task({ id: "task_2", attempt: 3, status: "done", result: null })],
+  }));
+  assert.equal(action.type, "open_gate");
+  assert.match(action.question, /票 #5 实现 第 3 次失败/);
+  assert.match(action.question, /没有引用 #5 的提交/);
+});
+
+test("withWorkerState：按 taskId 和 terminal handle 关联 Worker 状态", () => {
+  const tasks = [{ id: "task_1", status: "active" }, { id: "task_2", status: "active" }];
+  const workerList = {
+    workers: [{
+      dispatchId: "dispatch_1", taskId: "task_1", state: "dispatched",
+      liveness: "running", terminal: "term_1", workspace: "repo::/worktrees/flow-7",
+    }],
+  };
+  const terminalList = {
+    terminals: [{ handle: "term_1", lastOutputAt: 123, preview: "$ ready", verdict: "live" }],
+  };
+  assert.deepEqual(withWorkerState(tasks, workerList, terminalList), [
+    { id: "task_1", status: "active", dispatchId: "dispatch_1", liveness: "running", lastOutputAt: 123, screen: "$ ready" },
+    { id: "task_2", status: "active" },
+  ]);
+});
+
+test("失败 Gate 选项 id：票是 retry/reroute/skip，非票单元是 retry/reroute/stop", () => {
+  assert.deepEqual(FAILURE_OPTIONS_TICKET.map((option) => option.id), ["retry", "reroute", "skip"]);
+  assert.deepEqual(FAILURE_OPTIONS_STAGE.map((option) => option.id), ["retry", "reroute", "stop"]);
+});

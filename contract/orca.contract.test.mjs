@@ -79,6 +79,8 @@ test("real Orca keeps the status and stop response fields", async () => {
   }
   assert.ok(workerRow, "no run with workers found");
   assert.equal(typeof workerRow.dispatchId, "string");
+  assert.equal(typeof workerRow.taskId, "string");
+  assert.equal(typeof workerRow.terminal, "string");
   assert.equal(typeof workerRow.liveness, "string");
   assert.equal(typeof workerRow.workspace, "string");
 
@@ -87,6 +89,8 @@ test("real Orca keeps the status and stop response fields", async () => {
   assert.ok(terminals.terminals.length > 0, "no terminal in this worktree");
   for (const terminal of terminals.terminals) {
     assert.equal(typeof terminal.handle, "string");
+    assert.equal(typeof terminal.lastOutputAt, "number");
+    assert.equal(typeof terminal.preview, "string");
     assert.equal(typeof terminal.verdict, "string");
     assert.equal(typeof terminal.worktreePath, "string");
   }

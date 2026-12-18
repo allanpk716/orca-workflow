@@ -54,17 +54,21 @@ test("fix Flow with an active diagnose task → wait", () => {
   assert.deepEqual(decideNext(snapshot({ tasks })), { type: "wait" });
 });
 
-test("diagnose task completed without the marker → escalate", () => {
+test("diagnose task completed without the marker → retry attempt 2", () => {
   const tasks = [{ id: "task_1", stage: "diagnose", attempt: 1, status: "done", result: null }];
   const action = decideNext(snapshot({ tasks }));
-  assert.equal(action.type, "escalate");
-  assert.match(action.message, new RegExp(`正文里没有 ${DIAGNOSIS_MARKER} 标记`));
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.attempt, 2);
+  assert.match(action.previous, new RegExp(`正文里没有 ${DIAGNOSIS_MARKER} 标记`));
 });
 
-test("diagnose task failed → escalate with the raw task result", () => {
-  const tasks = [{ id: "task_1", stage: "diagnose", attempt: 1, status: "failed", result: '{"outcome":"failed","body":"quota exceeded"}' }];
+test("diagnose task failed → retry with the raw task result", () => {
+  const tasks = [{ id: "task_1", stage: "diagnose", attempt: 1, status: "failed", result: '{"outcome":"failed","body":"worker crashed"}' }];
   const action = decideNext(snapshot({ tasks }));
-  assert.deepEqual(action, { type: "escalate", message: '{"outcome":"failed","body":"quota exceeded"}' });
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "diagnose", attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.diagnose, previous: '{"outcome":"failed","body":"worker crashed"}',
+  });
 });
 
 test("fix Flow in stage:diagnose with no tasks → dispatch diagnose attempt 1", () => {
@@ -91,15 +95,19 @@ test("implement done with commits → set_stage review", () => {
   assert.deepEqual(action, { type: "set_stage", stage: "review" });
 });
 
-test("implement done without commits → escalate", () => {
+test("implement done without commits → retry attempt 2", () => {
   const action = decideNext(snapshot({ flow: { stage: "implement" }, commits: 0, tasks: [task("implement", "done")] }));
-  assert.equal(action.type, "escalate");
-  assert.match(action.message, /flow-7 上没有引用 #7 的提交/);
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.attempt, 2);
+  assert.match(action.previous, /flow-7 上没有引用 #7 的提交/);
 });
 
-test("implement task failed → escalate with the raw task result", () => {
-  const action = decideNext(snapshot({ flow: { stage: "implement" }, tasks: [task("implement", "failed", "quota exceeded")] }));
-  assert.deepEqual(action, { type: "escalate", message: "quota exceeded" });
+test("implement task failed → retry with the raw task result", () => {
+  const action = decideNext(snapshot({ flow: { stage: "implement" }, tasks: [task("implement", "failed", "worker crashed")] }));
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "implement", attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "worker crashed",
+  });
 });
 
 test("stage:review with no tasks → dispatch review attempt 1", () => {
@@ -123,10 +131,11 @@ test("review round=1 findings=2 → dispatch review-fix Worker", () => {
   });
 });
 
-test("review done without a round=1 marker → escalate", () => {
+test("review done without a round=1 marker → retry attempt 2", () => {
   const action = decideNext(snapshot({ flow: { stage: "review" }, reviews: [], tasks: [task("review", "done")] }));
-  assert.equal(action.type, "escalate");
-  assert.match(action.message, /没有 flow:review round=1 标记/);
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.attempt, 2);
+  assert.match(action.previous, /没有 flow:review round=1 标记/);
 });
 
 test("review round=2 findings=1 → open a Gate", () => {
@@ -136,9 +145,12 @@ test("review round=2 findings=1 → open a Gate", () => {
   assert.equal(action.type, "open_gate");
 });
 
-test("review task failed → escalate with the raw task result", () => {
+test("review task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("review", "failed", "review crashed")] }));
-  assert.deepEqual(action, { type: "escalate", message: "review crashed" });
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "review", round: 1, attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review, previous: "review crashed",
+  });
 });
 
 test("stage:pr with no tasks → dispatch pr with the implement Route", () => {
@@ -161,22 +173,27 @@ test("open or merged PR → finish", () => {
   }
 });
 
-test("pr done without a PR → escalate", () => {
+test("pr done without a PR → retry attempt 2", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, pr: null, tasks: [task("pr", "done")] }));
-  assert.equal(action.type, "escalate");
-  assert.match(action.message, /没有找到 Flow PR/);
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.attempt, 2);
+  assert.match(action.previous, /没有找到 Flow PR/);
 });
 
-test("pr done with a closed PR → escalate", () => {
+test("pr done with a closed PR → retry attempt 2", () => {
   const action = decideNext(snapshot({
     flow: { stage: "pr" }, pr: { number: 9, url: "https://example.com", state: "CLOSED" }, tasks: [task("pr", "done")],
   }));
-  assert.equal(action.type, "escalate");
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.attempt, 2);
 });
 
-test("pr task failed → escalate with the raw task result", () => {
+test("pr task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed", "push rejected")] }));
-  assert.deepEqual(action, { type: "escalate", message: "push rejected" });
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "pr", attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "push rejected",
+  });
 });
 
 test("active tasks from another Stage do not affect the current Stage", () => {
@@ -188,9 +205,12 @@ test("active tasks from another Stage do not affect the current Stage", () => {
   assert.deepEqual(advanced, { type: "set_stage", stage: "review" });
 });
 
-test("failed task without a result → escalate with the default message", () => {
+test("failed task without a result → retry with the default message", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed")] }));
-  assert.deepEqual(action, { type: "escalate", message: "PR Worker 任务失败" });
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "pr", attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "PR Worker 任务失败",
+  });
 });
 
 test("stopped Flow → exit", () => {

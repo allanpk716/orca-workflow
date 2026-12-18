@@ -108,15 +108,21 @@ test("implement：任务 done 且提交引用当前票时 close_ticket", () => {
   })), { type: "close_ticket", ticket: 5 });
 });
 
-test("implement：任务 done 但缺少提交引用时 escalate", () => {
+test("implement：任务 done 但缺少提交引用时按失败重派", () => {
   const action = decideNext(snapshot({ flow: { stage: "implement" }, tickets: [ticket(5)], tasks: [task("done")] }));
-  assert.equal(action.message, "票 #5 的实现 Worker 已结束，但 flow-7 上没有引用 #5 的提交");
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "implement", ticket: 5, attempt: 2,
+    route: routes.routes.implement, previous: "票 #5 的实现 Worker 已结束，但 flow-7 上没有引用 #5 的提交",
+  });
 });
 
-test("implement：任务 failed 时 escalate 原文", () => {
+test("implement：任务 failed 时重派并带原文", () => {
   assert.deepEqual(decideNext(snapshot({
-    flow: { stage: "implement" }, tickets: [ticket(5)], tasks: [task("failed", "quota exceeded")],
-  })), { type: "escalate", message: "quota exceeded" });
+    flow: { stage: "implement" }, tickets: [ticket(5)], tasks: [task("failed", "worker crashed")],
+  })), {
+    type: "dispatch", stage: "implement", ticket: 5, attempt: 2,
+    route: routes.routes.implement, previous: "worker crashed",
+  });
 });
 
 test("implement：待做票为空时进入 review", () => {

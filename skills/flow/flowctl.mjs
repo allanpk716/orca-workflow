@@ -1253,8 +1253,12 @@ async function upstreamWarning() {
     const upstream = Object.fromEntries((await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8"))
       .split("\n").filter((line) => line.includes("="))
       .map((line) => [line.slice(0, line.indexOf("=")).trim(), line.slice(line.indexOf("=") + 1).trim()]));
-    const installed = await mattpocockPlugin();
+    const installed = await mattpocockSource();
     const [version, sha] = [installed?.version ?? "unknown", installed?.gitCommitSha ?? "unknown"];
+    if (installed?.source === "checkout") {
+      if (sha !== upstream.gitCommitSha) return `mattpocock-skills checkout ${sha} differs from UPSTREAM ${upstream.gitCommitSha}; smoke-test before relying on it`;
+      return null;
+    }
     if (version !== upstream.version || sha !== upstream.gitCommitSha) {
       return `mattpocock-skills ${version} (${sha}) differs from UPSTREAM ${upstream.version} (${upstream.gitCommitSha}); ` + "smoke-test before relying on it";
     }
@@ -1266,11 +1270,28 @@ async function upstreamWarning() {
 
 async function mattpocockPlugin() {
   const file = path.join(process.env.HOME ?? "", ".claude", "plugins", "installed_plugins.json");
-  const metadata = parseJson(await fs.readFile(file, "utf8"));
+  let text;
+  try { text = await fs.readFile(file, "utf8"); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  const metadata = parseJson(text);
   const entries = metadata?.plugins?.["mattpocock-skills@mattpocock"];
   const plugin = Array.isArray(entries) ? entries[0] : entries;
   if (!plugin?.installPath) throw new Error(`cannot read installPath for mattpocock-skills@mattpocock from ${file}`);
-  return plugin;
+  return { ...plugin, source: "plugin" };
+}
+
+async function mattpocockSource() {
+  const plugin = await mattpocockPlugin();
+  if (plugin) return plugin;
+  const checkout = path.join(process.env.HOME ?? "", ".agents", "mattpocock-skills");
+  if (await fs.stat(checkout).then((stats) => stats.isDirectory()).catch(() => false)) {
+    const gitCommitSha = (await callGit(["rev-parse", "HEAD"], { cwd: checkout, env: gitEnvironment() })).trim();
+    return { installPath: checkout, gitCommitSha, source: "checkout" };
+  }
+  const upstream = (await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8")).match(/^gitCommitSha=(.+)$/m)?.[1] ?? "unknown";
+  throw preflightFailure(
+    `no mattpocock-skills source: Claude plugin registry and ${checkout} are both missing`,
+    `install the Claude plugin, or run: git clone https://github.com/mattpocock/skills "${checkout}" && git -C "${checkout}" checkout ${upstream}`,
+  );
 }
 
 async function installSymlink(source, target) {
@@ -1288,8 +1309,8 @@ async function installSymlink(source, target) {
   await fs.symlink(source, target);
 }
 
-async function findMattpocockSkill(plugin, name) {
-  const root = path.join(plugin.installPath, "skills");
+async function findMattpocockSkill(mattpocock, name) {
+  const root = path.join(mattpocock.installPath, "skills");
   for (const category of await fs.readdir(root, { withFileTypes: true })) {
     const candidate = path.join(root, category.name, name);
     if (await fs.stat(candidate).then((stats) => stats.isDirectory()).catch(() => false)) return candidate;
@@ -1301,14 +1322,14 @@ async function runInstall(args = []) {
   if (args.length > 0) throw new Error("usage: flowctl install");
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
   if (!(await fs.stat(flowSource).then((stats) => stats.isDirectory()))) throw new Error(`missing skill directory: ${flowSource}`);
-  const plugin = await mattpocockPlugin();
-  if (!(await fs.stat(plugin.installPath).then((stats) => stats.isDirectory()))) {
-    throw new Error(`mattpocock plugin installPath does not exist: ${plugin.installPath}`);
+  const source = await mattpocockSource();
+  if (!(await fs.stat(source.installPath).then((stats) => stats.isDirectory()))) {
+    throw new Error(`mattpocock plugin installPath does not exist: ${source.installPath}`);
   }
   const home = process.env.HOME ?? "";
   for (const scope of [".claude", ".agents"]) await installSymlink(flowSource, path.join(home, scope, "skills", "flow"));
   for (const name of MATTPCCOCK_SKILLS) {
-    await installSymlink(await findMattpocockSkill(plugin, name), path.join(home, ".agents", "skills", name));
+    await installSymlink(await findMattpocockSkill(source, name), path.join(home, ".agents", "skills", name));
   }
   const routes = routesFilePath();
   if (await fs.lstat(routes).then(() => true).catch(() => false)) {
@@ -1333,12 +1354,13 @@ async function removeOwnedSymlink(target, owned) {
 async function runUninstall(args = []) {
   if (args.length > 0) throw new Error("usage: flowctl uninstall");
   const plugin = await mattpocockPlugin();
-  const cache = path.resolve(path.dirname(path.dirname(plugin.installPath)));
   const home = process.env.HOME ?? "";
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
+  const sources = [path.join(home, ".agents", "mattpocock-skills")];
+  if (plugin) sources.push(path.resolve(path.dirname(path.dirname(plugin.installPath))));
   for (const scope of [".claude", ".agents"]) await removeOwnedSymlink(path.join(home, scope, "skills", "flow"), (source) => source === flowSource);
   for (const name of MATTPCCOCK_SKILLS) {
-    await removeOwnedSymlink(path.join(home, ".agents", "skills", name), (source) => source.startsWith(`${cache}${path.sep}`));
+    await removeOwnedSymlink(path.join(home, ".agents", "skills", name), (source) => sources.some((root) => source.startsWith(`${root}${path.sep}`)));
   }
   console.log(`Route table kept: ${routesFilePath()}`);
 }

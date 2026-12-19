@@ -9,6 +9,46 @@ import { DEFAULT_ROUTES_TEXT, MATTPCCOCK_SKILLS } from "../skills/flow/flowctl.m
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
 
+async function git(args, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, { cwd });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`));
+    });
+  });
+}
+
+async function commandStubs(root) {
+  const bin = path.join(root, "bin");
+  const orca = path.join(bin, "orca");
+  const gh = path.join(bin, "gh");
+  await fs.mkdir(bin, { recursive: true });
+  await fs.writeFile(orca, [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[]}}\' ;;',
+    '  "repo show --repo path:"*) echo \'{"ok":true,"result":{}}\' ;;',
+    "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"));
+  await fs.writeFile(gh, [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "auth status") ;;',
+    '  "label list --json name --limit 200") echo "[]" ;;',
+    '  "label create "*) ;;',
+    "  *) echo 'unexpected gh call: '$* >&2; exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"));
+  await Promise.all([fs.chmod(orca, 0o755), fs.chmod(gh, 0o755)]);
+  return bin;
+}
+
 async function environment() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-"));
   const home = path.join(root, "home");
@@ -18,11 +58,31 @@ async function environment() {
   const pluginFile = path.join(home, ".claude", "plugins", "installed_plugins.json");
   await fs.mkdir(path.dirname(pluginFile), { recursive: true });
   await fs.mkdir(external, { recursive: true });
+  await fs.mkdir(path.join(home, ".agents", "mattpocock-skills"), { recursive: true });
   for (const name of MATTPCCOCK_SKILLS) {
     await fs.mkdir(path.join(plugin, "skills", "mattpocock", name), { recursive: true });
   }
   await fs.writeFile(pluginFile, JSON.stringify({ plugins: { "mattpocock-skills@mattpocock": [{ installPath: plugin, version: "1.2.3" }] } }));
   return { root, home, config, external, plugin, pluginFile };
+}
+
+async function checkoutEnvironment() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-checkout-"));
+  const home = path.join(root, "home");
+  const config = path.join(root, "config");
+  const external = path.join(root, "external");
+  const checkout = path.join(home, ".agents", "mattpocock-skills");
+  await fs.mkdir(external, { recursive: true });
+  for (const name of MATTPCCOCK_SKILLS) {
+    await fs.mkdir(path.join(checkout, "skills", "mattpocock", name), { recursive: true });
+  }
+  await fs.writeFile(path.join(checkout, "skills", "mattpocock", "grilling", "SKILL.md"), "# grilling\n");
+  await git(["init", "--initial-branch=main"], checkout);
+  await git(["config", "user.email", "test@example.invalid"], checkout);
+  await git(["config", "user.name", "Test"], checkout);
+  await git(["add", "."], checkout);
+  await git(["commit", "-m", "fixture"], checkout);
+  return { root, home, config, external, checkout };
 }
 
 function run(args, env) {
@@ -56,6 +116,11 @@ test("install creates, updates, is idempotent, and uninstall removes only owned 
 
     await fs.unlink(path.join(env.home, ".agents", "skills", "grilling"));
     await fs.symlink(env.external, path.join(env.home, ".agents", "skills", "grilling"));
+    await fs.unlink(path.join(env.home, ".agents", "skills", "code-review"));
+    await fs.symlink(
+      path.join(env.home, ".agents", "mattpocock-skills", "skills", "mattpocock", "code-review"),
+      path.join(env.home, ".agents", "skills", "code-review"),
+    );
     await fs.mkdir(path.join(env.home, ".agents", "skills", "real"));
     const uninstall = await run(["uninstall"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
     assert.equal(uninstall.code, 0);
@@ -82,5 +147,63 @@ test("install refuses to overwrite a real file or directory", async () => {
     assert.match(result.stderr, /refusing to overwrite real file or directory: .*\.agents\/skills\/grilling/);
   } finally {
     await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("install and preflight use the fixed checkout when the plugin registry is absent", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    for (const name of MATTPCCOCK_SKILLS) {
+      assert.equal(await fs.readlink(path.join(env.home, ".agents", "skills", name)), path.join(env.checkout, "skills", "mattpocock", name));
+    }
+    assert.equal(await fs.readFile(path.join(env.config, "orca-workflow", "routes"), "utf8"), DEFAULT_ROUTES_TEXT);
+
+    const bin = await commandStubs(env.root);
+    const preflight = await run(["preflight"], {
+      HOME: env.home,
+      XDG_CONFIG_HOME: env.config,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    });
+    assert.equal(preflight.code, 0);
+    assert.match(preflight.stdout, /preflight: ok/);
+    assert.match(preflight.stderr, /mattpocock-skills checkout .* differs from UPSTREAM .*; smoke-test before relying on it/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("uninstall removes only checkout-owned mattpocock links", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    assert.equal((await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config })).code, 0);
+    await fs.unlink(path.join(env.home, ".agents", "skills", "grilling"));
+    await fs.symlink(env.external, path.join(env.home, ".agents", "skills", "grilling"));
+    const uninstall = await run(["uninstall"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(uninstall.code, 0);
+    assert.match(uninstall.stdout, /Route table kept: /);
+    await assert.rejects(fs.readlink(path.join(env.home, ".claude", "skills", "flow")));
+    await assert.rejects(fs.readlink(path.join(env.home, ".agents", "skills", "flow")));
+    assert.equal(await fs.readlink(path.join(env.home, ".agents", "skills", "grilling")), env.external);
+    for (const name of MATTPCCOCK_SKILLS.filter((skill) => skill !== "grilling")) {
+      await assert.rejects(fs.readlink(path.join(env.home, ".agents", "skills", name)));
+    }
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("install names both fixes when neither source exists", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-missing-"));
+  const home = path.join(root, "home");
+  const config = path.join(root, "config");
+  try {
+    const result = await run(["install"], { HOME: home, XDG_CONFIG_HOME: config });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /no mattpocock-skills source: Claude plugin registry and .*\.agents\/mattpocock-skills are both missing/);
+    assert.match(result.stderr, /install the Claude plugin, or run: git clone https:\/\/github\.com\/mattpocock\/skills .*\.agents\/mattpocock-skills.* && git -C .*\.agents\/mattpocock-skills.* checkout /);
+  } finally {
+    await fs.rm(root, { recursive: true });
   }
 });

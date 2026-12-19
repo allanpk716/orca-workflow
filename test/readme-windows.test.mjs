@@ -22,3 +22,17 @@ test("README's WSL checkout pins the UPSTREAM sha", async () => {
 
   assert.equal(checkoutSha, expectedSha);
 });
+
+test("README requires Node 22 and steers WSL away from Ubuntu's apt Node 18", async () => {
+  const readme = await readFile("README.md");
+  const nodeRows = readme
+    .split("\n")
+    .filter((line) => /^\|(?: in WSL:)? `node --version`/.test(line));
+
+  assert.equal(nodeRows?.length, 2);
+  for (const row of nodeRows) {
+    assert.match(row, /prints v22 or later/);
+  }
+  assert.match(nodeRows[1], /NodeSource|nvm/);
+  assert.match(nodeRows[1], /do not use Ubuntu's apt `nodejs`/);
+});

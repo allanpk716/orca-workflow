@@ -17,7 +17,7 @@ check and apply its fix before going on. On Windows, go directly to
 
 | Check | Fix |
 |---|---|
-| `node --version` prints a version | install Node.js |
+| `node --version` prints v22 or later | install Node.js 22 or later |
 | `orca agent installed --json` succeeds | install the Orca app and start it |
 | `gh auth status` succeeds | `gh auth login` |
 | mattpocock-skills source: if `~/.claude/plugins/installed_plugins.json` exists it must list `mattpocock-skills@mattpocock`; otherwise `~/.agents/mattpocock-skills` must be a checkout | registry file exists without the entry: in Claude Code `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; registry file absent: clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
@@ -75,7 +75,7 @@ Claude Code is not required.
 | Check | Fix |
 |---|---|
 | Orca for Windows lists the WSL2 host | add the WSL2 host in Orca for Windows |
-| in WSL: `node --version` prints a version | install Node.js in WSL |
+| in WSL: `node --version` prints v22 or later | install Node 22+ LTS in WSL with NodeSource or nvm; do not use Ubuntu's apt `nodejs` (18.x) |
 | in WSL: `gh auth status` succeeds | run `gh auth login` in WSL |
 | in WSL: `codex --version` prints a version | install the codex CLI in WSL |
 | `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL |

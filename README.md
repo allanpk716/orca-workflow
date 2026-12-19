@@ -27,6 +27,7 @@ hook runs the L0 tests and budget check.
   its labels do not say).
 - `/flow fix <symptom>`: start a fix Flow.
 - `/flow`: list Flows.
+- `/flow version`: show the installed version.
 - `/flow routes`: show the numbered Route menu.
 - `/flow resume <ID>`: resume a Flow.
 - `/flow stop <ID>`: stop a Flow.

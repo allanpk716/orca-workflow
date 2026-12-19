@@ -666,7 +666,7 @@ function processDetail(run) { return [run.stderr, run.stdout].filter(Boolean).jo
 const captureTool = (file) => async (args, options = {}) => capture(file, args, options);
 export const callGh = captureTool("gh");
 const callGit = captureTool("git");
-const gitEnvironment = () => { const env = { ...process.env }; for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key]; return env; };
+export const gitEnvironment = () => { const env = { ...process.env }; for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key]; return env; };
 export async function versionLabel(root = REPO_ROOT) {
   try { const env = gitEnvironment(); const [describe, sha] = await Promise.all([callGit(["describe", "--tags", "--always", "--dirty"], { cwd: root, env }), callGit(["rev-parse", "--short", "HEAD"], { cwd: root, env })]); return `orca-workflow ${describe.trim()} (${sha.trim()})`; } catch { return "orca-workflow unknown"; }
 }

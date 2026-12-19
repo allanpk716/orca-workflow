@@ -5,14 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { versionLabel } from "../skills/flow/flowctl.mjs";
+import { gitEnvironment, versionLabel } from "../skills/flow/flowctl.mjs";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
 
 function git(args, cwd) {
-  const env = { ...process.env };
-  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key];
-  const run = spawnSync("git", args, { cwd, encoding: "utf8", env });
+  const run = spawnSync("git", args, { cwd, encoding: "utf8", env: gitEnvironment() });
   assert.equal(run.status, 0, run.stderr);
   return run.stdout.trim();
 }
@@ -113,6 +111,24 @@ test("versionLabel ignores inherited git hook environment variables", async () =
     if (previousCommon === undefined) delete process.env.GIT_COMMON_DIR;
     else process.env.GIT_COMMON_DIR = previousCommon;
     await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("flowctl version ignores inherited git hook environment variables", () => {
+  const previousGit = process.env.GIT_DIR;
+  const previousIndex = process.env.GIT_INDEX_FILE;
+  process.env.GIT_DIR = "/not-a-repository";
+  process.env.GIT_INDEX_FILE = "/not-a-repository/index";
+  try {
+    const run = runFlowctl(["version"]);
+
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /^orca-workflow \S+ \([0-9a-f]+\)\n$/);
+  } finally {
+    if (previousGit === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = previousGit;
+    if (previousIndex === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = previousIndex;
   }
 });
 

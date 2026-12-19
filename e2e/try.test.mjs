@@ -42,7 +42,7 @@ const diagnosisBody = [
   "## 诊断",
   "",
   "- 根因：`greet.mjs` 的输出循环条件是 `i < times`，比正确的 `i <= times` 少迭代一次。",
-  "- 修复计划：把循环条件改回 `i <= times`，并运行 `node --test test/` 验证。",
+  "- 修复计划：把循环条件改回 `i <= times`，并运行 `node --test 'test/*.test.mjs'` 验证。",
 ].join("\n");
 
 const exclaimSpec = "给 greet.mjs 增加一个 --exclaim flag：在问候行末尾追加感叹号（`node greet.mjs bob --exclaim` 输出 `hello, bob!`）。与 `--times` 组合时每行都追加。带 CLI 测试。其他行为不变。";
@@ -285,7 +285,7 @@ test("stage: review-fix", { timeout: stageTimeout }, async () => {
       },
     },
     verify: async (context) => {
-      await run(process.execPath, ["--test", "test/"], { cwd: context.worktree, timeout: 120_000 });
+      await run(process.execPath, ["--test", "test/*.test.mjs"], { cwd: context.worktree, timeout: 120_000 });
     },
   });
 });

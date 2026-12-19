@@ -174,6 +174,46 @@ test("install and preflight use the fixed checkout when the plugin registry is a
   }
 });
 
+test("install tolerates a checkout that is not a git repository and preflight warns about the sha", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await fs.rm(path.join(env.checkout, ".git"), { recursive: true, force: true });
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+
+    assert.equal(install.code, 0);
+    for (const name of MATTPCCOCK_SKILLS) {
+      assert.equal(
+        await fs.readlink(path.join(env.home, ".agents", "skills", name)),
+        path.join(env.checkout, "skills", "mattpocock", name),
+      );
+    }
+
+    const bin = await commandStubs(env.root);
+    const preflight = await run(["preflight"], {
+      HOME: env.home,
+      XDG_CONFIG_HOME: env.config,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    });
+    assert.equal(preflight.code, 0);
+    assert.match(preflight.stderr, /mattpocock-skills checkout unknown differs from UPSTREAM .*; smoke-test before relying on it/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("install reports a source-neutral error when the selected source path is missing", async () => {
+  const env = await environment();
+  try {
+    await fs.rm(env.plugin, { recursive: true, force: true });
+    const result = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /mattpocock-skills source directory does not exist: /);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
 test("uninstall removes only checkout-owned mattpocock links", async () => {
   const env = await checkoutEnvironment();
   try {

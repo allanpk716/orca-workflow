@@ -2,7 +2,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test 'test/*.test.mjs'",
-    "contract": "node --test contract/",
+    "contract": "node --test 'contract/*.test.mjs'",
     "try": "node e2e/try.mjs",
     "smoke": "node --test --test-concurrency=1 e2e/smoke.test.mjs"
   }

@@ -10,7 +10,8 @@ Gates. The vocabulary is in `GLOSSARY.md`; the design decisions are in
 
 Written so an agent can run it top to bottom. macOS and Windows + WSL2
 (Ubuntu 24.04); native PowerShell/cmd is unsupported. Stop at the first failing
-check and apply its fix before going on.
+check and apply its fix before going on. On Windows, go directly to
+“Windows (WSL2)” below; that section has the complete Claude-free setup.
 
 ### 1. Prerequisites
 
@@ -19,7 +20,7 @@ check and apply its fix before going on.
 | `node --version` prints a version | install Node.js |
 | `orca agent installed --json` succeeds | install the Orca app and start it |
 | `gh auth status` succeeds | `gh auth login` |
-| `~/.claude/plugins/installed_plugins.json` lists `mattpocock-skills@mattpocock` | in Claude Code: `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock` |
+| a mattpocock-skills source exists: `~/.claude/plugins/installed_plugins.json` lists `mattpocock-skills@mattpocock`, or `~/.agents/mattpocock-skills` is a checkout | in Claude Code: `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; or clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
 | default Routes only: `orca agent models --agent codex --json` lists `glm-5.3` | install the codex CLI and configure that model, or change the codex Routes after install (step 3) |
 
 Nothing here uses `codex exec` or any wrapper script: every Stage runs as an
@@ -39,7 +40,7 @@ git config core.hooksPath .githooks
 default Route table:
 
 - `~/.claude/skills/flow` and `~/.agents/skills/flow` → `skills/flow`
-- `~/.agents/skills/<name>` → the mattpocock plugin's skills
+- `~/.agents/skills/<name>` → the selected mattpocock source's skills
 - `~/.config/orca-workflow/routes` (or `$XDG_CONFIG_HOME/orca-workflow/routes`;
   `FLOW_ROUTES_FILE` overrides it), written only if absent
 

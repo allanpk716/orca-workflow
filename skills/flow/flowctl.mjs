@@ -614,6 +614,10 @@ export function verifyLayers(paths, flowctlDiff = "") {
   };
 }
 
+export function verifyTestPaths(layers) {
+  return [layers.l0 && "test/*.test.mjs", layers.contract && "contract/*.test.mjs"].filter(Boolean);
+}
+
 // Adapter layer. All orca/gh calls are collected here.
 
 function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
@@ -1219,7 +1223,7 @@ async function runVerify(base = "HEAD") {
   const git = async (...args) => (await callGit(args, { cwd: REPO_ROOT })).split("\n").filter(Boolean);
   const paths = [...await git("diff", "--name-only", base), ...await git("ls-files", "--others", "--exclude-standard")];
   const layers = verifyLayers(paths, (await git("diff", base, "--", "skills/flow/flowctl.mjs")).join("\n"));
-  const local = [layers.l0 && "test/", layers.contract && "contract/"].filter(Boolean);
+  const local = verifyTestPaths(layers);
   const background = [...layers.tryStages.map((stage) => `npm run try -- ${stage}`), ...(layers.smoke ? ["npm run smoke"] : [])];
   for (const dir of local) {
     console.log(`verify: node --test ${dir}`);
@@ -1279,12 +1283,15 @@ async function mattpocockPlugin() {
   return { ...plugin, source: "plugin" };
 }
 
-async function mattpocockSource() {
+async function mattpocockSource({ includeSha = true } = {}) {
   const plugin = await mattpocockPlugin();
   if (plugin) return plugin;
   const checkout = path.join(process.env.HOME ?? "", ".agents", "mattpocock-skills");
   if (await fs.stat(checkout).then((stats) => stats.isDirectory()).catch(() => false)) {
-    const gitCommitSha = (await callGit(["rev-parse", "HEAD"], { cwd: checkout, env: gitEnvironment() })).trim();
+    let gitCommitSha = "unknown";
+    if (includeSha) {
+      try { gitCommitSha = (await callGit(["rev-parse", "HEAD"], { cwd: checkout, env: gitEnvironment() })).trim(); } catch { /* preflight reports the unknown sha */ }
+    }
     return { installPath: checkout, gitCommitSha, source: "checkout" };
   }
   const upstream = (await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8")).match(/^gitCommitSha=(.+)$/m)?.[1] ?? "unknown";
@@ -1322,9 +1329,9 @@ async function runInstall(args = []) {
   if (args.length > 0) throw new Error("usage: flowctl install");
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
   if (!(await fs.stat(flowSource).then((stats) => stats.isDirectory()))) throw new Error(`missing skill directory: ${flowSource}`);
-  const source = await mattpocockSource();
-  if (!(await fs.stat(source.installPath).then((stats) => stats.isDirectory()))) {
-    throw new Error(`mattpocock plugin installPath does not exist: ${source.installPath}`);
+  const source = await mattpocockSource({ includeSha: false });
+  if (!(await fs.stat(source.installPath).then((stats) => stats.isDirectory()).catch(() => false))) {
+    throw new Error(`mattpocock-skills source directory does not exist: ${source.installPath}`);
   }
   const home = process.env.HOME ?? "";
   for (const scope of [".claude", ".agents"]) await installSymlink(flowSource, path.join(home, scope, "skills", "flow"));

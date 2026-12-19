@@ -1,9 +1,30 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { verifyLayers } from "../skills/flow/flowctl.mjs";
+import { verifyLayers, verifyTestPaths } from "../skills/flow/flowctl.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const NONE = { l0: false, contract: false, tryStages: [], smoke: false };
+
+test("verifyTestPaths：L0 和契约都使用 Node 22 起可用的文件 glob", () => {
+  assert.deepEqual(verifyTestPaths({ ...NONE, l0: true, contract: true }), [
+    "test/*.test.mjs",
+    "contract/*.test.mjs",
+  ]);
+  assert.deepEqual(verifyTestPaths({ ...NONE, l0: true }), ["test/*.test.mjs"]);
+  assert.deepEqual(verifyTestPaths({ ...NONE, contract: true }), ["contract/*.test.mjs"]);
+  assert.deepEqual(verifyTestPaths(NONE), []);
+});
+
+test("npm contract 脚本使用文件 glob 而不是目录", async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, "package.json"), "utf8"));
+
+  assert.equal(pkg.scripts.contract, "node --test 'contract/*.test.mjs'");
+});
 
 test("verifyLayers：flowctl、安装脚本和 test/** 选 L0", () => {
   for (const path of ["skills/flow/flowctl.mjs", "install.sh", "uninstall.sh", "test/routes.test.mjs"]) {

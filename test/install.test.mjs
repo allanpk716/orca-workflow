@@ -174,6 +174,22 @@ test("install and preflight use the fixed checkout when the plugin registry is a
   }
 });
 
+test("install does not fall back to the checkout when the registry exists without the mattpocock entry", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const registry = path.join(env.home, ".claude", "plugins", "installed_plugins.json");
+    await fs.mkdir(path.dirname(registry), { recursive: true });
+    await fs.writeFile(registry, JSON.stringify({ plugins: { "other@x": [{ installPath: "/nowhere", version: "0.0.0" }] } }));
+
+    const result = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /cannot read installPath for mattpocock-skills@mattpocock from .*installed_plugins\.json/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
 test("install tolerates a checkout that is not a git repository and preflight warns about the sha", async () => {
   const env = await checkoutEnvironment();
   try {

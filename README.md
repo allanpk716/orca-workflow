@@ -20,7 +20,7 @@ check and apply its fix before going on. On Windows, go directly to
 | `node --version` prints a version | install Node.js |
 | `orca agent installed --json` succeeds | install the Orca app and start it |
 | `gh auth status` succeeds | `gh auth login` |
-| a mattpocock-skills source exists: `~/.claude/plugins/installed_plugins.json` lists `mattpocock-skills@mattpocock`, or `~/.agents/mattpocock-skills` is a checkout | in Claude Code: `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; or clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
+| mattpocock-skills source: if `~/.claude/plugins/installed_plugins.json` exists it must list `mattpocock-skills@mattpocock`; otherwise `~/.agents/mattpocock-skills` must be a checkout | registry file exists without the entry: in Claude Code `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; registry file absent: clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
 | default Routes only: `orca agent models --agent codex --json` lists `glm-5.3` | install the codex CLI and configure that model, or change the codex Routes after install (step 3) |
 
 Nothing here uses `codex exec` or any wrapper script: every Stage runs as an

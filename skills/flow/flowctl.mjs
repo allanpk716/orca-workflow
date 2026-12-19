@@ -64,9 +64,7 @@ export function parseRoutes(text, { complete = true } = {}) {
   }
   return parsed;
 }
-export function isReportInterval(value) {
-  return typeof value === "string" && REPORT_INTERVAL.test(value);
-}
+export function isReportInterval(value) { return typeof value === "string" && REPORT_INTERVAL.test(value); }
 function replaceRouteLine(text, key, replacement) {
   const lines = text.split("\n");
   const entry = routeEntries(text).find(({ key: lineKey }) => lineKey === key);
@@ -642,7 +640,7 @@ function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
 
 async function capture(file, args, options = {}) {
   const invocation = `${file} ${args.join(" ")}`;
-  const run = await runProcess(file, args, { input: options.input, cwd: options.cwd, timeoutMs: options.timeout ?? 60_000 });
+  const run = await runProcess(file, args, { input: options.input, env: options.env, cwd: options.cwd, timeoutMs: options.timeout ?? 60_000 });
   if (run.error) throw new Error(`${invocation} failed: ${run.error.message}`);
   if (run.code === 0) return run.stdout;
   throw new Error(processDetail(run) || `${invocation} failed (exit ${run.code})`);
@@ -663,13 +661,15 @@ function parseJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-function processDetail(run) {
-  return [run.stderr, run.stdout].filter(Boolean).join("\n").trim();
-}
+function processDetail(run) { return [run.stderr, run.stdout].filter(Boolean).join("\n").trim(); }
 
 const captureTool = (file) => async (args, options = {}) => capture(file, args, options);
 export const callGh = captureTool("gh");
 const callGit = captureTool("git");
+export const gitEnvironment = () => { const env = { ...process.env }; for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key]; return env; };
+export async function versionLabel(root = REPO_ROOT) {
+  try { const env = gitEnvironment(); const [describe, sha] = await Promise.all([callGit(["describe", "--tags", "--always", "--dirty"], { cwd: root, env }), callGit(["rev-parse", "--short", "HEAD"], { cwd: root, env })]); return `orca-workflow ${describe.trim()} (${sha.trim()})`; } catch { return "orca-workflow unknown"; }
+}
 
 // Local file I/O needed by the skeleton commands.
 
@@ -1472,6 +1472,7 @@ async function runCli() {
     wait: () => runWait(first),
     report: async () => console.log(await writeProgress(flowIdArgument(first))),
     verify: () => runVerify(first),
+    version: async () => console.log(await versionLabel()),
   };
   if (!Object.hasOwn(commands, command)) {
     console.error(`not implemented: ${command ?? "(missing subcommand)"}`);

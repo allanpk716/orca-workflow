@@ -5,8 +5,8 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow routes`, `/flow <description>`, `/flow #<issue>`,
-`/flow fix`, `/flow resume`, and `/flow stop` are implemented.
+Only `/flow`, `/flow routes`, `/flow version`, `/flow <description>`,
+`/flow #<issue>`, `/flow fix`, `/flow resume`, and `/flow stop` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -27,6 +27,9 @@ Every other command below must answer: "not implemented yet".
     for orchestration messages and do not check any mailbox.
 - `/flow`: list Flows.
   - Run `node <this skill directory>/flowctl.mjs status`.
+  - Relay its output verbatim.
+- `/flow version`: show the installed version.
+  - Run `node <this skill directory>/flowctl.mjs version`.
   - Relay its output verbatim.
 - `/flow routes`: change Route settings.
   - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.

@@ -1475,9 +1475,10 @@ async function runCli() {
     version: async () => console.log(await versionLabel()),
   };
   if (!Object.hasOwn(commands, command)) {
-    console.error(`not implemented: ${command ?? "(missing subcommand)"}`);
-    process.exitCode = 2;
-    return;
+    const help = ["--help", "-h", "help"].includes(command), usage = `usage: flowctl <${Object.keys(commands).join("|")}> [args]`;
+    if (help) return console.log(usage);
+    console.error(command === undefined ? usage : `not implemented: ${command}\n${usage}`);
+    return void (process.exitCode = 2);
   }
   await commands[command]();
 }

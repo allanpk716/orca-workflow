@@ -8,17 +8,19 @@ Gates. The vocabulary is in `GLOSSARY.md`; the design decisions are in
 
 ## Install
 
-Written so an agent can run it top to bottom. macOS only. Stop at the first
-failing check and apply its fix before going on.
+Written so an agent can run it top to bottom. macOS and Windows + WSL2
+(Ubuntu 24.04); native PowerShell/cmd is unsupported. Stop at the first failing
+check and apply its fix before going on. On Windows, go directly to
+“Windows (WSL2)” below; that section has the complete Claude-free setup.
 
 ### 1. Prerequisites
 
 | Check | Fix |
 |---|---|
-| `node --version` prints a version | install Node.js |
+| `node --version` prints v22 or later | install Node.js 22 or later |
 | `orca agent installed --json` succeeds | install the Orca app and start it |
 | `gh auth status` succeeds | `gh auth login` |
-| `~/.claude/plugins/installed_plugins.json` lists `mattpocock-skills@mattpocock` | in Claude Code: `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock` |
+| mattpocock-skills source: if `~/.claude/plugins/installed_plugins.json` exists it must list `mattpocock-skills@mattpocock`; otherwise `~/.agents/mattpocock-skills` must be a checkout | registry file exists without the entry: in Claude Code `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; registry file absent: clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
 | default Routes only: `orca agent models --agent codex --json` lists `glm-5.3` | install the codex CLI and configure that model, or change the codex Routes after install (step 3) |
 
 Nothing here uses `codex exec` or any wrapper script: every Stage runs as an
@@ -38,7 +40,7 @@ git config core.hooksPath .githooks
 default Route table:
 
 - `~/.claude/skills/flow` and `~/.agents/skills/flow` → `skills/flow`
-- `~/.agents/skills/<name>` → the mattpocock plugin's skills
+- `~/.agents/skills/<name>` → the selected mattpocock source's skills
 - `~/.config/orca-workflow/routes` (or `$XDG_CONFIG_HOME/orca-workflow/routes`;
   `FLOW_ROUTES_FILE` overrides it), written only if absent
 
@@ -50,7 +52,7 @@ away and rerun.
 ```sh
 node skills/flow/flowctl.mjs version
 node skills/flow/flowctl.mjs routes show
-node --test test/
+node --test 'test/*.test.mjs'
 ```
 
 Then, inside the target repository (any GitHub repo you want Flows in), run
@@ -62,6 +64,65 @@ is needed before `/flow` shows up as a skill.
 To run without codex, set each codex Stage to claude, for example
 `node skills/flow/flowctl.mjs routes set implement claude opus high` (same for `coordinator`), or
 use `/flow routes`.
+
+### Windows (WSL2)
+
+Use Orca for Windows with an Ubuntu 24.04 WSL2 distribution as the host. Add
+the WSL2 host in Orca for Windows, then run every command below in that host's
+WSL terminal. The repository, toolchain, and agents all stay inside WSL;
+Claude Code is not required.
+
+| Check | Fix |
+|---|---|
+| Orca for Windows lists the WSL2 host | add the WSL2 host in Orca for Windows |
+| in WSL: `node --version` prints v22 or later | install Node 22+ LTS in WSL with NodeSource or nvm; do not use Ubuntu's apt `nodejs` (18.x) |
+| in WSL: `gh auth status` succeeds | run `gh auth login` in WSL |
+| in WSL: `codex --version` prints a version | install the codex CLI in WSL |
+| `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL |
+
+Keep the repository in the WSL home directory; do not clone or move it under
+`/mnt/c`:
+
+```sh
+cd ~
+git clone https://github.com/allanpk716/orca-workflow.git
+cd ~/orca-workflow
+```
+
+Clone the mattpocock skills checkout used when Claude Code is absent, and pin
+it to the sha in `UPSTREAM`:
+
+```sh
+mkdir -p ~/.agents
+git clone https://github.com/mattpocock/skills ~/.agents/mattpocock-skills
+git -C ~/.agents/mattpocock-skills checkout 5beb35b040e3de97e54fa9e386d7e42d15c295c2
+```
+
+Install and verify from the repository root:
+
+```sh
+./install.sh
+git config core.hooksPath .githooks
+node skills/flow/flowctl.mjs version
+node skills/flow/flowctl.mjs routes show
+node --test 'test/*.test.mjs'
+```
+
+For an all-codex Route table, run:
+
+```sh
+node skills/flow/flowctl.mjs routes set coordinator codex glm-5.3-flash low
+node skills/flow/flowctl.mjs routes set design codex glm-5.3 high
+node skills/flow/flowctl.mjs routes set review codex glm-5.3 high
+node skills/flow/flowctl.mjs routes set diagnose codex glm-5.3 high
+node skills/flow/flowctl.mjs routes set implement codex glm-5.3 high
+```
+
+Finally, from a target repository, run:
+
+```sh
+node ~/orca-workflow/skills/flow/flowctl.mjs preflight
+```
 
 ### Uninstall
 
@@ -91,17 +152,20 @@ into `PATH`.
 
 The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 (`allanpk716/orca-workflow-toy`, private). Verification layers:
-`node --test test/` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
+`node --test 'test/*.test.mjs'` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
 `npm run smoke` (L3), and `node skills/flow/flowctl.mjs verify [base]`
 (selects a layer from the diff; L2/L3 run in background Orca tabs).
 
-Run `node --test test/` for L0 tests and
+Run `node --test 'test/*.test.mjs'` for L0 tests and
 `node test/budget.mjs` for the budget check. Hard limits:
 
 - Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 2000
   lines total.
 - Each `SKILL.md`: at most 150 lines.
 - All markdown under `skills/`: at most 600 lines total.
+
+GitHub Actions runs the L0 tests and budget check on `ubuntu-latest` for every
+PR and push to `main`; macOS remains covered by the local pre-commit hook.
 
 When something goes wrong or a feature seems necessary, follow ADR 0004: first
 delete something, second hand the rare case to a human Gate, and only last add
@@ -113,7 +177,7 @@ limited to README, GLOSSARY, ADRs, and each skill's `SKILL.md`.
 - 按依赖并行实现、每票子 worktree、票分支合回与冲突 Worker（M2，ADR 0004）。
 - `/flow merge` 合并队列、合并前同步 main、squash 合并。
 - 自动合并到 main、无人值守落地、自动拍板。
-- Windows；Claude harness 跑 GLM 的组合（claude-glm、claude-flash）。
+- 原生 Windows（PowerShell/cmd）；Claude harness 跑 GLM 的组合（claude-glm、claude-flash）。
 - 按仓库覆盖 Route；Route 到期、迁移、已验证目录。
 - 部署、上线、发版；成本统计（只列 Route 和耗时）；复盘（需要时手动用 retro）；wayfinder 地图与批量规划；看板。
 - 本项目自己的 release 流程。

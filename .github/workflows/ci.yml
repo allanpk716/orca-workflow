@@ -1,0 +1,24 @@
+name: Linux CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: L0 tests
+        # Node 22 and 24 reject a directory argument to --test; the glob
+        # selects the same L0 files and works from Node 22 on.
+        run: node --test 'test/*.test.mjs'
+      - name: Budget check
+        run: node test/budget.mjs

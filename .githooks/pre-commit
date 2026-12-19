@@ -12,7 +12,7 @@ before=$(git config --local --get-regexp '^(core\.bare|user\.)' || true)
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 node_tests_status=0
-node --test test/ || node_tests_status=$?
+node --test 'test/*.test.mjs' || node_tests_status=$?
 
 budget_status=0
 node test/budget.mjs || budget_status=$?

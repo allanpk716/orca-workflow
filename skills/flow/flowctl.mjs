@@ -140,6 +140,8 @@ export function buildRoutesMenu(routes, catalog) {
 
 const FLOW_KINDS = { "flow:feature": "feature", "flow:fix": "fix" };
 const FLOW_STATUSES = { "flow:active": "active", "flow:ready": "ready", "flow:done": "done", "flow:stopped": "stopped" };
+export const DEFAULT_BASE_BRANCH = "main";
+const BASE_BRANCH_MARKER_RE = /<!--\s*flow:base-branch=([^\s<>]+)\s*-->/;
 export const FLOW_LABELS = [
   ...Object.keys(FLOW_KINDS), ...Object.keys(FLOW_STATUSES), "flow:skipped",
   "stage:design", "stage:diagnose", "stage:implement", "stage:review", "stage:pr",
@@ -169,16 +171,31 @@ const FEATURE_STAGES = new Set(["design", "implement", "review", "pr"]);
 const TASK_STATUSES = { completed: "done", failed: "failed" };
 const flowLabels = (kind) => [`flow:${kind}`, "flow:active", kind === "feature" ? "stage:design" : "stage:diagnose"];
 
+function issueBaseBranch(issue) {
+  const texts = [issue?.body, ...(issue?.comments ?? [])].map((entry) => String(entry?.body ?? entry ?? ""));
+  for (const text of texts.reverse()) {
+    const branch = BASE_BRANCH_MARKER_RE.exec(text)?.[1];
+    if (branch) return branch;
+  }
+  return null;
+}
+
+function baseBranchMarker(baseBranch) {
+  return `<!-- flow:base-branch=${baseBranch} -->`;
+}
+
 export function flowFromIssue(id, issue) {
   const names = (issue?.labels ?? []).map((label) => (typeof label === "string" ? label : label?.name));
   const find = (table) => names.find((name) => typeof name === "string" && name in table);
   const kind = find(FLOW_KINDS);
   const status = find(FLOW_STATUSES);
   const stage = names.find((name) => typeof name === "string" && name.startsWith("stage:"));
+  const baseBranch = issueBaseBranch(issue);
   return {
     id,
     kind: FLOW_KINDS[kind ?? ""] ?? null, status: FLOW_STATUSES[status ?? ""] ?? null, stage: stage ? stage.slice("stage:".length) : null,
     title: issue?.title ?? "", url: issue?.url ?? null, diagnosis: String(issue?.body ?? "").includes(DIAGNOSIS_MARKER),
+    ...(baseBranch ? { baseBranch } : {}),
   };
 }
 
@@ -310,7 +327,7 @@ export function workersToStop(workerList, worktree) {
     String(worker.workspace ?? "").endsWith(`::${worktree}`));
 }
 
-export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch }) {
+export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch, baseBranch = DEFAULT_BASE_BRANCH }) {
   if (flow?.kind === null) return { refuse: `Flow #${flow.id} 不是 Flow issue` };
   if (flow?.status === "done") return { refuse: `Flow #${flow.id} 已完成，不能恢复` };
   if (flow?.status === "ready") {
@@ -330,7 +347,7 @@ export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch }) {
   const remove = flow.status === "stopped" ? ["flow:stopped"] : flow.status === "ready" ? ["flow:ready"] : [];
   const plan = { labels: { add: ["flow:active"], remove }, worktree: "main" };
   plan.worktree = worktree !== null && worktree !== undefined ? "keep" : ({ local: "branch", remote: "remote" })[branch] ?? "main";
-  if (plan.worktree === "main") plan.warning = `flow-${flow.id} 分支已不存在，从 main 重建；之前的提交不在新分支上`;
+  if (plan.worktree === "main") plan.warning = `flow-${flow.id} 分支已不存在，从 ${baseBranch} 重建；之前的提交不在新分支上`;
   return plan;
 }
 
@@ -604,6 +621,17 @@ export function renderDispatchSpec(template, values) {
   return String(template).replace(/\{\{(\w+)\}\}/g, (whole, key) => (Object.hasOwn(values, key) ? String(values[key]) : whole));
 }
 
+export function dispatchTemplateValues(flowId, issue, action, { repo, worktree, skipped, baseBranch = DEFAULT_BASE_BRANCH }) {
+  return {
+    FLOW_ID: flowId,
+    ISSUE_URL: issue?.url,
+    TICKET: action.ticket, TICKET_URL: action.ticket === undefined ? undefined : String(issue?.url ?? "").replace(/\/\d+$/, `/${action.ticket}`),
+    ROUND: action.round, FINDINGS_ROUND: action.findingsRound,
+    REPO: repo, WORKTREE: worktree, BASE_BRANCH: baseBranch,
+    SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"), SKIPPED: skipped,
+  };
+}
+
 export function verifyLayers(paths, flowctlDiff = "") {
   const has = (re) => paths.some((file) => re.test(file));
   return {
@@ -671,6 +699,30 @@ const captureTool = (file) => async (args, options = {}) => capture(file, args, 
 export const callGh = captureTool("gh");
 const callGit = captureTool("git");
 export const gitEnvironment = () => { const env = { ...process.env }; for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key]; return env; };
+
+export async function detectDefaultBranch(git = callGit, options = {}) {
+  try {
+    const branch = (await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], options)).trim().replace(/^origin\//, "");
+    if (branch) return branch;
+  } catch { /* origin/HEAD is often absent; ask the remote next. */
+  }
+  try {
+    const remoteHead = await git(["ls-remote", "--symref", "origin", "HEAD"], options);
+    const branch = /ref:\s*refs\/heads\/(\S+)\s+HEAD/.exec(String(remoteHead))?.[1];
+    if (branch) return branch;
+  } catch { /* Fall back to the historical default below. */
+  }
+  return DEFAULT_BASE_BRANCH;
+}
+
+async function resolveBaseBranch(flow, issue, { root, git = callGit, gh = callGh } = {}) {
+  const stored = flow?.baseBranch ?? issueBaseBranch(issue);
+  if (stored) return stored;
+  const baseBranch = await detectDefaultBranch(git, root === undefined ? {} : { cwd: root });
+  await gh(["issue", "comment", String(flow?.id ?? issue?.number), "--body", baseBranchMarker(baseBranch)]);
+  return baseBranch;
+}
+
 export async function versionLabel(root = REPO_ROOT) {
   try { const env = gitEnvironment(); const [describe, sha] = await Promise.all([callGit(["describe", "--tags", "--always", "--dirty"], { cwd: root, env }), callGit(["rev-parse", "--short", "HEAD"], { cwd: root, env })]); return `orca-workflow ${describe.trim()} (${sha.trim()})`; } catch { return "orca-workflow unknown"; }
 }
@@ -749,13 +801,14 @@ async function requiredFlowWorktree(flowId, git = callGit) {
 async function collectSnapshot(flowId) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
+  const baseBranch = await resolveBaseBranch(flow, issue);
   const state = designState(issue.comments);
   const sessions = await liveDesignSessions(flow, state.designSessions, flowId);
   const [{ routes }, current, tickets, log, pr] = await Promise.all([
     readAndParseRoutes(),
     callOrca("orchestration", ["run-current", "--json"]),
     flow.kind === "feature" ? fetchFlowTickets(flowId) : [],
-    flowLog(flowId),
+    flowLog(flowId, baseBranch),
     flowPullRequest(flowId),
   ]);
   const run = current?.runId ? { id: current.runId } : null;
@@ -772,7 +825,7 @@ async function collectSnapshot(flowId) {
     flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
     commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
-    ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, now: Date.now(),
+    ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, baseBranch, now: Date.now(),
   };
 }
 
@@ -790,8 +843,8 @@ async function fetchFlowTickets(flowId) {
   return ticketsFromGraphql(JSON.parse(await callGh(["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", `number=${flowId}`, "-f", `query=${query}`])));
 }
 
-async function flowLog(flowId) {
-  return callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
+async function flowLog(flowId, baseBranch = DEFAULT_BASE_BRANCH) {
+  return callGit(["log", `origin/${baseBranch}..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
     if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
     return "";
   });
@@ -825,11 +878,11 @@ async function flowCoordinatorHandles(flowId, runList, worktree, orca) {
   return liveCoordinatorHandles(shows, await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
 }
 
-async function createWorktree(flowId, root, { fromMain = false, orca = callOrca, git = callGit } = {}) {
-  if (fromMain) await git(["fetch", "origin", "main"], { timeout: 120_000 });
+async function createWorktree(flowId, root, { fromMain = false, baseBranch = DEFAULT_BASE_BRANCH, orca = callOrca, git = callGit } = {}) {
+  if (fromMain) await git(["fetch", "origin", baseBranch], { timeout: 120_000 });
   await orca("worktree", [
     "create", "--repo", `path:${root}`, "--name", `flow-${flowId}`, "--branch", `flow-${flowId}`,
-    "--base-branch", fromMain ? "origin/main" : `flow-${flowId}`,
+    "--base-branch", fromMain ? `origin/${baseBranch}` : `flow-${flowId}`,
     ...(fromMain ? ["--issue", String(flowId)] : []), "--no-parent", "--json",
   ], { timeout: 300_000 });
 }
@@ -934,19 +987,21 @@ export async function resumeFlow(flowId, {
   const pr = flow.status === "ready" ? await flowPullRequest(flowId, gh) : null;
   let runList = worktree === null ? null : await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const handles = worktree === null ? [] : await flowCoordinatorHandles(flowId, runList, worktree, orca);
-  const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch });
-  if (plan.refuse) throw new Error(plan.refuse);
+  const refused = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch: flow.baseBranch });
+  if (refused.refuse) throw new Error(refused.refuse);
+  const baseBranch = await resolveBaseBranch(flow, issue, { root, git, gh });
+  const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch });
 
   if (plan.worktree === "remote") await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
   if (plan.worktree === "branch" || plan.worktree === "remote") await createWorktree(flowId, root, { orca });
-  if (plan.worktree === "main") await createWorktree(flowId, root, { fromMain: true, orca, git });
+  if (plan.worktree === "main") await createWorktree(flowId, root, { fromMain: true, baseBranch, orca, git });
   const nextWorktree = await requiredFlowWorktree(flowId, git);
   if (runList === null) runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const workers = await stopFlowWorkers(flowId, runList, nextWorktree, orca);
 
   await gh(issueEditArgs(flowId, plan.labels.add, plan.labels.remove));
   await launch(flowId, issue.url, nextWorktree, routes);
-  const origin = ({ keep: "保留", branch: "从本地分支重建", remote: "从远程分支重建" })[plan.worktree] ?? "从 main 重建";
+  const origin = ({ keep: "保留", branch: "从本地分支重建", remote: "从远程分支重建" })[plan.worktree] ?? `从 ${baseBranch} 重建`;
   return [
     `Flow ID: ${flowId}`,
     `Worktree: ${nextWorktree}（${origin}）`,
@@ -962,6 +1017,7 @@ export async function resumeFlow(flowId, {
 async function execDispatch(flowId, action) {
   const issue = await viewIssue(flowId);
   const flow = flowFromIssue(flowId, issue);
+  const baseBranch = await resolveBaseBranch(flow, issue);
   const routes = (await readAndParseRoutes()).routes;
   const route = action.route ?? routes.routes[action.stage];
   if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
@@ -972,14 +1028,9 @@ async function execDispatch(flowId, action) {
   const skipped = action.stage === "pr" && flow.kind === "feature"
     ? (await fetchFlowTickets(flowId)).filter((ticket) => ticket.skipped).map((ticket) => `#${ticket.number}`).join("、")
     : "无";
-  const rendered = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"), {
-    FLOW_ID: flowId,
-    ISSUE_URL: issue.url,
-    TICKET: action.ticket, TICKET_URL: action.ticket === undefined ? undefined : issue.url.replace(/\/\d+$/, `/${action.ticket}`),
-    ROUND: action.round, FINDINGS_ROUND: action.findingsRound,
-    REPO: (await callGit(["remote", "get-url", "origin"])).trim(), WORKTREE: worktree,
-    SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"), SKIPPED: skipped,
-  });
+  const rendered = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"), dispatchTemplateValues(flowId, issue, action, {
+    repo: (await callGit(["remote", "get-url", "origin"])).trim(), worktree, skipped, baseBranch,
+  }));
   const spec = action.attempt > 1 ? `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。工作区里可能留有上一次的改动，先看 git status / git log 再接着做。\n\n${rendered}` : rendered;
   const args = ["worker-start", "--run", runId, "--agent", route.agent, "--model", route.model];
   if (route.effort !== undefined) args.push("--effort", route.effort);
@@ -1036,7 +1087,9 @@ async function execLaunchDesign(flowId, action) {
 }
 
 async function execCloseTicket(flowId, action) {
-  const commit = (await callGit(["log", `origin/main..refs/heads/flow-${flowId}`, "--format=%H", "-E", "--grep", `#${action.ticket}([^0-9]|$)`]))
+  const issue = await viewIssue(flowId);
+  const baseBranch = await resolveBaseBranch(flowFromIssue(flowId, issue), issue);
+  const commit = (await callGit(["log", `origin/${baseBranch}..refs/heads/flow-${flowId}`, "--format=%H", "-E", "--grep", `#${action.ticket}([^0-9]|$)`]))
     .split("\n").filter(Boolean)[0];
   if (commit === undefined) throw new Error(`flow-${flowId} 上没有引用 #${action.ticket} 的提交，按 Worker 失败处理`);
   await callGh(["issue", "close", String(action.ticket), "--comment", `已由 flow-${flowId} 的提交 ${commit.slice(0, 10)} 完成（Flow #${flowId}）`]);
@@ -1416,10 +1469,14 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
 
 const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> [--kind feature|fix]';
 
-async function finishStart(flowId, issueUrl, kind, { routes, root, text }) {
-  await createWorktree(flowId, root, { fromMain: true });
-  const worktree = await requiredFlowWorktree(flowId);
-  await launchCoordinator(flowId, issueUrl, worktree, routes);
+export async function finishStart(flowId, issueUrl, kind, {
+  routes, root, text, git = callGit, gh = callGh, orca = callOrca, launch = launchCoordinator,
+} = {}) {
+  const baseBranch = await detectDefaultBranch(git, { cwd: root });
+  await gh(["issue", "comment", String(flowId), "--body", baseBranchMarker(baseBranch)]);
+  await createWorktree(flowId, root, { fromMain: true, baseBranch, orca, git });
+  const worktree = await requiredFlowWorktree(flowId, git);
+  await launch(flowId, issueUrl, worktree, routes);
   await printLines([`Flow ID: ${flowId}`, `Issue: ${issueUrl}`, `Worktree: ${worktree}`, `Type: ${kind}`, "Routes:"]);
   process.stdout.write(text);
   console.log("Coordinator 已在 Orca 标签页启动，本会话到此结束");

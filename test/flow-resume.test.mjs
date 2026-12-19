@@ -172,6 +172,7 @@ function makeIo({
     number: 7, title: "Fix greeting output", url: "https://example.test/issues/7", body: "",
     labels: [{ name: "flow:fix" }, { name: "flow:stopped" }, { name: "stage:implement" }], comments: [],
   }, local = true, remote = false, coordinatorLive = false, pr = null,
+  baseBranch = "main",
 } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
@@ -212,6 +213,7 @@ function makeIo({
         if (local) return "refs/heads/flow-7";
         throw new Error("unknown reference");
       }
+      if (args[0] === "symbolic-ref") return `origin/${baseBranch}`;
       if (args[0] === "ls-remote") return remote ? "abc123 refs/heads/flow-7\n" : "";
       return "";
     },
@@ -275,4 +277,34 @@ test("resumeFlow：worktree 和分支都不在时从 main 重建并提示警告"
   assert.equal(io.calls.some((call) => commandText(call).includes("--base-branch origin/main")), true);
   assert.equal(lines.includes("Worktree: /worktrees/flow-7（从 main 重建）"), true);
   assert.equal(lines.includes("Warning: flow-7 分支已不存在，从 main 重建；之前的提交不在新分支上"), true);
+});
+
+test("resumeFlow：旧状态没有 base 分支时现场识别 master 并持久化", async () => {
+  const io = makeIo({ worktree: null, local: false, remote: false, baseBranch: "master" });
+  const lines = await resumeFlow(7, io);
+  assert.equal(io.calls.some((call) =>
+    call.tool === "gh" && call.command === "issue" && call.args[1] === "comment" &&
+    call.args.at(-1) === "<!-- flow:base-branch=master -->"), true);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "git" && call.args[0] === "fetch").map(commandText), [
+    "git fetch origin master",
+  ]);
+  assert.equal(io.calls.some((call) => commandText(call).includes("--base-branch origin/master")), true);
+  assert.equal(lines.includes("Worktree: /worktrees/flow-7（从 master 重建）"), true);
+  assert.equal(lines.includes("Warning: flow-7 分支已不存在，从 master 重建；之前的提交不在新分支上"), true);
+});
+
+test("resumeFlow：已存 base 分支时不再重新识别", async () => {
+  const issue = {
+    number: 7, title: "Fix greeting output", url: "https://example.test/issues/7", body: "",
+    labels: [{ name: "flow:fix" }, { name: "flow:stopped" }, { name: "stage:implement" }],
+    comments: [{ body: "<!-- flow:base-branch=master -->" }],
+  };
+  const io = makeIo({ issue, worktree: null, local: false, remote: false, baseBranch: "unexpected" });
+  const lines = await resumeFlow(7, io);
+  assert.equal(io.calls.some((call) => call.tool === "git" && call.args[0] === "symbolic-ref"), false);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && call.args[1] === "comment"), false);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "git" && call.args[0] === "fetch").map(commandText), [
+    "git fetch origin master",
+  ]);
+  assert.equal(lines.includes("Worktree: /worktrees/flow-7（从 master 重建）"), true);
 });

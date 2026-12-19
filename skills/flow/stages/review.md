@@ -7,7 +7,7 @@ Use the code-review skill. First read its instructions:
 
 {{SKILLS_DIR}}/code-review/SKILL.md
 
-Input: `git diff origin/main...HEAD` in {{WORKTREE}}, reviewed against the
+Input: `git diff origin/{{BASE_BRANCH}}...HEAD` in {{WORKTREE}}, reviewed against the
 Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
 after `<!-- flow:diagnosis -->`).
 

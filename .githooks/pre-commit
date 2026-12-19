@@ -1,5 +1,31 @@
 #!/bin/sh
+
+# Git sets repository-specific GIT_* variables before running hooks.
+# Tests may create or configure temporary repositories; inherited variables can
+# redirect those writes into this repository's git config (issue #25).
+# Clear them and guard the local config around the test run.
+
 set -eu
 
-node --test test/
-node test/budget.mjs
+before=$(git config --local --get-regexp '^(core\.bare|user\.)' || true)
+
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+node_tests_status=0
+node --test test/ || node_tests_status=$?
+
+budget_status=0
+node test/budget.mjs || budget_status=$?
+
+after=$(git config --local --get-regexp '^(core\.bare|user\.)' || true)
+
+if [ "$before" != "$after" ]; then
+  printf 'pre-commit: local git configuration changed while running tests (#25).\nBefore:\n%s\nAfter:\n%s\n' "$before" "$after" >&2
+  exit 1
+fi
+
+if [ "$node_tests_status" -ne 0 ]; then
+  exit "$node_tests_status"
+fi
+
+exit "$budget_status"

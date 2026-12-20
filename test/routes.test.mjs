@@ -157,11 +157,11 @@ test("report_interval accepts positive durations and rejects other formats", () 
 });
 
 test("watch_interval parses, validates, defaults, and renders in the menu", () => {
-  assert.match(DEFAULT_ROUTES_TEXT, /watch_interval = 5m/);
-  assert.equal(parseRoutes(DEFAULT_ROUTES_TEXT).watchInterval, "5m");
+  assert.match(DEFAULT_ROUTES_TEXT, /watch_interval = 30s/);
+  assert.equal(parseRoutes(DEFAULT_ROUTES_TEXT).watchInterval, "30s");
 
-  const oldText = DEFAULT_ROUTES_TEXT.replace("watch_interval = 5m\n", "");
-  assert.equal(parseRoutes(oldText).watchInterval, "5m");
+  const oldText = DEFAULT_ROUTES_TEXT.replace("watch_interval = 30s\n", "");
+  assert.equal(parseRoutes(oldText).watchInterval, "30s");
   assert.throws(() => parseRoutes(`${oldText}watch_interval = 0m\n`), /invalid watch_interval.*0m/);
   assert.throws(() => setRoutesText(oldText, "watch_interval", "5x"), /invalid watch_interval: 5x/);
 

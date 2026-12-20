@@ -15,7 +15,7 @@ review = claude / opus / high
 diagnose = claude / opus / high
 implement = codex / glm-5.3 / high
 report_interval = 30m
-watch_interval = 5m
+watch_interval = 30s
 `;
 
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
@@ -65,7 +65,7 @@ export function parseRoutes(text, { complete = true } = {}) {
     if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
     if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
   }
-  parsed.watchInterval ??= "5m";
+  parsed.watchInterval ??= "30s";
   return parsed;
 }
 export function isReportInterval(value) { return typeof value === "string" && DURATION_RE.test(value); }
@@ -168,7 +168,7 @@ const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?:
 const PROGRESS_STAGE_RE = /^(\w+)@(\d+)@(\S+)$/;
 const PROGRESS_ROUTE_KEYS = { design: "design", diagnose: "diagnose", implement: "implement", review: "review", pr: "implement" };
 const option = (id, label) => ({ id, label });
-export const GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
+export const MAX_AUTO_FIX_ROUNDS = 5, GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
 const failureOptions = (id, label) => [option("retry", "再试一次"), option("reroute", "先改 Route 再试"), option(id, label)];
 export const FAILURE_OPTIONS_STAGE = failureOptions("stop", "停止 Flow");
 export const STALL_MS = 15 * 60_000;
@@ -514,7 +514,8 @@ export function parseReviewMarkers(comments) {
     return lines.flatMap((line, index) => {
       const match = REVIEW_MARKER_RE.exec(line);
       if (match === null) return [];
-      const marker = { round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null };
+      const details = [line.slice(match.index + match[0].length), ...lines.slice(index + 1)].join("\n").trim();
+      const marker = { round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null, details };
       const summaries = [];
       for (let next = index + 1; REVIEW_SUMMARY_RE.test(lines[next] ?? ""); next += 1) {
         const summary = REVIEW_SUMMARY_RE.exec(lines[next]);
@@ -676,6 +677,7 @@ function reviewTrendLine(reviews, latest) {
     return map;
   }, new Map());
   const trend = [...counts.entries()].sort(([left], [right]) => left - right).map(([, count]) => count);
+  if (!Array.isArray(latest.summaries)) return `各轮 findings：${trend.join(" → ")}`;
   const stale = latest.summaries.filter((summary) => summary.source === "未修好").length;
   return `各轮 findings：${trend.join(" → ")}${stale === 0 ? "，旧问题均已修复" : `，有 ${stale} 条旧问题未修好`}`;
 }
@@ -690,14 +692,15 @@ function reviewAdvice(reviews, latest) {
 }
 
 function reviewGateQuestion(reviews, latest) {
-  const lead = latest.round >= 2 && latest.findings > 0
-    ? `审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings`
-    : latest.tradeoff ? `审查第 ${latest.round} 轮标记需要人取舍` : `审查第 ${latest.round} 轮需要人决定`;
-  if (!Array.isArray(latest.summaries)) return latest.url ? `${lead}：${latest.url}` : lead;
-  const lines = [lead, ...latest.summaries.map((summary, index) => `${index + 1}. ${summary.text}`)];
-  if (latest.round >= 2) lines.push(reviewTrendLine(reviews, latest));
-  lines.push(`系统建议：${reviewAdvice(reviews, latest)}`);
-  if (latest.url) lines.push(`详情：${latest.url}`);
+  const summaries = Array.isArray(latest.summaries);
+  const lead = latest.findings > 0 ? `已自动修复 ${Math.max(0, Math.min(latest.round - 1, MAX_AUTO_FIX_ROUNDS - 1))} 轮，审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings` : latest.tradeoff ? `审查第 ${latest.round} 轮标记需要人取舍` : `审查第 ${latest.round} 轮需要人决定`;
+  const detailLines = summaries ? latest.summaries.map((summary, index) => `${index + 1}. ${summary.text}`) : String(latest.details ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const detailText = detailLines.join("\n"), excerpt = `${detailLines.slice(0, 15).join("\n").slice(0, 1200)}${detailLines.length > 15 || detailText.length > 1200 ? "\n…（完整内容见链接）" : ""}`;
+  const lines = [latest.url && !summaries ? `${lead}：${latest.url}` : lead];
+  if (summaries) { if (excerpt) lines.push(excerpt); if (latest.round >= 2) lines.push(reviewTrendLine(reviews, latest)); }
+  else { lines.push(reviewTrendLine(reviews, latest)); if (excerpt) lines.push(`最新一轮 findings：${excerpt}`); }
+  if (summaries) lines.push(`系统建议：${reviewAdvice(reviews, latest)}`);
+  if (latest.url && summaries) lines.push(`详情：${latest.url}`);
   return lines.join("\n");
 }
 
@@ -789,7 +792,7 @@ function decideNextCore(snapshot) {
     const round = latest.round;
     const choice = (snapshot.gateChoices ?? []).filter((entry) => entry.round === round).at(-1)?.choice;
     if (choice === "pr" || (latest.findings === 0 && !latest.tradeoff)) return { type: "set_stage", stage: "pr" };
-    if (choice === "fix" || (latest.findings > 0 && round < 2 && !latest.tradeoff)) {
+    if (choice === "fix" || (latest.findings > 0 && round < MAX_AUTO_FIX_ROUNDS && !latest.tradeoff)) {
       if ((snapshot.fixRounds ?? []).includes(round)) {
         const next = round + 1;
         return settleUnit(snapshot, roundTasks(next), reviewUnit(next));
@@ -802,7 +805,6 @@ function decideNextCore(snapshot) {
           : null, failure: `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交`,
       });
     }
-
     const question = reviewGateQuestion(reviews, latest);
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) return { type: "await_gate", gateId: snapshot.pendingGate.id, kind: "review", round, question, options: GATE_OPTIONS };
     return { type: "open_gate", kind: "review", round, question, options: GATE_OPTIONS };

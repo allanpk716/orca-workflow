@@ -19,6 +19,10 @@ _Avoid_: 短名, run id
 to-tickets 从规格拆出的一张实现票，是 Flow issue 的子 issue，可以带阻塞关系。
 _Avoid_: task, 任务
 
+**Shared conventions**（共享约定）:
+规格里单独一节写死的、多张票共用的名字和接口（标识符、函数签名、数据字段、标签和评论标记、用户可见文案）；票只引用这一节，Worker 照用，不自己起名。
+_Avoid_: 命名约定, naming spec
+
 **Human ticket**（人工票）:
 必须由人在实现中途完成的票，例如拿凭证、对中间产物做真机验收；Coordinator 不会把它派给 Worker。等人完成人工票不属于 Gate，也不算失败。能在设计时拍板的事不开人工票；合并后才能做的事不建成票。
 _Avoid_: 手工票, manual ticket

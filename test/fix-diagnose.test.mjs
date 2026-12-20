@@ -138,9 +138,11 @@ test("review done without a round=1 marker → retry attempt 2", () => {
   assert.match(action.previous, /没有 flow:review round=1 标记/);
 });
 
-test("review round=2 findings=1 → open a Gate", () => {
+test("review round=5 findings=1 → open a Gate", () => {
   const action = decideNext(snapshot({
-    flow: { stage: "review" }, reviews: [{ round: 2, findings: 1, tradeoff: false }], tasks: [task("review", "done")],
+    flow: { stage: "review" },
+    reviews: [{ round: 5, findings: 1, tradeoff: false, details: "仍有类型问题" }],
+    fixRounds: [1, 2, 3, 4], tasks: [task("review", "done")],
   }));
   assert.equal(action.type, "open_gate");
 });
@@ -235,8 +237,8 @@ test("review markers render and parse back", () => {
     { body: "Findings:\n<!-- flow:review round=1 findings=3 tradeoff=yes -->\n- x" },
     { body: renderReviewMarker({ round: 2, findings: 0, tradeoff: false }) },
   ]), [
-    { round: 1, findings: 3, tradeoff: true, url: null },
-    { round: 2, findings: 0, tradeoff: false, url: null },
+    { round: 1, findings: 3, tradeoff: true, url: null, details: "- x" },
+    { round: 2, findings: 0, tradeoff: false, url: null, details: "" },
   ]);
 });
 

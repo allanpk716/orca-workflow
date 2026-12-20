@@ -72,7 +72,7 @@ function makeTerminalIo(terminals) {
   return { calls, git, orca };
 }
 
-test("Watch rendering is read-only and has no numbers", async () => {
+test("Watch rendering is read-only and uses the shared numbering", async () => {
   const ready = [issue(7, { title: "Fix greeting output", labels: [
     { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
   ] })];
@@ -80,7 +80,7 @@ test("Watch rendering is read-only and has no numbers", async () => {
   assert.deepEqual(await watchStatus({ ...io, now: () => new Date(2026, 11, 20, 12, 5, 6).getTime() }), [
     "Watch 2026-12-20 12:05:06",
     "需要你处理：",
-    "#7 已合并，未清理 → /flow",
+    "1. #7 已合并，未清理 → /flow",
   ]);
   assert.equal(io.calls.some(({ command }) => ["rm", "branch", "push"].includes(command)), false);
   assert.equal(io.calls.some(({ tool, command, args }) => tool === "gh" && command === "issue" && ["edit", "close"].includes(args[1])), false);

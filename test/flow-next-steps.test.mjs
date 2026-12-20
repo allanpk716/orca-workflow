@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { collectStatus, nextSteps, switchTerminal, unclaimedIssues } from "../skills/flow/flowctl.mjs";
+import {
+  collectStatus,
+  nextSteps,
+  parseDependencies,
+  renderStatusText,
+  statusModel,
+  switchTerminal,
+  unclaimedIssues,
+} from "../skills/flow/flowctl.mjs";
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
@@ -180,6 +188,259 @@ test("unclaimedIssues excludes Flow and child issues, marks triage, and caps at 
   assert.deepEqual(result.items[3], { text: "#104 Issue 104（待分诊） → /flow #104", command: "/flow #104" });
 });
 
+test("parseDependencies reads only the numbered list after the dependency marker", () => {
+  assert.deepEqual(parseDependencies([
+    "依赖: #59、#60",
+    "说明里的 #61 不算",
+    "  依赖：#62,#63 之后有说明 #64",
+    "依赖: #65 因为 #66 已经在说明里",
+    "依赖：#67",
+    "依赖: 因为不是编号 #68",
+  ]), [59, 60, 62, 63, 65, 67]);
+});
+
+test("statusModel exposes running Flow metadata and stage start time", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [
+    { name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" },
+  ] });
+  const secondFlow = issue(8, { title: "Second Flow", labels: [
+    { name: "flow:fix" }, { name: "flow:active" }, { name: "stage:review" },
+  ] });
+  const view = { ...activeFlow, body: "", comments: [{
+    body: "<!-- flow:progress reported=600000 stages=diagnose@100000@claude/opus/high,implement@500000@codex/glm-5.3/high -->",
+  }] };
+  const io = makeStatusIo({ active: [activeFlow, secondFlow], views: { 7: view } });
+  assert.deepEqual(await statusModel(io), {
+    actions: [],
+    running: [{
+      flowId: 7,
+      title: "Fix greeting output",
+      kind: "fix",
+      stage: "implement",
+      stageStartedAt: 500000,
+      tickets: { completed: 4, total: 14 },
+      coordinator: "online",
+      hasAction: false,
+    }, {
+      flowId: 8,
+      title: "Second Flow",
+      kind: "fix",
+      stage: "review",
+      stageStartedAt: null,
+      tickets: { completed: 4, total: 14 },
+      coordinator: "online",
+      hasAction: false,
+    }],
+    unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+    waiting: { items: [], more: 0, error: null },
+    completed: [],
+  });
+});
+
+test("renderStatusText renders the shared model with model-assigned numbers", () => {
+  const model = {
+    actions: [
+      {
+        flowId: 9, tier: 0, status: "query_failed", text: "#9 查询失败", label: "#9 查询失败",
+        action: null, command: null, link: null, index: null,
+      },
+      {
+        flowId: 8, tier: 1, status: "pending_gate", text: "#8 待决 Gate → 到 Coordinator 标签页回答",
+        label: "#8 待决 Gate", action: "到 Coordinator 标签页回答", command: "/flow switch term_8", link: null, index: 1,
+      },
+      {
+        flowId: 7, tier: 5, status: "pr_mergeable_unknown", text: "#7 PR 合并状态检查中，稍后再看",
+        label: "#7 PR 合并状态检查中，稍后再看", action: null, command: null, link: null, index: null,
+      },
+    ],
+    running: [{ flowId: 10, hasAction: false, stage: "implement", tickets: { completed: 1, total: 2 } }],
+    unclaimed: {
+      items: [
+        { number: 12, title: "Issue 12", triage: true, text: "#12 Issue 12（待分诊）", label: "#12 Issue 12（待分诊）", action: null, command: null, index: null },
+        { number: 11, title: "Issue 11", triage: false, text: "#11 Issue 11 → /flow #11", label: "#11 Issue 11", action: "/flow #11", command: "/flow #11", index: 2 },
+      ],
+      more: 2,
+      mergeFirst: [7],
+      error: null,
+    },
+    waiting: {
+      items: [{ number: 13, title: "Issue 13", triage: false, waitingOn: [59, 60] }],
+      more: 0,
+      error: null,
+    },
+  };
+  assert.deepEqual(renderStatusText(model, { numbered: true }), [
+    "需要你处理：",
+    "#9 查询失败",
+    "1. #8 待决 Gate → 到 Coordinator 标签页回答",
+    "#7 PR 合并状态检查中，稍后再看",
+    "运行中：#10 stage:implement 票 1/2",
+    "未接手 issue（先 /flow merge 7 再开，新 worktree 要基于最新 main）：",
+    "#12 Issue 12（待分诊）",
+    "2. #11 Issue 11 → /flow #11",
+    "另有 2 个",
+    "等待中：",
+    "#13 Issue 13 → 等 #59、#60 合并",
+  ]);
+});
+
+test("collectStatus orders actions, applies merge-first, and uses the shared renderer", async () => {
+  const ready = [9, 8, 7, 6, 5].map((id) => issue(id, { title: `Flow ${id}`, labels: [
+    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
+  ] }));
+  const io = makeStatusIo({
+    ready,
+    summaries: { 5: { completed: 0, total: 0 }, 6: { completed: 0, total: 0 }, 7: { completed: 0, total: 0 }, 8: { completed: 0, total: 0 }, 9: new Error("boom") },
+    unclaimed: [issue(20)],
+  });
+  const originalGh = io.gh;
+  const prs = {
+    5: { number: 15, state: "OPEN" },
+    6: { number: 16, state: "OPEN" },
+    7: { number: 17, state: "OPEN" },
+    8: { number: 18, state: "OPEN" },
+  };
+  const details = {
+    15: {
+      number: 15, url: "https://example.test/pull/15", state: "OPEN", isDraft: true, mergeable: "MERGEABLE",
+    },
+    16: {
+      number: 16, url: "https://example.test/pull/16", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
+    },
+    17: {
+      number: 17, url: "https://example.test/pull/17", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/17" }],
+    },
+    18: {
+      number: 18, url: "https://example.test/pull/18", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/18" }],
+    },
+  };
+  io.gh = async (args) => {
+    if (args[0] === "pr" && args[1] === "list") {
+      const flowId = Number(args[3].slice("flow-".length));
+      return JSON.stringify(prs[flowId] ? [prs[flowId]] : []);
+    }
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify(details[Number(args[2])]);
+    return originalGh(args);
+  };
+  const expected = [
+    "需要你处理：",
+    "#9 Flow 9 查询失败：boom",
+    "1. #5 PR 是 draft → 先标记 ready：https://example.test/pull/15",
+    "2. #6 PR 与 main 冲突 → /flow resume 6",
+    "3. #7 PR 待合并，CI 绿 → /flow merge 7",
+    "4. #8 PR CI 进行中 → https://ci.test/18",
+    "未接手 issue（先 /flow merge 7 再开，新 worktree 要基于最新 main）：",
+    "#20 Issue 20",
+  ];
+  const model = await statusModel(io);
+  assert.deepEqual(model.unclaimed.mergeFirst, [7]);
+  assert.deepEqual(await collectStatus(io), expected);
+  assert.deepEqual(renderStatusText(model), expected);
+});
+
+test("statusModel moves issues with unresolved dependencies into waiting", async () => {
+  const rows = [
+    issue(21, {
+      body: "依赖: #59、#60\n说明里的 #70 不算",
+      comments: { nodes: [{ body: "依赖：#60" }], pageInfo: { hasNextPage: true, endCursor: "cursor-1" } },
+    }),
+    issue(22, { body: "依赖: #62" }),
+    issue(23),
+    issue(24, { body: "依赖: #63" }),
+  ];
+  const io = makeStatusIo({ unclaimed: rows });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("comments(first:100,after"))) {
+      return JSON.stringify({ data: { repository: { issue: { comments: {
+        nodes: [{ body: "依赖：#61" }],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      } } } } });
+    }
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
+      return JSON.stringify({ data: { repository: {
+        n0: { number: 59, state: "OPEN" },
+        n1: { number: 60, state: "CLOSED" },
+        n2: null,
+        n3: { number: 62, state: "MERGED" },
+        n4: null,
+      } } });
+    }
+    return originalGh(args);
+  };
+  const model = await statusModel(io);
+  const openQuery = io.calls.find((call) => call.tool === "gh" && call.command === "api" &&
+    call.args.includes("graphql") && String(call.args.find((arg) => String(arg).startsWith("query="))).includes("issues(first:100"))?.args
+    .find((arg) => String(arg).startsWith("query="));
+  assert.match(String(openQuery), /body/);
+  assert.match(String(openQuery), /comments\(first:100\)\{nodes\{body\}pageInfo\{hasNextPage endCursor\}\}/);
+  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [22, 23]);
+  assert.deepEqual(model.waiting.items, [{
+    number: 21,
+    title: "Issue 21",
+    triage: false,
+    waitingOn: [59, 61],
+  }, {
+    number: 24,
+    title: "Issue 24",
+    triage: false,
+    waitingOn: [63],
+  }]);
+  assert.deepEqual(await collectStatus(io), [
+    "未接手 issue：",
+    "1. #22 Issue 22 → /flow #22",
+    "2. #23 Issue 23 → /flow #23",
+    "等待中：",
+    "#21 Issue 21 → 等 #59、#61 合并",
+    "#24 Issue 24 → 等 #63 合并",
+  ]);
+});
+
+test("dependency query failures affect only the waiting group", async () => {
+  const rows = [
+    issue(21, { body: "依赖: #59" }),
+    issue(23),
+  ];
+  const io = makeStatusIo({ unclaimed: rows });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
+      throw new Error("dependency timeout");
+    }
+    return originalGh(args);
+  };
+  const model = await statusModel(io);
+  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [21, 23]);
+  assert.deepEqual(model.waiting.items, []);
+  assert.equal(model.waiting.error, "dependency timeout");
+  assert.deepEqual(await collectStatus(io), [
+    "未接手 issue：",
+    "1. #21 Issue 21 → /flow #21",
+    "2. #23 Issue 23 → /flow #23",
+    "等待中：",
+    "查询失败：dependency timeout",
+  ]);
+});
+
+test("waiting issues are capped at ten with a remaining count", async () => {
+  const rows = Array.from({ length: 12 }, (_, index) => issue(101 + index, { body: "依赖: #59" }));
+  const io = makeStatusIo({ unclaimed: rows });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
+      return JSON.stringify({ data: { repository: { n0: { number: 59, state: "OPEN" } } } });
+    }
+    return originalGh(args);
+  };
+  const model = await statusModel(io);
+  assert.equal(model.waiting.items.length, 10);
+  assert.equal(model.waiting.more, 2);
+  const lines = await collectStatus(io);
+  assert.equal(lines.at(-1), "另有 2 个");
+});
+
 test("collectStatus renders no-op, running Flows, numbering, and unclaimed issues", async () => {
   const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }] });
   const secondFlow = issue(8, { title: "Second Flow", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:review" }] });
@@ -342,7 +603,14 @@ test("skill and README document numbered execution and the recommended workflow"
   assert.match(skill, /show the Next steps list/);
   assert.match(skill, /execute the\s+command shown on that exact numbered line/);
   assert.match(skill, /flowctl\.mjs switch <handle>/);
+  assert.match(skill, /建议顺序/);
+  assert.match(skill, /依赖[：:] #N/);
+  assert.match(skill, /先 \/flow merge/);
   assert.match(readme, /## Recommended workflow/);
   assert.match(readme, /\| `\/flow` \| Show Next steps/);
   assert.match(readme, /\| `\/flow watch`, `\/flow stop watch` \|/);
+  assert.match(readme, /建议顺序/);
+  assert.match(readme, /依赖[：:] #N/);
+  assert.match(readme, /先 \/flow merge/);
+  assert.match(readme, /最新 main/);
 });

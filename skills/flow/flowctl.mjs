@@ -481,16 +481,96 @@ export async function stopWatch({ orca = callOrca, git = callGit } = {}) {
   return lines;
 }
 
-export function unclaimedIssues(issues) {
+export function unclaimedIssues(issues, { limit = 10 } = {}) {
   const rows = (issues ?? []).filter((entry) => !entry.parent && !labelNames(entry).some((name) => name.startsWith("flow:")))
     .sort((left, right) => left.number - right.number);
   return {
-    items: rows.slice(0, 10).map((entry) => ({
+    items: rows.slice(0, limit).map((entry) => ({
       text: `#${entry.number} ${entry.title}${labelNames(entry).includes("needs-triage") ? "（待分诊）" : ""} → /flow #${entry.number}`,
       command: `/flow #${entry.number}`,
     })),
-    more: Math.max(0, rows.length - 10),
+    more: Math.max(0, rows.length - limit),
   };
+}
+
+export function parseDependencies(texts) {
+  const numbers = [];
+  for (const text of texts ?? []) {
+    for (const line of String(text ?? "").split(/\r?\n/)) {
+      const body = line.trim().replace(/^依赖[：:]\s*/, "");
+      const sequence = /^(?:#\d+(?:[\s,，、]+#\d+)*)/.exec(body);
+      if (sequence === null) continue;
+      numbers.push(...[...sequence[0].matchAll(/#(\d+)/g)].map((match) => Number(match[1])));
+    }
+  }
+  return [...new Set(numbers)].sort((left, right) => left - right);
+}
+
+const ACTION_TIERS = {
+  query_failed: 0,
+  pending_gate: 1,
+  human_ticket: 1,
+  design: 1,
+  active: 2,
+  pr_conflict: 2,
+  pr_ci_failed: 2,
+  pr_draft: 2,
+  pr_closed: 2,
+  no_pr: 2,
+  pr_open: 3,
+  merged: 4,
+  cleanup_failed: 4,
+  pr_ci_running: 5,
+  pr_mergeable_unknown: 5,
+  unknown: 5,
+  done: 5,
+};
+
+function splitActionText(text) {
+  const value = String(text ?? "");
+  const separator = value.lastIndexOf(" → ");
+  return separator === -1 ? { label: value, action: null } : {
+    label: value.slice(0, separator),
+    action: value.slice(separator + 3),
+  };
+}
+
+function actionModel(flow, step, status) {
+  const { label, action } = splitActionText(step.text);
+  const tier = status === "active" && step.command === `/flow resume ${flow.id}` ? 2 : ACTION_TIERS[status] ?? 5;
+  return {
+    flowId: flow.id,
+    tier,
+    status,
+    text: step.text,
+    label,
+    action,
+    command: step.command ?? null,
+    link: step.link ?? null,
+    index: null,
+  };
+}
+
+function stageStartTime(flow, info) {
+  const stages = (info?.progress?.stages ?? []).filter((entry) => entry.stage === flow.stage);
+  const at = stages.length > 0 ? stages.at(-1).at : null;
+  return Number.isFinite(at) ? at : null;
+}
+
+async function dependencyStates(numbers, gh = callGh) {
+  if (numbers.length === 0) return new Map();
+  const variables = numbers.map((_, index) => `$number${index}:Int!`).join(",");
+  const aliases = numbers.map((_, index) =>
+    `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ... on PullRequest { number state } }`).join(" ");
+  const query = `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`;
+  const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
+  const result = await ghGraphql(query, values, gh);
+  const states = new Map();
+  for (const [index, number] of numbers.entries()) {
+    const entry = result?.data?.repository?.[`n${index}`];
+    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
+  }
+  return states;
 }
 
 export function renderReviewMarker({ round, findings, tradeoff }) {
@@ -1225,6 +1305,7 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
     const info = { tickets };
     if (flow.status === "active") {
       const issue = await viewIssue(flow.id, gh), state = designState(issue.comments);
+      info.progress = parseProgress(issue.comments);
       const runState = await flowRunState(flow.id, runList, worktree, orca);
       const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
       const humans = marker ? (await fetchFlowTickets(flow.id, gh)).filter((ticket) =>
@@ -1238,9 +1319,9 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
       info.pr = await openPrDetail(await flowPullRequest(flow.id, gh), gh);
       if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED") info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
     }
-    rows.push({ flow, info, steps: nextSteps(flow, info) });
+    rows.push({ flow, info, steps: nextSteps(flow, info), status: classifyFlow(flow, info).status });
   } catch (error) {
-    rows.push({ flow, error: String(error.message).split("\n")[0] });
+    rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
   }
   return rows;
 }
@@ -1281,49 +1362,188 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
 }
 
 export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit, cleanup = true, numbered = true } = {}) {
+  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup };
+  return renderStatusText(await statusModel(io), { numbered: renderNumbered });
+}
+
+export async function statusModel({ orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
   const [active, ready, open] = await Promise.all([
-    ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)), openIssues(gh).catch((error) => ({ error: String(error.message).split("\n")[0] })),
+    ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)),
+    openIssues(gh).catch((error) => ({ error: String(error.message).split("\n")[0] })),
   ]);
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()]
     .sort((left, right) => left.number - right.number);
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
   const rows = await collectFlowRows(flows, { orca, gh, git, cleanup });
   const actions = [], running = [], completed = [];
-  for (const { flow, info, steps, error } of rows) {
+  for (const row of rows) {
+    const { flow, info, steps, error } = row;
     if (error !== undefined) {
-      actions.push({ text: `#${flow.id} ${flow.title} 查询失败：${error}` });
+      actions.push({
+        flowId: flow.id,
+        tier: 0,
+        status: "query_failed",
+        text: `#${flow.id} ${flow.title} 查询失败：${error}`,
+        ...splitActionText(`#${flow.id} ${flow.title} 查询失败：${error}`),
+        command: null,
+        link: null,
+        index: null,
+      });
+      if (flow.status === "active") running.push({
+        flowId: flow.id,
+        title: flow.title,
+        kind: flow.kind,
+        stage: flow.stage,
+        stageStartedAt: null,
+        tickets: { completed: 0, total: 0 },
+        coordinator: "interrupted",
+        hasAction: true,
+      });
       continue;
     }
-    if (steps.length > 0) actions.push(...steps);
-    else if (flow.status === "active" && info.coordinatorOnline) running.push(`#${flow.id} stage:${flow.stage ?? "?"} 票 ${ticketProgress(info)}`);
+    const status = row.status;
+    actions.push(...steps.map((step) => actionModel(flow, step, status)));
     if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
+    if (flow.status === "active") running.push({
+      flowId: flow.id,
+      title: flow.title,
+      kind: flow.kind,
+      stage: flow.stage,
+      stageStartedAt: stageStartTime(flow, info),
+      tickets: {
+        completed: Number(info.tickets?.completed ?? 0),
+        total: Number(info.tickets?.total ?? 0),
+      },
+      coordinator: flow.stage === "design" && info.designSessionHandle ? "design" :
+        info.coordinatorOnline ? "online" : "interrupted",
+      hasAction: steps.length > 0,
+    });
   }
-  const unclaimed = Array.isArray(open) ? unclaimedIssues(open) : { items: [{ text: `查询失败：${open.error}` }], more: 0 }, lines = [];
-  if (actions.length === 0 && unclaimed.items.length === 0) lines.push("无需操作");
-  let number = 1;
-  const label = (item) => (numbered && (item.command || item.link) ? `${number++}. ${item.text}` : item.text);
-  const section = (header, items) => {
-    if (items.length === 0) return;
-    lines.push(header, ...items.map(label));
+  actions.sort((left, right) => left.tier - right.tier || left.flowId - right.flowId);
+  const baseUnclaimed = Array.isArray(open) ? unclaimedIssues(open, { limit: Infinity }) : { items: [], more: 0 };
+  const mergeFirst = rows.filter(({ status }) => status === "pr_open").map(({ flow }) => flow.id).sort((left, right) => left - right);
+  const openById = new Map((Array.isArray(open) ? open : []).map((entry) => [entry.number, entry]));
+  const candidates = baseUnclaimed.items.map((item) => openById.get(Number(item.command?.match(/#(\d+)$/)?.[1])))
+    .filter((entry) => entry !== undefined);
+  const dependenciesByNumber = new Map(candidates.map((entry) => [entry.number, parseDependencies([
+    entry.body, ...(entry.comments ?? []).map((comment) => comment?.body ?? comment ?? ""),
+  ])]));
+  const dependencyNumbers = [...new Set([...dependenciesByNumber.values()].flat())].sort((left, right) => left - right);
+  let dependencyStatus = null, waitingError = null;
+  try { dependencyStatus = await dependencyStates(dependencyNumbers, gh); }
+  catch (error) { waitingError = String(error.message).split("\n")[0]; }
+  const unresolvedDependency = (number) => {
+    const state = dependencyStatus?.get(number);
+    return state === undefined || state === null || state === "OPEN";
   };
-  section("需要你处理：", actions);
+  const availableEntries = waitingError !== null ? candidates : candidates.filter((entry) =>
+    (dependenciesByNumber.get(entry.number) ?? []).every((number) => !unresolvedDependency(number)));
+  const waitingEntries = waitingError === null ? candidates.filter((entry) =>
+    (dependenciesByNumber.get(entry.number) ?? []).some((number) => unresolvedDependency(number))) : [];
+  const unclaimedItems = availableEntries.slice(0, 10).map((entry) => {
+    const triage = labelNames(entry).includes("needs-triage");
+    const command = mergeFirst.length > 0 ? null : `/flow #${entry.number}`;
+    const label = `#${entry.number} ${entry.title}${triage ? "（待分诊）" : ""}`;
+    const text = command === null ? label : `${label} → ${command}`;
+    return {
+      number: entry.number,
+      title: entry?.title ?? "",
+      triage,
+      text,
+      ...splitActionText(text),
+      command,
+      index: null,
+    };
+  });
+  const waitingItems = waitingEntries.map((entry) => ({
+    number: entry.number,
+    title: entry.title,
+    triage: labelNames(entry).includes("needs-triage"),
+    waitingOn: (dependenciesByNumber.get(entry.number) ?? []).filter((number) => unresolvedDependency(number)),
+  }));
+  let index = 1;
+  for (const item of actions) if (item.command !== null || item.link !== null) item.index = index++;
+  for (const item of unclaimedItems) if (item.command !== null) item.index = index++;
+  return {
+    actions,
+    running: running.sort((left, right) => left.flowId - right.flowId),
+    unclaimed: {
+      items: unclaimedItems,
+      more: Math.max(0, availableEntries.length - 10),
+      mergeFirst,
+      error: Array.isArray(open) ? null : open.error,
+    },
+    waiting: {
+      items: waitingItems.slice(0, 10),
+      more: Math.max(0, waitingItems.length - 10),
+      error: waitingError,
+    },
+    completed,
+  };
+}
+
+export function renderStatusText(model, { numbered = true } = {}) {
+  const lines = [];
+  const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
+  if (model.actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
+  if (model.actions.length > 0) lines.push("需要你处理：", ...model.actions.map(itemLine));
+  const running = model.running.filter((flow) => flow.hasAction === false)
+    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
-  section("未接手 issue：", unclaimed.items);
-  if (unclaimed.more > 0) lines.push(`另有 ${unclaimed.more} 个`);
-  lines.push(...completed);
+  if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
+    lines.push(model.unclaimed.mergeFirst.length > 0
+      ? `未接手 issue（先 /flow merge ${model.unclaimed.mergeFirst.join("、")} 再开，新 worktree 要基于最新 main）：`
+      : "未接手 issue：");
+    if (model.unclaimed.error !== null) lines.push(`查询失败：${model.unclaimed.error}`);
+    lines.push(...model.unclaimed.items.map(itemLine));
+    if (model.unclaimed.more > 0) lines.push(`另有 ${model.unclaimed.more} 个`);
+  }
+  if (model.waiting.items.length > 0 || model.waiting.error !== null) {
+    lines.push("等待中：");
+    if (model.waiting.error !== null) lines.push(`查询失败：${model.waiting.error}`);
+    lines.push(...model.waiting.items.map((item) =>
+      `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""} → 等 ${item.waitingOn.map((number) => `#${number}`).join("、")} 合并`));
+    if (model.waiting.more > 0) lines.push(`另有 ${model.waiting.more} 个`);
+  }
+  lines.push(...(model.completed ?? []));
   return lines;
 }
 
 async function openIssues(gh = callGh) {
   const query = `query($owner:String!,$name:String!,$after:String){
-    repository(owner:$owner,name:$name){issues(first:100,states:OPEN,after:$after){pageInfo{hasNextPage endCursor}nodes{number title url labels(first:20){nodes{name}} parent{number}}}}}`;
+    repository(owner:$owner,name:$name){
+      issues(first:100,states:OPEN,after:$after){
+        pageInfo{hasNextPage endCursor}
+        nodes{number title url body comments(first:100){nodes{body}pageInfo{hasNextPage endCursor}} labels(first:20){nodes{name}} parent{number}}
+      }
+    }
+  }`;
   let cursor = null, nodes = [];
   do {
     const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;
-    nodes.push(...(page?.nodes ?? []));
+    nodes.push(...await Promise.all((page?.nodes ?? []).map((node) => completeIssueComments(node, gh))));
     cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
   } while (cursor !== null);
   return nodes;
+}
+
+async function completeIssueComments(issue, gh = callGh) {
+  if (issue?.comments === undefined || issue?.comments === null || Array.isArray(issue.comments)) return issue;
+  let comments = issue.comments;
+  while (comments.pageInfo?.hasNextPage === true) {
+    const query = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
+      repository(owner:$owner,name:$name){issue(number:$number){
+        comments(first:100,after:$after){nodes{body}pageInfo{hasNextPage endCursor}}
+      }}
+    }`;
+    const next = (await ghGraphql(query, { number: issue.number, after: comments.pageInfo.endCursor }, gh))
+      ?.data?.repository?.issue?.comments;
+    comments = {
+      nodes: [...(comments.nodes ?? []), ...(next?.nodes ?? [])],
+      pageInfo: next?.pageInfo ?? { hasNextPage: false, endCursor: null },
+    };
+  }
+  return { ...issue, comments: comments.nodes ?? [] };
 }
 
 const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE", { hour12: false });
@@ -1331,7 +1551,7 @@ const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE"
 const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
 
 export async function watchStatus({ now = Date.now, ...io } = {}) {
-  return [`Watch ${localTime(now())}`, ...await collectStatus({ ...io, cleanup: false, numbered: false })];
+  return [`Watch ${localTime(now())}`, ...await collectStatus({ ...io, cleanup: false, numbered: true })];
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {

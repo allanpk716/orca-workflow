@@ -139,21 +139,25 @@ hook runs the L0 tests and budget check.
 ## Recommended workflow
 
 1. Keep one Watch tab open per repository with `/flow watch`; it redraws the
-   unnumbered Next steps list every `watch_interval`. It is read-only and uses
-   no model.
+   numbered Next steps list every `watch_interval`, using the same numbers as
+   `/flow`. It is read-only and uses no model.
 2. Start work with `/flow <description>`, `/flow fix <symptom>`, or
-   `/flow #<issue>` for an issue listed as unclaimed.
+   `/flow #<issue>` for an issue listed as unclaimed. To hold an issue until a
+   dependency closes, add `依赖: #N` to its body or a comment; unresolved
+   dependencies put it in `等待中`.
 3. Watch the list. When it shows something under “需要你处理”, run `/flow`
-   and reply with that item’s number. The agent executes the command shown on
-   that line: switch to the Design session or Coordinator tab, open a human
-   ticket link, merge a green PR, or resume an interrupted Flow.
-4. Finish with `/flow stop watch`, or close the Watch tab.
+   and reply with that item’s number. The list uses 建议顺序: query failures
+   first, then decisions and human work, broken PRs, merges, cleanup, and
+   checks. The agent executes the command shown on that line.
+4. When the list says `先 /flow merge … 再开`, merge that PR before starting an
+   unclaimed issue. A new Flow worktree should be based on 最新 main.
+5. Finish with `/flow stop watch`, or close the Watch tab.
 
 ## Flow commands
 
 | Command | Purpose |
 |---|---|
-| `/flow` | Show Next steps, clean up merged Flows, and execute a numbered reply's displayed command. |
+| `/flow` | Show Next steps in recommended order, clean up merged Flows, show waiting dependencies, and execute a numbered reply's displayed command. |
 | `/flow <description>` | Start a feature Flow. |
 | `/flow fix <symptom>` | Start a fix Flow. |
 | `/flow #<issue>` | Adopt an open, unclaimed issue as a Flow. |

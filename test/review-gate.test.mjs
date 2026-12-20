@@ -321,3 +321,8 @@ test("pr.md：带遗留 findings 开 PR 时正文列出摘要行", async () => {
   assert.ok(/findings>0/i.test(spec) && /summary line/i.test(spec), "pr.md 必须写明 findings>0 时列出摘要行");
   assert.ok(/old-format/i.test(spec), "pr.md 必须写明旧格式评论照旧处理");
 });
+
+test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆标识符", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  assert.match(spec, /The summary is Chinese, about 40 characters at most, readable by the user,\s*without piling up identifiers\./);
+});

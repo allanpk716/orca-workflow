@@ -32,6 +32,8 @@ consecutively, in this format:
   before tagging either.
 - 修复：小 is a local change with no interface change; 中 spans a few
   functions or changes an interface; 大 means the area needs redesign.
+- The summary is Chinese, about 40 characters at most, readable by the user,
+  without piling up identifiers.
 - The summary count must equal K. Write the free-form findings below the
   summary lines as before.
 

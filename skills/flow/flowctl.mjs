@@ -1374,10 +1374,10 @@ export async function resumeFlow(flowId, {
   const pr = flow.status === "ready" ? await flowPullRequest(flowId, gh) : null;
   let runList = worktree === null ? null : await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const handles = (await flowRunState(flowId, runList, worktree, orca)).handles;
-  const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch: flow.baseBranch });
-  if (plan.refuse) throw new Error(plan.refuse);
+  const refused = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch: flow.baseBranch });
+  if (refused.refuse) throw new Error(refused.refuse);
   const baseBranch = await resolveBaseBranch(flow, issue, { root, git, gh });
-  if (plan.worktree === "main") plan.warning = `flow-${flowId} 分支已不存在，从 ${baseBranch} 重建；之前的提交不在新分支上`;
+  const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch });
 
   if (plan.worktree === "remote") await git(["fetch", "origin", `refs/heads/flow-${flowId}:refs/heads/flow-${flowId}`], { timeout: 120_000 });
   if (plan.worktree !== "keep") await createWorktree(flowId, root, { fromMain: plan.worktree === "main", baseBranch, orca, git });

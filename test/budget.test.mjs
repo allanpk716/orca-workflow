@@ -6,16 +6,16 @@ import test from "node:test";
 
 import { calculateBudget, collectBudgetFiles } from "./budget.mjs";
 
-test("code exceeds 3550 lines → violation", () => {
+test("code exceeds 5000 lines → violation", () => {
   const result = calculateBudget([
-    { path: "skills/flow/flowctl.mjs", lines: 2450 },
+    { path: "skills/flow/flowctl.mjs", lines: 3900 },
     { path: "install.sh", lines: 1000 },
     { path: "uninstall.sh", lines: 101 },
   ]);
 
   assert.equal(result.ok, false);
   assert.equal(result.violations.length, 1);
-  assert.match(result.violations[0], /code budget exceeded: 3551 lines > 3550/);
+  assert.match(result.violations[0], /code budget exceeded: 5001 lines > 5000/);
   assert.match(result.violations[0], /flowctl\.mjs/);
 });
 

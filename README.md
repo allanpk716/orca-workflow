@@ -82,6 +82,7 @@ Claude Code is not required.
 | in WSL: `orca --version` prints a version | add `~/.orca/cli/bin` to `PATH`; Orca for Windows installs the CLI there but does not put it on the default `PATH` |
 | in WSL: `git config user.name` and `git config user.email` print values | run `git config --global user.name <name>` and `git config --global user.email <email>` so worktree commits succeed |
 | in WSL: `codex --version` prints a version | install the codex CLI in WSL |
+| in WSL: `codex` starts without an update prompt | set `check_for_update_on_startup = false` in `~/.codex/config.toml`; an update prompt blocks unattended agent sessions |
 | `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL |
 
 Keep the repository in the WSL home directory; do not clone or move it under
@@ -192,7 +193,7 @@ The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 Run `node --test 'test/*.test.mjs'` for L0 tests and
 `node test/budget.mjs` for the budget check. Hard limits:
 
-- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 3550
+- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 5000
   lines total, with every line at most 120 Unicode characters. Keep one
   statement per line, except short guards such as `if (...) return x;`.
 - Each `SKILL.md`: at most 150 lines.

@@ -160,6 +160,36 @@ test("progressReport：#52 失败 Gate 压成人话并保留提交证据", () =>
   );
 });
 
+test("progressReport：旧格式失败 Gate 没有证据行时不预设没有提交", () => {
+  const question = "第 1 轮修复 第 3 次失败：第 1 轮修复 Worker 已结束，但 flow-52 上没有 review-fix round=1 的提交";
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, kind: "fix", stage: "review" },
+    pendingGate: { id: "gate_1", question, createdAt: now - 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(
+    gateLine,
+    "等待你：Gate——第 1 轮修复 Worker 跑完了，但没找到符合要求的提交；建议选：再试一次（已等 1m）",
+  );
+});
+
+test("progressReport：额度用尽的失败 Gate 保留额度原因", () => {
+  const question = [
+    "第 1 轮修复 第 3 次失败（额度用尽，未自动重试）：第 1 轮修复 Worker 已结束，但 flow-52 上没有 review-fix round=1 的提交",
+    "系统建议：等一会儿再重试",
+  ].join("\n");
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, kind: "fix", stage: "review" },
+    pendingGate: { id: "gate_1", question, createdAt: now - 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(
+    gateLine,
+    "等待你：Gate——额度用尽，未自动重试：第 1 轮修复 Worker 跑完了，但没找到符合要求的提交；" +
+      "建议选：等一会儿再重试（已等 1m）",
+  );
+});
+
 test("progressReport：提交证据属于别的票时不预设认出失败", () => {
   const question = [
     "票 #12 的实现 第 2 次失败：票 #12 的实现 Worker 已结束，但 flow-7 上没有引用 #12 的提交",

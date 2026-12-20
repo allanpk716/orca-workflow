@@ -922,14 +922,12 @@ const taskUnit = (task) =>
 const outputAge = (task, now) =>
   typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
 const summarizeQuestion = (question) => {
-  const lines = String(question ?? "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const failure = /第 \d+ 次失败(?:（[^）]+）)?：(.+)/.exec(lines[0] ?? "");
+  const lines = String(question ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const failure = /第 \d+ 次失败(?:（([^）]+)）)?：(.+)/.exec(lines[0] ?? "");
   const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
-  const event = (failure?.[1] ?? lines[0] ?? "需要你决定").replace(/Worker 已结束，但 \S+ 上没有.*的提交/,
-    evidence ? "Worker 跑完了，但没找到符合要求的提交" : "Worker 跑完了，但分支上没有新提交");
+  const event = (failure ? [failure[1], failure[2]].filter(Boolean).join("：") : lines[0] ?? "需要你决定")
+    .replace(/Worker 已结束，但 \S+ 上没有.*的提交/, lines.includes("flow 分支上没有新提交")
+      ? "Worker 跑完了，但分支上没有新提交" : "Worker 跑完了，但没找到符合要求的提交");
   const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
     (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次") : "查看选项后决定");
   const clip = (value, limit) => {

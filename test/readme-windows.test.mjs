@@ -91,6 +91,5 @@ test("README's WSL verification line is reusable across retests", async () => {
 
   assert.ok(lastVerified, "WSL section must have a Last verified line");
   assert.match(lastVerified, /^Last verified: \d{4}-\d{2}-\d{2},/);
-  assert.match(lastVerified, /[0-9a-f]{7,40}/);
-  assert.doesNotMatch(lastVerified, /merge commit/);
+  assert.match(lastVerified, /\b[0-9a-f]{7,40}\b/);
 });

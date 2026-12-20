@@ -3356,9 +3356,7 @@ async function preflight() {
       );
   const origin = (await callGit(["remote", "get-url", "origin"]).catch(() => "")).trim();
   let originUrl;
-  try {
-    originUrl = new URL(origin);
-  } catch {}
+  try { originUrl = new URL(origin); } catch {}
   if (origin.startsWith("https://") && !originUrl?.password) {
     const helper = (await callGit(["config", "--get-urlmatch", "credential.helper", origin]).catch(() => "")).trim();
     const safeOrigin = origin.replace(/^https:\/\/[^/@]+@/, "https://");

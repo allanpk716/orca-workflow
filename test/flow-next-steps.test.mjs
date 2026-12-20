@@ -191,6 +191,7 @@ test("unclaimedIssues excludes Flow and child issues, marks triage, and caps at 
 test("parseDependencies reads only the numbered list after the dependency marker", () => {
   assert.deepEqual(parseDependencies([
     "依赖: #59、#60",
+    "#61 引用别的 issue，不算依赖登记",
     "说明里的 #61 不算",
     "  依赖：#62,#63 之后有说明 #64",
     "依赖: #65 因为 #66 已经在说明里",
@@ -412,16 +413,40 @@ test("dependency query failures affect only the waiting group", async () => {
     return originalGh(args);
   };
   const model = await statusModel(io);
-  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [21, 23]);
-  assert.deepEqual(model.waiting.items, []);
+  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [23]);
+  assert.deepEqual(model.waiting.items, [{ number: 21, title: "Issue 21", triage: false, waitingOn: [59] }]);
   assert.equal(model.waiting.error, "dependency timeout");
   assert.deepEqual(await collectStatus(io), [
     "未接手 issue：",
-    "1. #21 Issue 21 → /flow #21",
-    "2. #23 Issue 23 → /flow #23",
+    "1. #23 Issue 23 → /flow #23",
     "等待中：",
     "查询失败：dependency timeout",
+    "#21 Issue 21 → 等 #59 合并",
   ]);
+});
+
+test("dependency batch failures fall back to individual state queries", async () => {
+  const rows = [
+    issue(21, { body: "依赖: #59、#63" }),
+    issue(23),
+  ];
+  const io = makeStatusIo({ unclaimed: rows });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
+      const variables = args.map(String).filter((arg) => /^number\d+=/.test(arg));
+      if (variables.length > 1) throw new Error("batch query failed");
+      const variable = variables[0];
+      const number = Number(variable.split("=")[1]);
+      if (number === 63) throw new Error("Could not resolve to an Issue or PullRequest");
+      return JSON.stringify({ data: { repository: { n0: { number, state: "OPEN" } } } });
+    }
+    return originalGh(args);
+  };
+  const model = await statusModel(io);
+  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [23]);
+  assert.deepEqual(model.waiting.items, [{ number: 21, title: "Issue 21", triage: false, waitingOn: [59, 63] }]);
+  assert.equal(model.waiting.error, null);
 });
 
 test("waiting issues are capped at ten with a remaining count", async () => {
@@ -473,6 +498,8 @@ test("collectStatus keeps other Flows visible when one Flow query fails", async 
   const failed = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }] });
   const running = issue(8, { title: "Second Flow", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:review" }] });
   const io = makeStatusIo({ active: [failed, running], summaries: { 7: new Error("boom"), 8: { completed: 1, total: 2 } } });
+  const model = await statusModel(io);
+  assert.equal(model.running.find((flow) => flow.flowId === 7).coordinator, "interrupted");
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
     "#7 Fix greeting output 查询失败：boom",

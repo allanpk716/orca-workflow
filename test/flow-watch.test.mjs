@@ -286,6 +286,54 @@ test("renderWatch truncates long mixed titles and caps the width at 40", () => {
   assertWithinWidth(narrow, 24);
 });
 
+test("renderWatch truncates titles without cutting the triage suffix", () => {
+  const lines = renderWatch(renderModel({
+    unclaimed: {
+      items: [{
+        number: 34, title: "长".repeat(15), triage: true,
+        text: `#34 ${"长".repeat(15)}（待分诊）`, label: `#34 ${"长".repeat(15)}（待分诊）`,
+        action: null, command: null, index: null,
+      }],
+      more: 0, mergeFirst: [], error: null,
+    },
+    waiting: {
+      items: [{ number: 60, title: "等".repeat(15), triage: true, waitingOn: [59] }],
+      more: 0, error: null,
+    },
+  }), { now: sampleNow, interval: "30s", color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【未接手 1】",
+    `#34 ${"长".repeat(12)}…（待分诊）`,
+    "",
+    "【等待中 1】",
+    `#60 ${"等".repeat(12)}…（待分诊）`,
+    "  等 #59 合并",
+  ]);
+  assertWithinWidth(lines, 40);
+});
+
+test("renderWatch omits coordinator state for a failed Flow query", () => {
+  const lines = renderWatch(renderModel({
+    actions: [{ flowId: 7, tier: 0, status: "query_failed", text: "#7 查询失败", label: "#7 查询失败", action: null, command: null, link: null, index: null }],
+    running: [{
+      flowId: 7, title: "Fix greeting output", kind: "fix", stage: "implement", stageStartedAt: null,
+      tickets: { completed: 0, total: 0 }, coordinator: "interrupted", hasAction: true,
+    }],
+  }), { now: sampleNow, interval: "30s", color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 0】",
+    "#7 查询失败",
+    "",
+    "【运行中 1】",
+    "#7 Fix greeting output",
+    "  ✓诊断 ●实现 ○审查 ○PR",
+  ]);
+});
+
 test("renderWatch omits missing stage time and shows ticket totals over 10 as numbers", () => {
   const lines = renderWatch(renderModel({
     running: [

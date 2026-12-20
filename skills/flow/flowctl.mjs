@@ -497,7 +497,7 @@ export function parseDependencies(texts) {
   const numbers = [];
   for (const text of texts ?? []) {
     for (const line of String(text ?? "").split(/\r?\n/)) {
-      const body = line.trim().replace(/^依赖[：:]\s*/, "");
+      const body = /^依赖[：:]\s*(.*)$/.exec(line.trim())?.[1] ?? "";
       const sequence = /^(?:#\d+(?:[\s,，、]+#\d+)*)/.exec(body);
       if (sequence === null) continue;
       numbers.push(...[...sequence[0].matchAll(/#(\d+)/g)].map((match) => Number(match[1])));
@@ -558,19 +558,41 @@ function stageStartTime(flow, info) {
 }
 
 async function dependencyStates(numbers, gh = callGh) {
-  if (numbers.length === 0) return new Map();
-  const variables = numbers.map((_, index) => `$number${index}:Int!`).join(",");
-  const aliases = numbers.map((_, index) =>
-    `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ... on PullRequest { number state } }`).join(" ");
-  const query = `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`;
-  const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
-  const result = await ghGraphql(query, values, gh);
-  const states = new Map();
-  for (const [index, number] of numbers.entries()) {
-    const entry = result?.data?.repository?.[`n${index}`];
-    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
+  if (numbers.length === 0) return { states: new Map(), error: null };
+  const queryFor = (requested) => {
+    const variables = requested.map((_, index) => `$number${index}:Int!`).join(",");
+    const aliases = requested.map((_, index) =>
+      `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ... on PullRequest { number state } }`).join(" ");
+    return {
+      query: `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`,
+      values: Object.fromEntries(requested.map((number, index) => [`number${index}`, number])),
+    };
+  };
+  const statesFrom = (result, requested) => {
+    const states = new Map();
+    for (const [index, number] of requested.entries()) {
+      const entry = result?.data?.repository?.[`n${index}`];
+      states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
+    }
+    return states;
+  };
+  try {
+    const { query, values } = queryFor(numbers);
+    return { states: statesFrom(await ghGraphql(query, values, gh), numbers), error: null };
+  } catch (batchError) {
+    const states = new Map();
+    let queryError = null;
+    for (const number of numbers) {
+      const { query, values } = queryFor([number]);
+      try {
+        states.set(number, statesFrom(await ghGraphql(query, values, gh), [number]).get(number));
+      } catch (error) {
+        if (queryError === null && !/Could not resolve to an Issue or PullRequest|NOT_FOUND/i.test(error.message)) queryError = error;
+        states.set(number, null);
+      }
+    }
+    return { states, error: queryError === null ? null : String(queryError.message).split("\n")[0] };
   }
-  return states;
 }
 
 export function renderReviewMarker({ round, findings, tradeoff }) {
@@ -1429,17 +1451,15 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     entry.body, ...(entry.comments ?? []).map((comment) => comment?.body ?? comment ?? ""),
   ])]));
   const dependencyNumbers = [...new Set([...dependenciesByNumber.values()].flat())].sort((left, right) => left - right);
-  let dependencyStatus = null, waitingError = null;
-  try { dependencyStatus = await dependencyStates(dependencyNumbers, gh); }
-  catch (error) { waitingError = String(error.message).split("\n")[0]; }
+  const { states: dependencyStatus, error: waitingError } = await dependencyStates(dependencyNumbers, gh);
   const unresolvedDependency = (number) => {
     const state = dependencyStatus?.get(number);
     return state === undefined || state === null || state === "OPEN";
   };
-  const availableEntries = waitingError !== null ? candidates : candidates.filter((entry) =>
-    (dependenciesByNumber.get(entry.number) ?? []).every((number) => !unresolvedDependency(number)));
-  const waitingEntries = waitingError === null ? candidates.filter((entry) =>
-    (dependenciesByNumber.get(entry.number) ?? []).some((number) => unresolvedDependency(number))) : [];
+  const hasUnresolvedDependency = (entry) =>
+    (dependenciesByNumber.get(entry.number) ?? []).some((number) => unresolvedDependency(number));
+  const availableEntries = candidates.filter((entry) => !hasUnresolvedDependency(entry));
+  const waitingEntries = candidates.filter(hasUnresolvedDependency);
   const unclaimedItems = availableEntries.slice(0, 10).map((entry) => {
     const triage = labelNames(entry).includes("needs-triage");
     const command = mergeFirst.length > 0 ? null : `/flow #${entry.number}`;
@@ -1581,6 +1601,13 @@ export function truncateDisplay(text, width) {
 const paint = (text, code, color) => color === true && code != null && text !== "" ? `\x1b[${code}m${text}\x1b[0m` : text;
 const watchClock = (value) => new Date(value).toLocaleTimeString("sv-SE", { hour12: false });
 const numberedLabel = (item) => item.index !== null ? `${item.index}. ${item.label}` : item.label;
+const titleWithSuffix = (item, width) => {
+  const suffix = item.triage ? "（待分诊）" : "";
+  const prefix = item.index != null ? `${item.index}. ` : "";
+  const title = `${prefix}#${item.number} ${item.title ?? ""}`;
+  const line = `${truncateDisplay(title, width - displayWidth(suffix))}${suffix}`;
+  return displayWidth(line) <= width ? line : truncateDisplay(line, width);
+};
 
 function renderSegments(segments, width, color) {
   let remaining = width;
@@ -1627,7 +1654,7 @@ function stageSegments(flow) {
   return segments;
 }
 
-function runningLines(flow, now, width, color) {
+function runningLines(flow, now, width, color, showCoordinator = true) {
   const lines = [truncateDisplay(`#${flow.flowId} ${flow.title}`, width)];
   const indent = " ".repeat(Math.min(2, width));
   lines.push(`${indent}${renderSegments(stageSegments(flow), width - indent.length, color)}`);
@@ -1650,12 +1677,14 @@ function runningLines(flow, now, width, color) {
       ]);
     }
   }
-  parts.push([{
-    text: COORDINATOR_LABELS[flow.coordinator] ?? String(flow.coordinator ?? ""),
-    code: flow.coordinator === "interrupted" ? ANSI_COLORS.red : null,
-  }]);
+  if (showCoordinator) {
+    parts.push([{
+      text: COORDINATOR_LABELS[flow.coordinator] ?? String(flow.coordinator ?? ""),
+      code: flow.coordinator === "interrupted" ? ANSI_COLORS.red : null,
+    }]);
+  }
   const segments = parts.flatMap((part, index) => index > 0 ? [{ text: " · ", code: null }, ...part] : part);
-  lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
+  if (parts.length > 0) lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
   return lines;
 }
 
@@ -1674,7 +1703,8 @@ export function renderWatch(model, { now = Date.now(), interval = "30s", color =
   }
   if (model.running.length > 0) {
     const group = [paint(truncateDisplay(`【运行中 ${model.running.length}】`, width), ANSI_COLORS.cyan, color)];
-    for (const flow of model.running) group.push(...runningLines(flow, now, width, color));
+    const queryFailedFlows = new Set(model.actions.filter((action) => action.status === "query_failed").map((action) => action.flowId));
+    for (const flow of model.running) group.push(...runningLines(flow, now, width, color, !queryFailedFlows.has(flow.flowId)));
     groups.push(group);
   }
   if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
@@ -1686,7 +1716,7 @@ export function renderWatch(model, { now = Date.now(), interval = "30s", color =
       group.push(paint(truncateDisplay(`查询失败：${model.unclaimed.error}`, width), ANSI_COLORS.red, color));
     }
     for (const item of model.unclaimed.items) {
-      group.push(paint(truncateDisplay(numberedLabel(item), width), null, color));
+      group.push(paint(titleWithSuffix(item, width), null, color));
       if (item.command !== null) group.push(paint(truncateDisplay(`   → ${item.command}`, width), null, color));
     }
     if (model.unclaimed.more > 0) group.push(paint(truncateDisplay(`另有 ${model.unclaimed.more} 个`, width), ANSI_COLORS.grey, color));
@@ -1698,8 +1728,7 @@ export function renderWatch(model, { now = Date.now(), interval = "30s", color =
       group.push(paint(truncateDisplay(`查询失败：${model.waiting.error}`, width), ANSI_COLORS.grey, color));
     }
     for (const item of model.waiting.items) {
-      const label = `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""}`;
-      group.push(paint(truncateDisplay(label, width), ANSI_COLORS.grey, color));
+      group.push(paint(titleWithSuffix(item, width), ANSI_COLORS.grey, color));
       const waitingOn = item.waitingOn.map((number) => `#${number}`).join("、");
       group.push(paint(truncateDisplay(`  等 ${waitingOn} 合并`, width), ANSI_COLORS.grey, color));
     }

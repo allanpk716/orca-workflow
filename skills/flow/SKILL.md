@@ -6,7 +6,8 @@ description: Start and manage an orca workflow from any agent session.
 # flow
 
 Only `/flow`, `/flow routes`, `/flow version`, `/flow <description>`,
-`/flow #<issue>`, `/flow fix`, `/flow resume`, and `/flow stop` are implemented.
+`/flow #<issue>`, `/flow fix`, `/flow merge`, `/flow resume`, `/flow stop`,
+`/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -25,9 +26,19 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs start fix "<symptom>"`.
   - Relay its output verbatim, then end this conversation turn. Do not wait
     for orchestration messages and do not check any mailbox.
-- `/flow`: list Flows.
+- `/flow`: show the Next steps list.
   - Run `node <this skill directory>/flowctl.mjs status`.
   - Relay its output verbatim.
+  - When the user replies with only a number from that list, execute the
+    command shown on that exact numbered line; do not recalculate it from the
+    number. A line that shows only a link gets only that link relayed. For
+    `/flow switch <handle>`, run
+    `node <this skill directory>/flowctl.mjs switch <handle>`. Do not ask for
+    merge confirmation again.
+- `/flow watch`: open or switch to the repository's one read-only Watch tab.
+  - Run `node <this skill directory>/flowctl.mjs watch start`.
+  - Relay its output verbatim. Watch redraws the unnumbered Next steps list
+    every `watch_interval`; it never executes a step or calls a model.
 - `/flow version`: show the installed version.
   - Run `node <this skill directory>/flowctl.mjs version`.
   - Relay its output verbatim.
@@ -35,10 +46,10 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.
   - Wherever a step below says Enter, also accept `-` and say so in the
     prompt: codex does not submit an empty input.
-  - Step 1: number the five Stages plus `report_interval` and show current
-    values. Accept multiple numbers (for example `1 3`); pressing Enter ends
-    with no changes. For `report_interval`, ask directly for a duration such as
-    `30m` or `1h`.
+  - Step 1: number the five Stages plus `report_interval` and
+    `watch_interval` and show current values. Accept multiple numbers (for
+    example `1 3`); pressing Enter ends with no changes. For either interval,
+    ask directly for a duration such as `30m` or `1h`.
   - Step 2: for each selected Stage, number the agent/model combinations. Mark
     the current value and each agent's default model. Enter keeps the current
     value.
@@ -58,6 +69,13 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs stop [ID]`.
   - Relay its output verbatim. If it lists multiple Flows, ask the user for a
     Flow ID, then run `stop <ID>` and relay that output.
+- `/flow stop watch`: close the Watch tab.
+  - Run `node <this skill directory>/flowctl.mjs stop watch`.
+  - Relay its output verbatim, including the message when no Watch tab exists.
+- `/flow merge <ID>`: preflight-check, squash-merge, and clean up a ready Flow.
+  - Run `node <this skill directory>/flowctl.mjs merge <ID>`.
+  - Relay its output verbatim, then end this conversation turn. Do not ask for
+    confirmation; entering the command is the confirmation.
 
 Always call `flowctl.mjs` by its path relative to this skill directory. It is
 never installed into `PATH`.

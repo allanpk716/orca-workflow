@@ -13,7 +13,7 @@ function assertHelpOutput(run) {
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stderr, "");
   assert.match(run.stdout, /^usage: flowctl </);
-  for (const command of ["routes", "preflight", "install", "uninstall", "start", "next", "status", "stop", "resume", "exec", "wait", "report", "verify", "version"]) {
+  for (const command of ["routes", "preflight", "install", "uninstall", "start", "next", "status", "stop", "merge", "resume", "switch", "exec", "wait", "report", "verify", "version"]) {
     assert.match(run.stdout, new RegExp(`\\b${command}\\b`));
   }
 }

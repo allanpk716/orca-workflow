@@ -26,5 +26,6 @@
       "effort": "high"
     }
   },
-  "reportInterval": "30m"
+  "reportInterval": "30m",
+  "watchInterval": "5m"
 }

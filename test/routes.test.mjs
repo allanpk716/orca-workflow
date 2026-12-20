@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
@@ -149,6 +154,33 @@ test("report_interval accepts positive durations and rejects other formats", () 
     () => setRoutesText(DEFAULT_ROUTES_TEXT, "report_interval", "30x"),
     /invalid report_interval: 30x/,
   );
+});
+
+test("watch_interval parses, validates, defaults, and renders in the menu", () => {
+  assert.match(DEFAULT_ROUTES_TEXT, /watch_interval = 5m/);
+  assert.equal(parseRoutes(DEFAULT_ROUTES_TEXT).watchInterval, "5m");
+
+  const oldText = DEFAULT_ROUTES_TEXT.replace("watch_interval = 5m\n", "");
+  assert.equal(parseRoutes(oldText).watchInterval, "5m");
+  assert.throws(() => parseRoutes(`${oldText}watch_interval = 0m\n`), /invalid watch_interval.*0m/);
+  assert.throws(() => setRoutesText(oldText, "watch_interval", "5x"), /invalid watch_interval: 5x/);
+
+  const next = setRoutesText(oldText, "watch_interval", "1h");
+  assert.equal(parseRoutes(next).watchInterval, "1h");
+  assert.equal(buildRoutesMenu(parseRoutes(next), { agents: [] }).watchInterval, "1h");
+  assert.throws(() => setRoutesText(DEFAULT_ROUTES_TEXT, "watch", { agent: "codex", model: "glm-5.3" }), /unknown route key: watch/);
+});
+
+test("flowctl routes set updates watch_interval in the Route table", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-")), "routes");
+  await writeFile(file, DEFAULT_ROUTES_TEXT, "utf8");
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url)), "routes", "set", "watch_interval", "1h"], {
+    env: { ...process.env, FLOW_ROUTES_FILE: file },
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0);
+  assert.equal(run.stdout, "watch_interval = 1h\n");
+  assert.match(await readFile(file, "utf8"), /watch_interval = 1h/);
 });
 
 test("menu data marks current and default values and omits failed agents", async () => {

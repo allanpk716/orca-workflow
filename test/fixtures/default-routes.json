@@ -27,5 +27,5 @@
     }
   },
   "reportInterval": "30m",
-  "watchInterval": "5m"
+  "watchInterval": "30s"
 }

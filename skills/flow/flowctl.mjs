@@ -15,7 +15,7 @@ review = claude / opus / high
 diagnose = claude / opus / high
 implement = codex / glm-5.3 / high
 report_interval = 30m
-watch_interval = 5m
+watch_interval = 30s
 `;
 
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
@@ -65,7 +65,7 @@ export function parseRoutes(text, { complete = true } = {}) {
     if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
     if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
   }
-  parsed.watchInterval ??= "5m";
+  parsed.watchInterval ??= "30s";
   return parsed;
 }
 export function isReportInterval(value) { return typeof value === "string" && REPORT_INTERVAL.test(value); }

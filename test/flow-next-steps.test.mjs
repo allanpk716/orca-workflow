@@ -58,6 +58,7 @@ function makeStatusIo({
     }
     if (args[0] === "api" && args[1] === "graphql") {
       if (args.some((arg) => arg.startsWith("number="))) return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [] } } } } });
+      if (unclaimed instanceof Error) throw unclaimed;
       return JSON.stringify({ data: { repository: { issues: { nodes: unclaimed, pageInfo: { hasNextPage: false, endCursor: null } } } } });
     }
     if (args[0] === "pr" && args[1] === "list") return JSON.stringify([]);
@@ -200,8 +201,18 @@ test("collectStatus keeps other Flows visible when one Flow query fails", async 
   const io = makeStatusIo({ active: [failed, running], summaries: { 7: new Error("boom"), 8: { completed: 1, total: 2 } } });
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 Fix greeting output 查询失败：boom",
+    "#7 Fix greeting output 查询失败：boom",
     "运行中：#8 stage:review 票 1/2",
+  ]);
+});
+
+test("collectStatus isolates an unclaimed-issue query failure", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const io = makeStatusIo({ active: [activeFlow], unclaimed: new Error("GraphQL timeout") });
+  assert.deepEqual(await collectStatus(io), [
+    "运行中：#7 stage:implement 票 4/14",
+    "未接手 issue：",
+    "查询失败：GraphQL timeout",
   ]);
 });
 

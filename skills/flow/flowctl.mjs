@@ -1272,7 +1272,7 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
 
 export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit, cleanup = true, numbered = true } = {}) {
   const [active, ready, open] = await Promise.all([
-    ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)), openIssues(gh),
+    ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)), openIssues(gh).catch((error) => ({ error: String(error.message).split("\n")[0] })),
   ]);
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()]
     .sort((left, right) => left.number - right.number);
@@ -1289,18 +1289,18 @@ export async function collectStatus({ orca = callOrca, gh = callGh, git = callGi
       Number(info.tickets?.total ?? 0) > 0 ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}` : "-"}`);
     if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
   }
-  const unclaimed = unclaimedIssues(open), lines = [];
+  const unclaimed = Array.isArray(open) ? unclaimedIssues(open) : { items: [{ text: `查询失败：${open.error}` }], more: 0 }, lines = [];
   if (actions.length === 0 && unclaimed.items.length === 0) lines.push("无需操作");
   let number = 1;
-  const label = (text) => (numbered ? `${number++}. ${text}` : text);
+  const label = (item) => (numbered && (item.command || item.link) ? `${number++}. ${item.text}` : item.text);
   if (actions.length > 0) {
     lines.push("需要你处理：");
-    for (const item of actions) lines.push(label(item.text));
+    for (const item of actions) lines.push(label(item));
   }
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
   if (unclaimed.items.length > 0) {
     lines.push("未接手 issue：");
-    for (const item of unclaimed.items) lines.push(label(item.text));
+    for (const item of unclaimed.items) lines.push(label(item));
   }
   if (unclaimed.more > 0) lines.push(`另有 ${unclaimed.more} 个`);
   lines.push(...completed);

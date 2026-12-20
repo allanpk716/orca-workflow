@@ -62,7 +62,7 @@ test("第 1 轮修复任务 active/done/failed 的三种结果", () => {
   assert.deepEqual(invalid, {
     type: "dispatch", stage: "implement", findingsRound: 1, attempt: 2,
     route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
-    previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交",
+    previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交\nflow 分支上没有新提交",
   });
   assert.equal(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("failed", "quota exceeded")] })).type, "open_gate");
 });
@@ -94,7 +94,7 @@ test("第 2 轮审查任务 done 但没有 round=2 标记 → retry attempt 2", 
   assert.deepEqual(action, {
     type: "dispatch", stage: "review", round: 2, attempt: 2,
     route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review,
-    previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记",
+    previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记\n期望一行：<!-- flow:review round=2 findings=<K> tradeoff=<yes|no> -->",
   });
 });
 
@@ -386,4 +386,20 @@ test("pr.md：带遗留 findings 开 PR 时正文列出摘要行", async () => {
 test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆标识符", async () => {
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
   assert.match(spec, /The summary is Chinese, about 40 characters at most, readable by the user,\s*without piling up identifiers\./);
+});
+
+test("review.md：一行一语句约定只约束本仓库的预算代码文件", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  const convention = spec.split("\n\n").find((paragraph) => paragraph.startsWith("Only when reviewing orca-workflow itself:"));
+
+  assert.equal(
+    convention,
+    [
+      "Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,",
+      "`install.sh`, `uninstall.sh`, report any line within 120 characters that",
+      "contains multiple statements, except short guards such as `if (...) return x;`,",
+      "as a Finding (ADR 0007).",
+    ].join("\n"),
+  );
+  assert.doesNotMatch(spec, /^Report any line within 120 characters that contains multiple statements[^\n]*/m);
 });

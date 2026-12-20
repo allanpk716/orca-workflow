@@ -14,7 +14,7 @@ Coordinator with orchestration `ask` (the Orca preamble in your terminal shows
 the exact command), then end your turn and wait for the answer. Do not guess.
 
 Deliverable — append to the end of the Flow issue body, keeping the existing
-body intact, a section whose first line is exactly:
+body intact, a section whose first line is exactly (copy it as-is):
 
 `<!-- flow:diagnosis -->`
 

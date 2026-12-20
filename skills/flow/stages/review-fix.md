@@ -16,8 +16,15 @@ Input: the body and comments of {{ISSUE_URL}}. Fix only the findings under the
 If you need information you cannot obtain yourself, ask the Coordinator with
 orchestration `ask`, then end your turn and wait for the answer. Do not guess.
 
-Deliverable — commit in {{WORKTREE}} with a message that includes both
-`#{{FLOW_ID}}` and `review-fix round={{FINDINGS_ROUND}}`.
+Deliverable — commit in {{WORKTREE}}.
+
+Commit message first line, copy exactly:
+
+`review-fix round={{FINDINGS_ROUND}} #{{FLOW_ID}}: <one-line summary>`
+
+If this is a retry and the previous change is already committed but its subject is
+wrong, use `git commit --amend` on the last unpushed commit of this Flow branch to
+replace the subject; do not repeat the code changes.
 
 Do not push, do not touch labels, and do not open a PR.
 

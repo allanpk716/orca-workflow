@@ -12,8 +12,16 @@ Rebase the Flow branch onto the latest base branch, in the Flow worktree:
 2. `git rebase origin/{{BASE_BRANCH}}`
 3. Resolve conflicts, keeping the Flow's intent.
 4. Run the project's tests; if the rebase broke something, fix it in the
-   Flow worktree and commit with a message that includes `#{{FLOW_ID}}`.
+   Flow worktree and commit there.
 5. `git push --force-with-lease origin flow-{{FLOW_ID}}`
+
+Commit message first line, copy exactly:
+
+`rebase #{{FLOW_ID}}: <one-line summary>`
+
+If this is a retry and the previous change is already committed but its subject is
+wrong, use `git commit --amend` on the last unpushed commit of this Flow branch to
+replace the subject; do not repeat the code changes.
 
 If a conflict needs a semantic decision you cannot make, run
 `git rebase --abort`, leave the worktree clean, and report worker_done with

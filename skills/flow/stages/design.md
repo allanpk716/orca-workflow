@@ -57,7 +57,10 @@ issue，按依赖先后建（被依赖的先建）；只用 GitHub 原生依赖�
 发 `flow:design-done` 前：重新读一遍 Flow issue 的全部评论，核对有没有
 已经拍板、但规格和票里没反映的结论；有遗漏就先补进规格和票。
 
-收尾：先发一条评论，首行恰好是 `<!-- flow:design-done -->`，下面列出票号
-与标题；再执行
+收尾：先发一条评论，首行原样用：
+
+`<!-- flow:design-done -->`
+
+下面列出票号与标题；再执行
 `orca orchestration send --to run:{{RUN_ID}} --subject design_done --body "Flow #{{FLOW_ID}} design done"`；
 然后告诉用户设计已完成、Coordinator 会接着实现，停止。

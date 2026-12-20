@@ -4,7 +4,7 @@ import test from "node:test";
 
 import {
   collectStatus,
-  nextSteps,
+  flowState,
   parseDependencies,
   renderStatusText,
   statusModel,
@@ -84,85 +84,85 @@ function makeStatusIo({
 
 const flow = { id: 7, kind: "fix", status: "ready", stage: "pr", title: "Fix greeting output" };
 
-test("nextSteps covers every user-visible next-step state", () => {
+test("flowState covers every user-visible next-step state", () => {
   const pr = (overrides = {}) => ({
     state: "OPEN", url: "https://example.test/pull/9", isDraft: false,
     mergeable: "MERGEABLE",
     statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
     ...overrides,
   });
-  assert.deepEqual(nextSteps(flow, { pr: pr() }), [
+  assert.deepEqual(flowState(flow, { pr: pr() }).steps, [
     { text: "#7 PR 待合并，CI 绿 → /flow merge 7", command: "/flow merge 7" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }] }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }] }) }).steps, [
     { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" }] }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" }] }) }).steps, [
     { text: "#7 PR CI 进行中 → https://ci.test/running", link: "https://ci.test/running" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ statusCheckRollup: [
+  assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [
     { status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" },
     { status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" },
-  ] }) }), [
+  ] }) }).steps, [
     { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ isDraft: true }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ isDraft: true }) }).steps, [
     { text: "#7 PR 是 draft → 先标记 ready：https://example.test/pull/9", link: "https://example.test/pull/9" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: "CONFLICTING" }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ mergeable: "CONFLICTING" }) }).steps, [
     { text: "#7 PR 与 main 冲突 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps({ ...flow, baseBranch: "master" }, { pr: pr({ mergeable: "CONFLICTING" }) }), [
+  assert.deepEqual(flowState({ ...flow, baseBranch: "master" }, { pr: pr({ mergeable: "CONFLICTING" }) }).steps, [
     { text: "#7 PR 与 master 冲突 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: "UNKNOWN" }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ mergeable: "UNKNOWN" }) }).steps, [
     { text: "#7 PR 合并状态检查中，稍后再看" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: undefined }) }), [
+  assert.deepEqual(flowState(flow, { pr: pr({ mergeable: undefined }) }).steps, [
     { text: "#7 PR 合并状态检查中，稍后再看" },
   ]);
 
   const active = { ...flow, status: "active", stage: "implement" };
-  assert.deepEqual(nextSteps(active, { coordinatorOnline: true }), []);
-  assert.deepEqual(nextSteps(active, { coordinatorOnline: false }), [
+  assert.deepEqual(flowState(active, { coordinatorOnline: true }).steps, []);
+  assert.deepEqual(flowState(active, { coordinatorOnline: false }).steps, [
     { text: "#7 已中断 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps(active, {
+  assert.deepEqual(flowState(active, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
-  }), [
+  }).steps, [
     { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
-  assert.deepEqual(nextSteps(active, { pendingGate: { question: "合并前确认" } }), [
+  assert.deepEqual(flowState(active, { pendingGate: { question: "合并前确认" } }).steps, [
     { text: "#7 已中断 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps(active, { coordinatorOnline: true, humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12" }] }), [
+  assert.deepEqual(flowState(active, { coordinatorOnline: true, humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12" }] }).steps, [
     { text: "#7 等人工票 #12 → https://example.test/issues/12，做完关票即可", link: "https://example.test/issues/12" },
   ]);
   const design = { ...active, stage: "design", status: "active" };
-  assert.deepEqual(nextSteps(design, { designSessionHandle: "term_design" }), [
+  assert.deepEqual(flowState(design, { designSessionHandle: "term_design" }).steps, [
     { text: "#7 讨论中 → 到 Design session 标签页参与（/flow switch term_design）", command: "/flow switch term_design" },
   ]);
-  assert.deepEqual(nextSteps(design, { coordinatorOnline: true }), [
+  assert.deepEqual(flowState(design, { coordinatorOnline: true }).steps, [
   ]);
-  assert.deepEqual(nextSteps(design, {
+  assert.deepEqual(flowState(design, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
-  }), [
+  }).steps, [
     { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
 
-  assert.deepEqual(nextSteps(flow, { pr: { state: "CLOSED" } }), [
+  assert.deepEqual(flowState(flow, { pr: { state: "CLOSED" } }).steps, [
     { text: "#7 PR 已关闭未合并 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: null }), [
+  assert.deepEqual(flowState(flow, { pr: null }).steps, [
     { text: "#7 未找到 PR → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: { state: "MERGED" } }), [
+  assert.deepEqual(flowState(flow, { pr: { state: "MERGED" } }).steps, [
     { text: "#7 已合并，未清理 → /flow", command: "/flow" },
   ]);
-  assert.deepEqual(nextSteps(flow, { pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }), [
+  assert.deepEqual(flowState(flow, { pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }).steps, [
     { text: "#7 已合并，清理失败：删除远程分支：protected branch → /flow", command: "/flow" },
   ]);
-  assert.deepEqual(nextSteps({ ...flow, status: "stopped" }, {}), []);
+  assert.deepEqual(flowState({ ...flow, status: "stopped" }, {}).steps, []);
 });
 
 test("switchTerminal asks Orca to switch to the exact handle", async () => {
@@ -185,7 +185,11 @@ test("unclaimedIssues excludes Flow and child issues, marks triage, and caps at 
   const result = unclaimedIssues(rows);
   assert.equal(result.items.length, 10);
   assert.equal(result.more, 2);
-  assert.deepEqual(result.items[3], { text: "#104 Issue 104（待分诊） → /flow #104", command: "/flow #104" });
+  assert.deepEqual(result.items[3], {
+    number: 104,
+    text: "#104 Issue 104（待分诊） → /flow #104",
+    command: "/flow #104",
+  });
 });
 
 test("parseDependencies reads only the numbered list after the dependency marker", () => {
@@ -479,28 +483,26 @@ test("dependency query failures affect only the waiting group", async () => {
   ]);
 });
 
-test("dependency batch failures fall back to individual state queries", async () => {
+test("dependency batch failures keep dependencies waiting without per-item retries", async () => {
   const rows = [
     issue(21, { body: "依赖: #59、#63" }),
     issue(23),
   ];
   const io = makeStatusIo({ unclaimed: rows });
   const originalGh = io.gh;
+  let dependencyQueries = 0;
   io.gh = async (args) => {
     if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
-      const variables = args.map(String).filter((arg) => /^number\d+=/.test(arg));
-      if (variables.length > 1) throw new Error("batch query failed");
-      const variable = variables[0];
-      const number = Number(variable.split("=")[1]);
-      if (number === 63) throw new Error("Could not resolve to an Issue or PullRequest");
-      return JSON.stringify({ data: { repository: { n0: { number, state: "OPEN" } } } });
+      dependencyQueries += 1;
+      throw new Error("batch query failed");
     }
     return originalGh(args);
   };
   const model = await statusModel(io);
+  assert.equal(dependencyQueries, 1);
   assert.deepEqual(model.unclaimed.items.map((item) => item.number), [23]);
   assert.deepEqual(model.waiting.items, [{ number: 21, title: "Issue 21", triage: false, waitingOn: [59, 63] }]);
-  assert.equal(model.waiting.error, null);
+  assert.equal(model.waiting.error, "batch query failed");
 });
 
 test("waiting issues are capped at ten with a remaining count", async () => {

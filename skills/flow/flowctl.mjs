@@ -796,16 +796,15 @@ function decideNextCore(snapshot) {
   }
   const pr = snapshot.pr, prState = String(pr?.state ?? "").toUpperCase(), mergeable = prMergeState(pr);
   if (prState === "OPEN" && mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING") return { type: "wait" };
-  if (prState === "OPEN" && mergeable === "CONFLICTING" && tasks.some((task) => task.status === "active" && task.rebase !== true)) return { type: "wait" };
+  const initialTasks = tasks.filter((task) => task.rebase !== true);
+  const initialUnit = { dispatch: { stage: "pr" }, routeKey: "implement", label: "PR", failure: "PR Worker 已结束，但没有找到 Flow PR" };
+  if (prState === "OPEN" && mergeable === "CONFLICTING" && initialTasks.some((task) => task.status === "active")) return settleUnit(snapshot, initialTasks, initialUnit);
   if (prState === "OPEN" && mergeable === "CONFLICTING") return settleUnit(snapshot, tasks.filter((task) => task.rebase === true), {
     dispatch: { stage: "pr", rebase: true }, routeKey: "implement", label: "rebase 解冲突",
     failure: "rebase Worker 已结束，但 PR 仍与 base 冲突",
   });
   if (pr !== null && ["OPEN", "MERGED"].includes(prState)) return { type: "finish" };
-  return settleUnit(snapshot, tasks.filter((task) => task.rebase !== true), {
-    dispatch: { stage: "pr" }, routeKey: "implement", label: "PR",
-    failure: "PR Worker 已结束，但没有找到 Flow PR",
-  });
+  return settleUnit(snapshot, initialTasks, initialUnit);
 }
 
 export function resolveGatePlan(snapshot, choice) {

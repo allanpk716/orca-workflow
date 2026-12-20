@@ -203,6 +203,17 @@ test("PR conflicting while the initial PR Worker is active → wait", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr, tasks: [task("pr", "active")] })), { type: "wait" });
 });
 
+test("PR conflicting with an exited PR Worker → stop the stale Worker", () => {
+  const pr = { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" };
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "pr" }, pr,
+    tasks: [{ ...task("pr", "active"), liveness: "exited", dispatchId: "dispatch_1" }],
+  })), {
+    type: "stop_worker", taskId: "task_pr_active", dispatchId: "dispatch_1",
+    reason: "Worker 进程已退出但任务仍是 active",
+  });
+});
+
 test("rebase Worker done while the PR is still conflicting → retry attempt 2", () => {
   const action = decideNext(snapshot({
     flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },

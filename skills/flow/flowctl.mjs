@@ -1720,8 +1720,26 @@ async function worktreeEntries(git = callGit) {
       return [];
     });
 }
+async function rebaseHeadName(worktree, git = callGit) {
+  for (const state of ["rebase-merge", "rebase-apply"]) {
+    const args = ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-path", `${state}/head-name`];
+    try {
+      return (await fs.readFile(String(await git(args)).trim(), "utf8")).trim();
+    } catch {
+      /* An absent rebase state file is not an error. */
+    }
+  }
+  return null;
+}
 async function flowWorktree(flowId, git = callGit) {
-  return (await worktreeEntries(git)).find(([, branch]) => branch === `refs/heads/flow-${flowId}`)?.[0] ?? null;
+  const branch = `refs/heads/flow-${flowId}`;
+  const entries = await worktreeEntries(git);
+  const found = entries.find(([, name]) => name === branch);
+  if (found !== undefined) return found[0];
+  const attached = new Set(entries.filter(([, name]) => name !== null).map(([path]) => path));
+  for (const [path, name] of entries)
+    if (name === null && !attached.has(path) && (await rebaseHeadName(path, git)) === branch) return path;
+  return null;
 }
 
 async function boundRunId() {

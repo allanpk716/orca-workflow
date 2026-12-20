@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -37,11 +39,16 @@ function flowIssue(overrides = {}) {
 }
 
 function makeIo({
-  worktree = WORKTREE, runShow: shown = runShow, terminals = terminalList, pushError = null,
+  worktree = WORKTREE, rebase = false, runShow: shown = runShow, terminals = terminalList, pushError = null,
   activeIssues = [flowIssue()], readyIssues = [],
 } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
+  let headNameFile = null;
+  if (rebase) {
+    headNameFile = join(mkdtempSync(join(tmpdir(), "flow-status-rebase-")), "head-name");
+    writeFileSync(headNameFile, "refs/heads/flow-7\n");
+  }
   return {
     calls,
     orca: async (command, args) => {
@@ -71,8 +78,12 @@ function makeIo({
     git: async (args) => {
       record("git", args[0], args);
       if (args[0] === "worktree" && args[1] === "list") {
-        return worktree === null ? "" : `worktree ${worktree}\nbranch refs/heads/flow-7\n`;
+        if (worktree === null) return "";
+        return rebase
+          ? `worktree ${worktree}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`
+          : `worktree ${worktree}\nbranch refs/heads/flow-7\n`;
       }
+      if (args[0] === "-C" && args[2] === "rev-parse") return `${headNameFile}\n`;
       if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
       if (args[0] === "push" && pushError !== null) throw pushError;
       return "";
@@ -128,6 +139,11 @@ test("Coordinator is online only for a live terminal handle from this worktree",
   }
   const matching = makeIo();
   assert.deepEqual(await statusFlows([flowIssue()], matching), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
+});
+
+test("a worktree mid-rebase keeps its live Coordinator online", async () => {
+  const io = makeIo({ rebase: true });
+  assert.deepEqual(await statusFlows([flowIssue()], io), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
 });
 
 test("statusFlows derives its descriptions from Next steps", async () => {

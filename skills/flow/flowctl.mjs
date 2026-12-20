@@ -796,6 +796,7 @@ function decideNextCore(snapshot) {
   }
   const pr = snapshot.pr, prState = String(pr?.state ?? "").toUpperCase(), mergeable = prMergeState(pr);
   if (prState === "OPEN" && mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING") return { type: "wait" };
+  if (prState === "OPEN" && mergeable === "CONFLICTING" && tasks.some((task) => task.status === "active" && task.rebase !== true)) return { type: "wait" };
   if (prState === "OPEN" && mergeable === "CONFLICTING") return settleUnit(snapshot, tasks.filter((task) => task.rebase === true), {
     dispatch: { stage: "pr", rebase: true }, routeKey: "implement", label: "rebase 解冲突",
     failure: "rebase Worker 已结束，但 PR 仍与 base 冲突",
@@ -1264,13 +1265,13 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
     state === "CLOSED" ? `PR #${pr.number} 已关闭未合并；下一步：/flow resume ${flowId}：${pr.url}` :
     `PR #${pr?.number ?? listed.number} 不是 OPEN（${state || "未知"}）；下一步：查看 ${pr?.url ?? listed.url}`);
   if (pr?.isDraft === true) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
-  const ci = ciState(pr);
-  if (ci.status !== "green") throw new Error(ci.status === "failed"
-    ? `CI 失败；下一步：查看 ${ci.url}` : `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`);
   const mergeable = prMergeState(pr);
   if (mergeable !== "MERGEABLE") throw new Error(mergeable === "CONFLICTING"
     ? `PR #${pr.number} 与 ${flow.baseBranch ?? DEFAULT_BASE_BRANCH} 冲突；下一步：/flow resume ${flowId}：${pr.url}`
     : `PR #${pr.number} mergeable=${mergeable}；下一步：稍后重试 /flow merge ${flowId}：${pr.url}`);
+  const ci = ciState(pr);
+  if (ci.status !== "green") throw new Error(ci.status === "failed"
+    ? `CI 失败；下一步：查看 ${ci.url}` : `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`);
   await gh(["pr", "merge", String(pr.number), "--squash"]);
   const [tickets, worktree] = await Promise.all([ticketSummary(flowId, gh), flowWorktree(flowId, git)]);
   const cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });

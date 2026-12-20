@@ -198,6 +198,11 @@ test("PR conflicting → dispatch a rebase Worker separate from the PR Worker", 
   })), { type: "wait" });
 });
 
+test("PR conflicting while the initial PR Worker is active → wait", () => {
+  const pr = { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" };
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr, tasks: [task("pr", "active")] })), { type: "wait" });
+});
+
 test("rebase Worker done while the PR is still conflicting → retry attempt 2", () => {
   const action = decideNext(snapshot({
     flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },

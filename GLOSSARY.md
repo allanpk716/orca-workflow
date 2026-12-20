@@ -30,6 +30,14 @@ _Avoid_: 手工票, manual ticket
 Coordinator 对整个 Flow 进度的汇报：有事件时立即发出，没有事件时按固定间隔发出。
 _Avoid_: heartbeat, 心跳
 
+**Next steps**（下一步清单）:
+`/flow` 列出的、需要用户处理的事，每项是"现状 → 命令或动作"，由 flowctl 确定性算出；只有用户选了某一项才执行，从不替用户挑。
+_Avoid_: todo, 待办
+
+**Watch**:
+每个仓库最多一个的纯终端标签页，按固定间隔重画下一步清单；只显示，不执行任何动作，也不调用模型。它和 Progress report 不同：Progress report 只针对一个 Flow，写在 Flow issue 上。
+_Avoid_: 监控会话, monitor
+
 **Stage**:
 Flow 里的一个阶段，例如讨论、实现、审查、诊断；每个 Stage 由一个 Worker 完成。
 _Avoid_: phase, step

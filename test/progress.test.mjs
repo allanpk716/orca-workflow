@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_ROUTES_TEXT,
+  flowTasks,
   parseProgress,
   parseRoutes,
   progressReport,
@@ -71,6 +72,24 @@ test("progressReport：票状态、active 任务和最近输出", () => {
   assert.match(report.text, /#4 已放下/);
   assert.match(report.text, /Stage review，第 1 轮，attempt 1，最近输出 无输出记录/);
   assert.match(report.text, /Stage implement，票 #2，attempt 2，最近输出 5m 前/);
+});
+
+test("progressReport：只剩 gate 任务时不显示 Stage null 或 attempt ?", () => {
+  const tasks = flowTasks(7, { tasks: [
+    { id: "task_ready_gate", task_title: "flow-7 gate failure", status: "ready", result: null },
+    { id: "task_blocked_gate", task_title: "flow-7 gate failure", status: "blocked", result: null },
+  ] });
+  assert.deepEqual(tasks, []);
+
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "design" },
+    tasks,
+    pendingGate: { id: "gate_1", question: "审查后仍有 findings，怎么处理？", createdAt: now - 60_000 },
+  }));
+  assert.doesNotMatch(report.text, /Stage null/);
+  assert.doesNotMatch(report.text, /attempt \?/);
+  assert.match(report.text, /Worker：无/);
+  assert.match(report.text, /等待你：Gate——审查后仍有 findings，怎么处理\？（已等 1m）/);
 });
 
 test("progressReport：人工票等待显示待你完成、挡住的票和已等时长", () => {

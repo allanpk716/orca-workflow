@@ -117,6 +117,19 @@ test("design：changeRequested 时重开 Design session，旧 live session 不�
   })).type, "launch_design");
 });
 
+test("design：只剩 gate 任务且有 change-request 时重开 Design session", () => {
+  const tasks = flowTasks(7, { tasks: [
+    { id: "task_ready_gate", task_title: "flow-7 gate failure", status: "ready", result: null },
+    { id: "task_blocked_gate", task_title: "flow-7 gate failure", status: "blocked", result: null },
+  ] });
+  assert.deepEqual(tasks, []);
+
+  assert.deepEqual(decideNext(snapshot({ changeRequested: true, tasks })), {
+    type: "launch_design", reason: "change_request",
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+});
+
 test("design：有 active 实现任务时先 wait，避免并发改 worktree", () => {
   assert.deepEqual(decideNext(snapshot({ tasks: [task("active")] })), { type: "wait" });
 });
@@ -307,6 +320,28 @@ test("coordinator.md：Gate 的系统建议只供参考，不得据此代选", a
   const bullet = script.slice(script.indexOf("- `await_gate`"), script.indexOf("- `finish`"));
   assert.ok(bullet?.includes("系统建议"), "await_gate 必须提到 question 里的系统建议");
   assert.ok(bullet?.includes("不得据此代选"), "系统建议只供参考，不得据此代选");
+});
+
+test("coordinator.md：区分操作指令与 Change request，拿不准只问一次", async () => {
+  const script = await readFlowFile("coordinator.md");
+  const compact = (text) => text.replace(/\s+/g, "");
+  const compactScript = compact(script);
+  const guidance = compactScript.slice(compactScript.indexOf(compact("If the user says anything at any time")));
+  const says = (phrase) => assert.ok(guidance.includes(compact(phrase)), phrase);
+  says("操作指令");
+  says("只要求继续、重跑、重试、接着派票，或者告知某张票、某个 Gate 已经处理");
+  says("什么都不 exec，直接重新开始循环");
+  says("涉及要做什么、增删功能、改验收");
+  says("照旧执行 `change_request`");
+  says("两边都沾，或者拿不准");
+  says("这是改需求，还是只让我继续？");
+  says('"#60 已人工关闭，继续" 不产生 change_request');
+  says("待决 Gate");
+  says("不替用户选");
+  assert.ok(
+    compactScript.includes(compact("- `timeout`, `report_due`, or `interrupted` → restart the loop; after `interrupted`, first handle what the user just said.")),
+    "wait 的 timeout 分支必须保持原意",
+  );
 });
 
 test("implement：任务 done 且提交引用当前票时 close_ticket", () => {

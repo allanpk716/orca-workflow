@@ -134,23 +134,38 @@ removes only symlinks owned by this repository; there is no legacy cleanup
 mode. New clones must run the `git config` command above so the pre-commit
 hook runs the L0 tests and budget check.
 
+## Recommended workflow
+
+1. Keep one Watch tab open per repository with `/flow watch`; it redraws the
+   Next steps list every `watch_interval`. Watch is the next ticket (#46) and
+   is not implemented yet.
+2. Start work with `/flow <description>`, `/flow fix <symptom>`, or
+   `/flow #<issue>` for an issue listed as unclaimed.
+3. Watch the list. When it shows something under “需要你处理”, run `/flow`
+   and reply with that item’s number. The agent executes the command shown on
+   that line: switch to the Design session or Coordinator tab, open a human
+   ticket link, merge a green PR, or resume an interrupted Flow.
+4. Finish with `/flow stop watch`, or close the Watch tab.
+
 ## Flow commands
 
-- `/flow <description>`: start a feature Flow.
-- `/flow #<issue>`: adopt an existing issue as a Flow (asks feature or fix if
-  its labels do not say).
-- `/flow fix <symptom>`: start a fix Flow.
-- `/flow`: list Flows.
-- `/flow version`: show the installed version.
-- `/flow routes`: show the numbered Route menu.
-- `/flow merge <ID>`: check a ready Flow's PR, squash-merge it, and run the
-  existing cleanup.
-- `/flow resume <ID>`: resume a Flow.
-- `/flow stop <ID>`: stop a Flow.
+| Command | Purpose |
+|---|---|
+| `/flow` | Show Next steps, clean up merged Flows, and execute a numbered reply's displayed command. |
+| `/flow <description>` | Start a feature Flow. |
+| `/flow fix <symptom>` | Start a fix Flow. |
+| `/flow #<issue>` | Adopt an open, unclaimed issue as a Flow. |
+| `/flow merge <ID>` | Preflight-check, squash-merge, and clean up a ready Flow. |
+| `/flow resume <ID>` | Resume an interrupted or closed-PR Flow. |
+| `/flow stop <ID>` | Stop a Flow. |
+| `/flow switch <handle>` | Switch to the Coordinator or Design session tab named by Next steps. |
+| `/flow watch`, `/flow stop watch` | Open and close the read-only Watch tab (planned in #46). |
+| `/flow routes` | Show and change Routes and intervals. |
+| `/flow version` | Show the installed version. |
 
-The entry skill implements every command above. It calls
-`skills/flow/flowctl.mjs` relative to the skill directory; it is not installed
-into `PATH`.
+The entry skill implements every command above except the planned Watch
+commands. It calls `skills/flow/flowctl.mjs` relative to the skill directory;
+it is not installed into `PATH`.
 
 ## Maintenance
 

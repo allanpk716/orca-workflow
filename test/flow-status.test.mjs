@@ -116,9 +116,9 @@ test("Coordinator is online only for a live terminal handle from this worktree",
   assert.deepEqual(await statusFlows([flowIssue()], matching), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
 });
 
-test("collectStatus lists active Flows without ever calling orchestration check", async () => {
+test("collectStatus summarizes active Flows without ever calling orchestration check", async () => {
   const io = makeIo();
-  assert.deepEqual(await collectStatus(io), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
+  assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
   assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
   assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
 });

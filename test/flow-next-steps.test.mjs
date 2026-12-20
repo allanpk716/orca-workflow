@@ -92,7 +92,7 @@ test("flowState covers every user-visible next-step state", () => {
     ...overrides,
   });
   assert.deepEqual(flowState(flow, { pr: pr() }).steps, [
-    { text: "#7 PR 待合并，CI 绿 → /flow merge 7", command: "/flow merge 7" },
+    { text: "#7 已完成 · 只差合并 → /flow merge 7", command: "/flow merge 7" },
   ]);
   assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }] }) }).steps, [
     { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
@@ -137,6 +137,16 @@ test("flowState covers every user-visible next-step state", () => {
   ]);
   assert.deepEqual(flowState(active, { coordinatorOnline: true, humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12" }] }).steps, [
     { text: "#7 等人工票 #12 → https://example.test/issues/12，做完关票即可", link: "https://example.test/issues/12" },
+  ]);
+  assert.deepEqual(flowState(active, {
+    coordinatorOnline: true,
+    humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12", body: "## What to do\n\n等 #13。第二句不用。" }],
+    flowIds: new Set([13]),
+  }).steps, [
+    {
+      text: "#7 等人工票 #12：等 #13 → https://example.test/issues/12（先合并 #13：/flow merge 13，再关 #12），做完关票即可",
+      link: "https://example.test/issues/12",
+    },
   ]);
   const design = { ...active, stage: "design", status: "active" };
   assert.deepEqual(flowState(design, { designSessionHandle: "term_design" }).steps, [
@@ -334,10 +344,10 @@ test("collectStatus orders actions, applies merge-first, and uses the shared ren
   const expected = [
     "需要你处理：",
     "#9 Flow 9 查询失败：boom",
-    "1. #5 PR 是 draft → 先标记 ready：https://example.test/pull/15",
-    "2. #6 PR 与 main 冲突 → /flow resume 6",
-    "3. #7 PR 待合并，CI 绿 → /flow merge 7",
-    "4. #8 PR CI 进行中 → https://ci.test/18",
+    "1. #5 stage:pr 票 - · PR 是 draft → 先标记 ready：https://example.test/pull/15",
+    "2. #6 stage:pr 票 - · PR 与 main 冲突 → /flow resume 6",
+    "3. #7 stage:pr 票 - · 已完成 · 只差合并 → /flow merge 7",
+    "4. #8 stage:pr 票 - · PR CI 进行中 → https://ci.test/18",
     "未接手 issue（先 /flow merge 7 再开，新 worktree 要基于最新 main）：",
     "#20 Issue 20",
   ];
@@ -394,7 +404,7 @@ test("statusModel keeps Watch numbers stable when /flow cleanup succeeds", async
   ]);
   assert.deepEqual(renderStatusText(afterCleanup), [
     "需要你处理：",
-    "2. #8 PR CI 进行中 → https://ci.test/10",
+    "2. #8 stage:pr 票 4/14 · PR CI 进行中 → https://ci.test/10",
     "未接手 issue：",
     "3. #20 Issue 20 → /flow #20",
     "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
@@ -583,7 +593,7 @@ test("collectStatus finds pending Gates outside the current Run", async () => {
   const io = makeStatusIo({ active: [activeFlow], gates: { run_7: [{ id: "gate_1", question: "合并前确认" }] } });
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
   assert.equal(io.calls.some((call) => call.tool === "orca" && call.args.includes("run-current")), false);
   assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_7"]);
@@ -629,7 +639,41 @@ test("collectStatus keeps human-ticket links only", async () => {
   };
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 等人工票 #12 → https://example.test/issues/12，做完关票即可",
+    "1. #7 stage:implement 票 4/14 · 等人工票 #12 → https://example.test/issues/12，做完关票即可",
+  ]);
+});
+
+test("collectStatus shows progress, reasons, order, and ready completion", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const readyFlow = issue(8, { title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  const view = { ...activeFlow, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] };
+  const human = {
+    number: 12, state: "OPEN", url: "https://example.test/issues/12",
+    title: "人工：#8（Second Flow）合并到 main 后关闭本票",
+    body: "## Parent\n\n#7\n\n## What to do\n\n等 #8（Second Flow）的 PR 合并到 main 后，关闭本票。\n",
+    labels: { nodes: [{ name: "ready-for-human" }] }, blockedBy: { nodes: [] },
+  };
+  const io = makeStatusIo({ active: [activeFlow], ready: [readyFlow], views: { 7: view }, summaries: { 7: { completed: 1, total: 3 }, 8: { completed: 3, total: 3 } } });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number="))) {
+      const query = args.find((arg) => arg.startsWith("query=")) ?? "";
+      const node = Object.fromEntries(Object.entries(human).filter(([key]) =>
+        ["number", "state", "url", "labels", "blockedBy"].includes(key) || query.includes(key)));
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [node] } } } } });
+    }
+    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+    });
+    return originalGh(args);
+  };
+  assert.deepEqual(await collectStatus(io), [
+    "需要你处理：",
+    "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8（Second Flow）合并到 main 后关闭本票 " +
+      "→ https://example.test/issues/12（先合并 #8：/flow merge 8，再关 #12），做完关票即可",
+    "2. #8 stage:pr 票 3/3 · 已完成 · 只差合并 → /flow merge 8",
   ]);
 });
 
@@ -646,7 +690,7 @@ test("collectStatus switches to a live Design session", async () => {
   };
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 讨论中 → 到 Design session 标签页参与（/flow switch term_design）",
+    "1. #7 stage:design 票 4/14 · 讨论中 → 到 Design session 标签页参与（/flow switch term_design）",
   ]);
 });
 

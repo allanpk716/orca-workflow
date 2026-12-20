@@ -385,7 +385,7 @@ test("watchStatus renders the shared model read-only with the route interval", a
     "Watch 12:05:06 · 每 1s 刷新",
     "",
     "【需要你处理 1】",
-    "1. #7 已合并，未清理",
+    "1. #7 stage:pr 票 4/14 · 已合并，未清理",
     "   → /flow",
   ]);
   assert.equal(io.calls.some(({ command }) => ["rm", "branch", "push"].includes(command)), false);
@@ -412,7 +412,7 @@ test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
       sgr(90, "Watch 12:05:06 · 每 1s 刷新"),
       "",
       sgr(33, "【需要你处理 1】"),
-      sgr(33, "1. #7 已合并，未清理"),
+      sgr(33, "1. #7 stage:pr 票 4/14 · 已合并，未清理"),
       sgr(33, "   → /flow"),
     ]);
     assertWithinWidth(colored.map(visibleText), 40);

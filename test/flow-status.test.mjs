@@ -90,7 +90,7 @@ test("flow status lines cover every user-visible state", () => {
   assert.equal(flowStatusLine(flow, { tickets: { completed: 4, total: 14 }, coordinatorOnline: true }), "#7  fix  Fix greeting output  stage:diagnose  票 4/14  Coordinator 在线");
   assert.equal(flowStatusLine(flow, { tickets: { total: 0 }, coordinatorOnline: false }), "#7  fix  Fix greeting output  stage:diagnose  票 -  已中断 → /flow resume 7");
   assert.equal(flowStatusLine({ ...flow, status: "stopped" }, {}), "#7  fix  Fix greeting output  stage:diagnose  票 -  已停止 → /flow resume 7");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "MERGEABLE" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 待合并，CI 绿 → /flow merge 7");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "MERGEABLE" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已完成 · 只差合并 → /flow merge 7");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "CONFLICTING" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 与 main 冲突 → /flow resume 7");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "UNKNOWN" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 合并状态检查中，稍后再看");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { ok: true } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）");
@@ -105,7 +105,7 @@ test("flowState reports the internal state behind each line", () => {
   assert.deepEqual(flowState({ id: 7, status: "stopped" }, {}).steps, [
     { text: "#7 已停止 → /flow resume 7", command: "/flow resume 7" },
   ]);
-  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u", mergeable: "MERGEABLE" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
+  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u", mergeable: "MERGEABLE" } }), { status: "pr_open", description: "已完成 · 只差合并 → /flow merge 7" });
   assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "CONFLICTING" } }), { status: "pr_conflict", description: "PR 与 main 冲突 → /flow resume 7" });
   assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "UNKNOWN" } }), { status: "pr_mergeable_unknown", description: "PR 合并状态检查中，稍后再看" });
   assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR → /flow resume 7" });
@@ -198,7 +198,7 @@ test("collectStatus reports a conflicting ready Flow as a resume command", async
   };
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 PR 与 main 冲突 → /flow resume 7",
+    "1. #7 stage:pr 票 4/14 · PR 与 main 冲突 → /flow resume 7",
   ]);
 });
 

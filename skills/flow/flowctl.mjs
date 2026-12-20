@@ -296,6 +296,8 @@ export function ticketsFromGraphql(json) {
     number: node.number,
     state: String(node.state).toLowerCase() === "closed" ? "closed" : "open",
     ...(node.url ? { url: node.url } : {}),
+    ...(node.title ? { title: node.title } : {}),
+    ...(node.body ? { body: node.body } : {}),
     skipped: (node.labels?.nodes ?? []).some((label) => label?.name === "flow:skipped"),
     human: (node.labels?.nodes ?? []).some((label) => label?.name === "ready-for-human"),
     blockedBy: (node.blockedBy?.nodes ?? []).map((entry) => entry.number),
@@ -512,10 +514,18 @@ export function flowState(flow, info = {}) {
         info.coordinatorHandle,
       );
     const humans = (info.humanTickets ?? []).filter((ticket) => String(ticket.state).toLowerCase() !== "closed");
-    const humanSteps = humans.map((ticket) => ({
-      text: `#${flow.id} 等人工票 #${ticket.number} → ${ticket.url ?? `#${ticket.number}`}，做完关票即可`,
-      ...(ticket.url ? { link: ticket.url } : {}),
-    }));
+    const humanSteps = humans.map((ticket) => {
+      const reason = humanReason(ticket);
+      const deps = logNumbers(reason ?? "", /#(\d+)/g).filter((id) => info.flowIds?.has(id) && id !== flow.id);
+      const order =
+        deps.length === 0 ? "" : `（先合并 ${deps.map((id) => `#${id}：/flow merge ${id}`).join("、")}，再关 #${ticket.number}）`;
+      return {
+        text:
+          `#${flow.id} 等人工票 #${ticket.number}${reason ? `：${reason}` : ""}` +
+          ` → ${ticket.url ?? `#${ticket.number}`}${order}，做完关票即可`,
+        ...(ticket.url ? { link: ticket.url } : {}),
+      };
+    });
     if (humanSteps.length > 0)
       return { status: "human_ticket", steps: humanSteps, description: humanSteps[0].text.replace(/^#\d+ /, "") };
     return { status: "active", description: "Coordinator 在线", steps: [] };
@@ -539,7 +549,7 @@ export function flowState(flow, info = {}) {
         ci.status === "failed" ? "pr_ci_failed" : "pr_ci_running",
         { link: ci.url },
       );
-    return state(`#${flow.id} PR 待合并，CI 绿 → /flow merge ${flow.id}`, "pr_open", {
+    return state(`#${flow.id} 已完成 · 只差合并 → /flow merge ${flow.id}`, "pr_open", {
       command: `/flow merge ${flow.id}`,
     });
   }
@@ -567,6 +577,14 @@ export function flowStatusLine(flow, info = {}) {
 }
 const ticketProgress = (info) =>
   Number(info.tickets?.total ?? 0) > 0 ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}` : "-";
+const humanReason = (ticket) =>
+  String(ticket?.title ?? "")
+    .trim()
+    .replace(/^人工[：:]\s*/, "") ||
+  String(ticket?.body ?? "")
+    .split(/^## What to do$/m)[1]
+    ?.trim()
+    .split(/[。\n]/)[0] || null;
 const prMergeState = (pr) => String(pr?.mergeable ?? "").toUpperCase() || "UNKNOWN";
 function prPrecheck(pr) {
   return {
@@ -705,7 +723,7 @@ function splitActionText(text) {
   };
 }
 
-function actionModel(flow, step, status) {
+function actionModel(flow, step, status, info = {}) {
   const { label, action } = splitActionText(step.text);
   const tier = status === "active" && step.command === `/flow resume ${flow.id}` ? 2 : ACTION_TIERS[status] ?? 5;
   return {
@@ -718,6 +736,8 @@ function actionModel(flow, step, status) {
     command: step.command ?? null,
     link: step.link ?? null,
     index: null,
+    progress: `stage:${flow.stage ?? "?"} 票 ${ticketProgress(info)}`,
+    active: flow.status === "active",
   };
 }
 
@@ -1813,7 +1833,7 @@ async function fetchFlowTickets(flowId, gh = callGh) {
   const query =
     "query($owner:String!,$name:String!,$number:Int!){" +
     "repository(owner:$owner,name:$name){issue(number:$number){" +
-    "subIssues(first:100){nodes{number state url " +
+    "subIssues(first:100){nodes{number state url title body " +
     "labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
   return ticketsFromGraphql(await ghGraphql(query, { number: flowId }, gh));
 }
@@ -1976,12 +1996,13 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
+  const flowIds = new Set(flows.map((flow) => flow.id));
   const rows = [];
   // One Flow's query failure must not hide the others (or a cleanup already done).
   for (const flow of flows)
     try {
       const [tickets, worktree] = await Promise.all([ticketSummary(flow.id, gh), flowWorktree(flow.id, git)]);
-      const info = { tickets };
+      const info = { tickets, flowIds };
       if (flow.status === "active") {
         const issue = await viewIssue(flow.id, gh),
           state = designState(issue.comments);
@@ -2112,8 +2133,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
       });
       continue;
     }
-    const status = row.status;
-    actions.push(...steps.map((step) => actionModel(flow, step, status)));
+    actions.push(...steps.map((step) => actionModel(flow, step, row.status, info)));
     if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
     if (flow.status === "active") running.push({
       flowId: flow.id,
@@ -2197,9 +2217,15 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
 export function renderStatusText(model, { numbered = true } = {}) {
   const lines = [];
   const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
+  const actionLine = (item) => {
+    const text = item.progress === undefined
+      ? item.text
+      : item.text.replace(/^#(\d+) /, `#$1 ${item.progress} · `);
+    return item.index !== null && numbered ? `${item.index}. ${text}` : text;
+  };
   const actions = model.actions.filter((item) => keepsCleanupNumber(item) === false);
   if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
-  if (actions.length > 0) lines.push("需要你处理：", ...actions.map(itemLine));
+  if (actions.length > 0) lines.push("需要你处理：", ...actions.map(actionLine));
   const running = model.running.filter((flow) => flow.hasAction === false)
     .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
@@ -2334,7 +2360,11 @@ function actionColor(action) {
 
 function actionLines(item, width, color) {
   const code = actionColor(item);
-  const lines = [paint(truncateDisplay(numberedLabel(item), width), code, color)];
+  const numbered = numberedLabel(item);
+  const label = item.active === false && item.progress !== undefined
+    ? numbered.replace(/^(\d+\. #\d+) /, `$1 ${item.progress} · `)
+    : numbered;
+  const lines = [paint(truncateDisplay(label, width), code, color)];
   const target = item.command ?? item.link ?? item.action ?? null;
   if (target !== null) {
     const arrow = `   → ${target}`;

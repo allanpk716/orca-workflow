@@ -521,6 +521,7 @@ export function flowState(flow, info = {}) {
         text:
           `#${flow.id} 等人工票 #${ticket.number}${reason ? `：${reason}` : "，做完关票即可"}` +
           `${order.length > 0 ? ` → ${order.join("、")}` : ""} → ${ticket.url ?? `#${ticket.number}`}`,
+        ...(order.length > 0 ? { hint: order.join("、") } : {}),
         ...(ticket.url ? { link: ticket.url } : {}),
       };
     });
@@ -734,6 +735,7 @@ function actionModel(flow, step, status, info = {}) {
     index: null,
     progress: `stage:${flow.stage ?? "?"} 票 ${ticketProgress(info)}`,
     active: flow.status === "active",
+    hint: step.hint ?? null,
   };
 }
 
@@ -921,20 +923,23 @@ const taskUnit = (task) =>
         : "整个 Flow";
 const outputAge = (task, now) =>
   typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
-const summarizeQuestion = (question) => {
+const summarizeQuestion = (question, { fallbackAdvice = true } = {}) => {
   const lines = String(question ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const failure = /第 \d+ 次失败(?:（([^）]+)）)?：(.+)/.exec(lines[0] ?? "");
   const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
   const event = (failure ? [failure[1], failure[2]].filter(Boolean).join("：") : lines[0] ?? "需要你决定")
     .replace(/Worker 已结束，但 \S+ 上没有.*的提交/, lines.includes("flow 分支上没有新提交")
       ? "Worker 跑完了，但分支上没有新提交" : "Worker 跑完了，但没找到符合要求的提交");
-  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
-    (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次") : "查看选项后决定");
+  const fallback = failure
+    ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次")
+    : fallbackAdvice ? "查看选项后决定" : null;
+  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ?? fallback;
   const clip = (value, limit) => {
     const characters = [...String(value)];
     return characters.length > limit ? `${characters.slice(0, limit).join("")}…` : String(value);
   };
-  return `${clip(event, 60)}${evidence ? `；证据：${clip(evidence, 45)}` : ""}；建议选：${clip(advice, 25)}`;
+  return `${clip(event, 60)}${evidence ? `；证据：${clip(evidence, 45)}` : ""}` +
+    (advice === null ? "" : `；建议选：${clip(advice, 25)}`);
 };
 
 export function progressReport(snapshot, previous = null, { done = false } = {}) {
@@ -965,7 +970,9 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
     if (snapshot.pendingGate?.createdAt !== null && snapshot.pendingGate?.createdAt !== undefined) {
       const gate = snapshot.pendingGate;
       lines.push(
-        `等待你：Gate——${summarizeQuestion(gate.question)}（已等 ${formatWaitElapsed(
+        `等待你：Gate——${summarizeQuestion(gate.question, {
+          fallbackAdvice: flow.stage === "review" || (snapshot.reviews ?? []).length > 0,
+        })}（已等 ${formatWaitElapsed(
           snapshot.now - gate.createdAt,
         )}）`,
       );
@@ -2379,6 +2386,9 @@ function actionLines(item, width, color) {
     ? numbered.replace(/^(\d+\. #\d+) /, `$1 ${item.progress} · `)
     : numbered;
   const lines = [paint(truncateDisplay(label, width), code, color)];
+  if (item.hint !== null && item.hint !== undefined) {
+    lines.push(paint(truncateDisplay(`   ${item.hint}`, width), code, color));
+  }
   const target = item.command ?? item.link ?? item.action ?? null;
   if (target !== null) {
     const arrow = `   → ${target}`;

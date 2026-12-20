@@ -92,6 +92,15 @@ test("progressReport：只剩 gate 任务时不显示 Stage null 或 attempt ?",
   assert.match(report.text, /等待你：Gate——审查后仍有 findings，怎么处理\？（已等 1m）/);
 });
 
+test("progressReport：普通 Gate 没有系统建议时不编造建议", () => {
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "implement" },
+    pendingGate: { id: "gate_2", question: "需要你确认发布范围", createdAt: now - 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(gateLine, "等待你：Gate——需要你确认发布范围（已等 1m）");
+});
+
 test("progressReport：人工票等待显示待你完成、挡住的票和已等时长", () => {
   const report = progressReport(snapshot({
     tickets: [

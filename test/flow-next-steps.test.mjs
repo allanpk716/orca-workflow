@@ -145,6 +145,7 @@ test("flowState covers every user-visible next-step state", () => {
   }).steps, [
     {
       text: "#7 等人工票 #12：等 #13 → 先 /flow merge 13 → https://example.test/issues/12",
+      hint: "先 /flow merge 13",
       link: "https://example.test/issues/12",
     },
   ]);
@@ -200,10 +201,12 @@ test("human ticket order follows the dependency Flow state", () => {
   });
   assert.deepEqual(flowState(active, info({ status: "pr_open", description: "已完成 · 只差合并" })).steps, [{
     text: "#7 等人工票 #12：#8 合并到 main 后关闭本票 → 先 /flow merge 8 → https://example.test/issues/12",
+    hint: "先 /flow merge 8",
     link: "https://example.test/issues/12",
   }]);
   assert.deepEqual(flowState(active, info({ status: "active", description: "stage:implement" })).steps, [{
     text: "#7 等人工票 #12：#8 合并到 main 后关闭本票 → 等 #8 完成（当前 stage:implement） → https://example.test/issues/12",
+    hint: "等 #8 完成（当前 stage:implement）",
     link: "https://example.test/issues/12",
   }]);
   assert.deepEqual(flowState(active, info({ status: "done", description: "已合并，已清理" })).steps, [{
@@ -837,6 +840,8 @@ test("collectStatus shows progress, reasons, order, and ready completion", async
     });
     return originalGh(args);
   };
+  const model = await statusModel(io);
+  assert.equal(model.actions.find((action) => action.flowId === 7).hint, "先 /flow merge 8");
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8（Second Flow）合并到 main 后关闭本票 " +

@@ -7,6 +7,7 @@ import {
   STALL_MS,
   decideNext,
   parseRoutes,
+  progressReport,
   resolveGatePlan,
   skipCascade,
   withWorkerState,
@@ -235,4 +236,31 @@ test("resolve_gate：人工票通知集合变化时不误判待决 Gate 过时",
   assert.equal(plan.choice, "retry");
   assert.equal(plan.gate.type, "await_gate");
   assert.equal(plan.gate.gateId, "gate_9");
+});
+
+test("next：过时 Gate 先 resolve，进度不再显示等待 Gate", () => {
+  const state = snapshot({
+    tickets: [ticket(61, { state: "closed" }), ticket(62)],
+    pendingGate: {
+      id: "gate_old",
+      question: "票 #61 实现 第 2 次失败：boom",
+      createdAt: now - 8 * 60 * 60_000,
+    },
+  });
+
+  assert.deepEqual(decideNext(state), {
+    type: "resolve_gate",
+    choice: "stale",
+    stale: true,
+    gateId: "gate_old",
+    resolution: "stale",
+    say: "Gate 已过时（情况已变化），已继续",
+  });
+
+  const report = progressReport({ ...state, pendingGate: null });
+  assert.doesNotMatch(report.text, /等待你：Gate/);
+  assert.match(report.text, /#61 已完成、#62 待做/);
+  assert.deepEqual(decideNext({ ...state, pendingGate: null }), {
+    type: "dispatch", stage: "implement", ticket: 62, attempt: 1, route: routes.routes.implement,
+  });
 });

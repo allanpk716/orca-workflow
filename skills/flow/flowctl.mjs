@@ -565,7 +565,22 @@ function reviewQuestion(review) {
   return review.url ? `${lead}：${review.url}` : lead;
 }
 
+const staleGatePlan = (snapshot) => ({
+  stale: true,
+  gateId: snapshot.pendingGate.id,
+  resolution: "stale",
+  say: "Gate 已过时（情况已变化），已继续",
+});
+
 export function decideNext(snapshot) {
+  const action = decideNextCore(snapshot);
+  if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined && action.type !== "await_gate") {
+    return { type: "resolve_gate", choice: "stale", ...staleGatePlan(snapshot) };
+  }
+  return action;
+}
+
+function decideNextCore(snapshot) {
   const flow = snapshot.flow;
   if (flow.status !== "active") return { type: "exit", reason: `Flow #${flow.id} is ${flow.status ?? "not labeled active"}` };
   const stages = flow.kind === "feature" ? FEATURE_STAGES : FIX_STAGES;
@@ -678,7 +693,7 @@ export function resolveGatePlan(snapshot, choice) {
   });
   if (gate.type !== "await_gate") {
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) {
-      return { stale: true, gateId: snapshot.pendingGate.id, resolution: "stale", say: "Gate 已过时（情况已变化），已继续" };
+      return staleGatePlan(snapshot);
     }
     return { error: "当前没有待决的 Gate" };
   }

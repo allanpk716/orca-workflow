@@ -3374,9 +3374,9 @@ async function preflight() {
   try {
     originUrl = new URL(origin);
   } catch {}
-  if (origin.startsWith("https://") && !originUrl?.username && !originUrl?.password) {
+  if (origin.startsWith("https://") && !originUrl?.password) {
     const helper = (await callGit(["config", "--get-urlmatch", "credential.helper", origin]).catch(() => "")).trim();
-    const safeOrigin = origin.replace(/^https:\/\/[^/@]+@/, "");
+    const safeOrigin = origin.replace(/^https:\/\/[^/@]+@/, "https://");
     if (!helper) throw preflightFailure(`git has no credential helper for ${safeOrigin}`, "run: gh auth setup-git");
   }
   try {

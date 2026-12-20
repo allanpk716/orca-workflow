@@ -275,6 +275,22 @@ test("preflight accepts an https origin with embedded credentials", async () => 
   }
 });
 
+test("preflight fails when a username-only https origin has no credential helper", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "https://someuser@github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo);
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /git has no credential helper for https:\/\/github\.com\/example\/x\.git/);
+    assert.match(preflight.stderr, /fix: run: gh auth setup-git/);
+    assert.doesNotMatch(preflight.stderr, /someuser@/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
 test("preflight's gh auth fix includes git credential setup", async () => {
   const env = await checkoutEnvironment();
   try {

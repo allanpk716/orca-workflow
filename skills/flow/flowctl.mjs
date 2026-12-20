@@ -409,7 +409,10 @@ function flowState(flow, info = {}) {
       "pending_gate", { command: `/flow switch ${info.coordinatorHandle}` },
     );
     const humans = (info.humanTickets ?? []).filter((ticket) => String(ticket.state).toLowerCase() !== "closed");
-    const humanSteps = humans.map((ticket) => ({ text: `#${flow.id} 等人工票 #${ticket.number} → ${ticket.url ?? `#${ticket.number}`}，做完关票即可`, ...(ticket.url ? { link: ticket.url } : {}) }));
+    const humanSteps = humans.map((ticket) => ({
+      text: `#${flow.id} 等人工票 #${ticket.number} → ${ticket.url ?? `#${ticket.number}`}，做完关票即可`,
+      ...(ticket.url ? { link: ticket.url } : {}),
+    }));
     if (humanSteps.length > 0) return { status: "human_ticket", steps: humanSteps, description: humanSteps[0].text.replace(/^#\d+ /, "") };
     return { status: "active", description: "Coordinator 在线", steps: [] };
   }
@@ -474,27 +477,30 @@ async function mainCheckout(git = callGit) {
     .find((line) => line.startsWith("worktree "));
   return first ? first.slice("worktree ".length) : REPO_ROOT;
 }
-const watchTerminal = (terminalList) => (terminalList?.terminals ?? []).find((terminal) => terminal?.title === WATCH_TITLE);
-const liveWatchTerminal = (terminalList) => (terminalList?.terminals ?? []).find((terminal) => terminal?.title === WATCH_TITLE && terminal.verdict === "live");
+const watchTerminals = (terminalList) => (terminalList?.terminals ?? []).filter((terminal) => terminal?.title === WATCH_TITLE);
 
 export async function startWatch({ orca = callOrca, git = callGit } = {}) {
   const worktree = await mainCheckout(git);
-  const existing = liveWatchTerminal(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  const existing = watchTerminals(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"])).find((terminal) => terminal.verdict === "live");
   if (existing) {
     await switchTerminal(existing.handle, { orca });
     return ["已有 Watch 标签页", `已切换到标签页 ${existing.handle}`];
   }
   await orca("terminal", ["create", "--worktree", `path:${worktree}`, "--title", WATCH_TITLE,
-    "--command", `node ${JSON.stringify(path.join(SKILL_DIR, "flowctl.mjs"))} watch`, "--keep-open", "--json"]);
+    "--command", `exec node ${JSON.stringify(path.join(SKILL_DIR, "flowctl.mjs"))} watch`, "--keep-open", "--json"]);
   return ["已开启 Watch 标签页"];
 }
 
 export async function stopWatch({ orca = callOrca, git = callGit } = {}) {
   const worktree = await mainCheckout(git);
-  const terminal = watchTerminal(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
-  if (terminal === undefined) return ["没有 Watch 标签页"];
-  await orca("terminal", ["close", "--terminal", terminal.handle, "--tab", "--json"]);
-  return [`已关闭 Watch 标签页 ${terminal.handle}`];
+  const terminals = watchTerminals(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  if (terminals.length === 0) return ["没有 Watch 标签页"];
+  const lines = [];
+  for (const terminal of terminals) {
+    await orca("terminal", ["close", "--terminal", terminal.handle, "--tab", "--json"]);
+    lines.push(`已关闭 Watch 标签页 ${terminal.handle}`);
+  }
+  return lines;
 }
 
 export function unclaimedIssues(issues) {
@@ -1096,7 +1102,8 @@ async function humanTickets(flowId, gh = callGh) {
 }
 
 async function openIssues(gh = callGh) {
-  const query = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,states:OPEN,after:$after){pageInfo{hasNextPage endCursor}nodes{number title url labels(first:20){nodes{name}} parent{number}}}}}";
+  const query = `query($owner:String!,$name:String!,$after:String){
+    repository(owner:$owner,name:$name){issues(first:100,states:OPEN,after:$after){pageInfo{hasNextPage endCursor}nodes{number title url labels(first:20){nodes{name}} parent{number}}}}}`;
   let cursor = null, nodes = [];
   do {
     const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;

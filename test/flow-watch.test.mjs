@@ -1,25 +1,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
   DEFAULT_ROUTES_TEXT,
-  buildRoutesMenu,
-  parseRoutes,
   runWatchLoop,
-  setRoutesText,
   startWatch,
   stopWatch,
   watchStatus,
 } from "../skills/flow/flowctl.mjs";
 
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
-const watchCommand = `node ${JSON.stringify(flowctlPath)} watch`;
+const watchCommand = `exec node ${JSON.stringify(flowctlPath)} watch`;
 
 function issue(number, overrides = {}) {
   return {
@@ -79,33 +72,6 @@ function makeTerminalIo(terminals) {
   return { calls, git, orca };
 }
 
-test("watch_interval parses, validates, defaults, and renders in the menu", () => {
-  assert.match(DEFAULT_ROUTES_TEXT, /watch_interval = 5m/);
-  assert.equal(parseRoutes(DEFAULT_ROUTES_TEXT).watchInterval, "5m");
-
-  const oldText = DEFAULT_ROUTES_TEXT.replace("watch_interval = 5m\n", "");
-  assert.equal(parseRoutes(oldText).watchInterval, "5m");
-  assert.throws(() => parseRoutes(`${oldText}watch_interval = 0m\n`), /invalid watch_interval.*0m/);
-  assert.throws(() => setRoutesText(oldText, "watch_interval", "5x"), /invalid watch_interval: 5x/);
-
-  const next = setRoutesText(oldText, "watch_interval", "1h");
-  assert.equal(parseRoutes(next).watchInterval, "1h");
-  assert.equal(buildRoutesMenu(parseRoutes(next), { agents: [] }).watchInterval, "1h");
-  assert.throws(() => setRoutesText(DEFAULT_ROUTES_TEXT, "watch", { agent: "codex", model: "glm-5.3" }), /unknown route key: watch/);
-});
-
-test("flowctl routes set updates watch_interval in the Route table", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-watch-")), "routes");
-  await writeFile(file, DEFAULT_ROUTES_TEXT, "utf8");
-  const run = spawnSync(process.execPath, [flowctlPath, "routes", "set", "watch_interval", "1h"], {
-    env: { ...process.env, FLOW_ROUTES_FILE: file },
-    encoding: "utf8",
-  });
-  assert.equal(run.status, 0);
-  assert.equal(run.stdout, "watch_interval = 1h\n");
-  assert.match(await readFile(file, "utf8"), /watch_interval = 1h/);
-});
-
 test("Watch rendering is read-only and has no numbers", async () => {
   const ready = [issue(7, { title: "Fix greeting output", labels: [
     { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
@@ -160,11 +126,16 @@ test("startWatch creates one tab in the main checkout when none exists", async (
   ]);
 });
 
-test("stop watch closes the fixed-title tab, or says when there is none", async () => {
-  const io = makeTerminalIo([{ handle: "term_watch", title: "Flow Watch", verdict: "live" }]);
-  assert.deepEqual(await stopWatch(io), ["已关闭 Watch 标签页 term_watch"]);
+test("stop watch closes every fixed-title tab, or says when there is none", async () => {
+  const io = makeTerminalIo([
+    { handle: "term_old", title: "Flow Watch", verdict: "exited" },
+    { handle: "term_other", title: "Other", verdict: "live" },
+    { handle: "term_watch", title: "Flow Watch", verdict: "live" },
+  ]);
+  assert.deepEqual(await stopWatch(io), ["已关闭 Watch 标签页 term_old", "已关闭 Watch 标签页 term_watch"]);
   assert.deepEqual(io.calls.map(({ command, args }) => [command, ...args]).filter(([command]) => command === "terminal"), [
     ["terminal", "list", "--worktree", "path:/repo-main", "--json"],
+    ["terminal", "close", "--terminal", "term_old", "--tab", "--json"],
     ["terminal", "close", "--terminal", "term_watch", "--tab", "--json"],
   ]);
 

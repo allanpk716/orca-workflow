@@ -1736,9 +1736,9 @@ async function flowWorktree(flowId, git = callGit) {
   const entries = await worktreeEntries(git);
   const found = entries.find(([, name]) => name === branch);
   if (found !== undefined) return found[0];
-  const attached = new Set(entries.filter(([, name]) => name !== null).map(([path]) => path));
-  for (const [path, name] of entries)
-    if (name === null && !attached.has(path) && (await rebaseHeadName(path, git)) === branch) return path;
+  const attached = new Set(entries.filter(([, name]) => name !== null).map(([dir]) => dir));
+  for (const [dir, name] of entries)
+    if (name === null && !attached.has(dir) && (await rebaseHeadName(dir, git)) === branch) return dir;
   return null;
 }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -44,12 +44,18 @@ function makeIo({
 } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
+  let rebasePath = null;
   let headNameFile = null;
   if (rebase) {
-    headNameFile = join(mkdtempSync(join(tmpdir(), "flow-status-rebase-")), "head-name");
+    rebasePath = mkdtempSync(join(tmpdir(), "flow-status-rebase-"));
+    headNameFile = join(rebasePath, "head-name");
     writeFileSync(headNameFile, "refs/heads/flow-7\n");
   }
   return {
+    rebasePath,
+    cleanup: () => {
+      if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
+    },
     calls,
     orca: async (command, args) => {
       record("orca", command, args);
@@ -143,7 +149,12 @@ test("Coordinator is online only for a live terminal handle from this worktree",
 
 test("a worktree mid-rebase keeps its live Coordinator online", async () => {
   const io = makeIo({ rebase: true });
-  assert.deepEqual(await statusFlows([flowIssue()], io), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
+  try {
+    assert.deepEqual(await statusFlows([flowIssue()], io), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
+  } finally {
+    io.cleanup();
+  }
+  assert.equal(existsSync(io.rebasePath), false);
 });
 
 test("statusFlows derives its descriptions from Next steps", async () => {

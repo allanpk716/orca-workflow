@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,49 +18,55 @@ const terminals = json("orca-terminal-list-flow.json");
 test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "flow-rebase-")));
   const main = join(root, "main"), worktree = join(root, "flow-7");
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_EDITOR: "true" };
   const sh = (cwd, ...args) =>
-    execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe", env: { ...process.env, GIT_EDITOR: "true" } }).toString();
-  execFileSync("git", ["init", "-q", "-b", "main", main]);
-  sh(main, "config", "user.email", "t@t");
-  sh(main, "config", "user.name", "t");
-  writeFileSync(join(main, "f"), "base\n");
-  sh(main, "add", "f");
-  sh(main, "commit", "-qm", "base");
-  sh(main, "worktree", "add", "-q", "-b", "flow-7", worktree);
-  writeFileSync(join(worktree, "f"), "flow\n");
-  sh(worktree, "commit", "-qam", "flow change");
-  writeFileSync(join(main, "f"), "main\n");
-  sh(main, "commit", "-qam", "main change");
+    execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe", env }).toString();
   try {
-    sh(worktree, "rebase", "main");
-    assert.fail("rebase 应停在冲突上");
-  } catch {
-    /* 冲突让 rebase 停在 detached HEAD，这正是要复现的状态。 */
-  }
-  const porcelain = sh(main, "worktree", "list", "--porcelain");
-  const stanza = porcelain.slice(porcelain.indexOf(`worktree ${worktree}`));
-  assert.equal(stanza.includes("detached"), true);
-  assert.equal(stanza.includes("branch"), false);
+    execFileSync("git", ["init", "-q", "-b", "main", main], { stdio: "pipe", env });
+    sh(main, "config", "user.email", "t@t");
+    sh(main, "config", "user.name", "t");
+    writeFileSync(join(main, "f"), "base\n");
+    sh(main, "add", "f");
+    sh(main, "commit", "-qm", "base");
+    sh(main, "worktree", "add", "-q", "-b", "flow-7", worktree);
+    writeFileSync(join(worktree, "f"), "flow\n");
+    sh(worktree, "commit", "-qam", "flow change");
+    writeFileSync(join(main, "f"), "main\n");
+    sh(main, "commit", "-qam", "main change");
+    try {
+      sh(worktree, "rebase", "main");
+      assert.fail("rebase 应停在冲突上");
+    } catch {
+      /* 冲突让 rebase 停在 detached HEAD，这正是要复现的状态。 */
+    }
+    const porcelain = sh(main, "worktree", "list", "--porcelain");
+    const stanza = porcelain.slice(porcelain.indexOf(`worktree ${worktree}`));
+    assert.equal(stanza.includes("detached"), true);
+    assert.equal(stanza.includes("branch"), false);
 
-  const issue = {
-    number: 7, title: "T", url: "u",
-    labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }],
-  };
-  const io = {
-    git: async (args) => sh(main, ...args),
-    orca: async (command, args) => {
-      if (command === "orchestration" && args[0] === "run-list") return runList;
-      if (command === "orchestration" && args[0] === "run-show") return runShow;
-      if (command === "terminal" && args[0] === "list") return args[2] === `path:${worktree}` ? terminals : { terminals: [] };
-      return {};
-    },
-    gh: async (args) => {
-      if (args[0] === "issue" && args[1] === "view") return JSON.stringify(json("gh-issue-view-flow-stop.json"));
-      if (args[0] === "api") return JSON.stringify({ completed: 0, total: 0 });
-      return "[]";
-    },
-  };
-  const [line] = await statusFlows([issue], io);
-  assert.equal(line.includes("Coordinator 在线"), true);
-  assert.equal(line.includes("已中断"), false);
+    const issue = {
+      number: 7, title: "T", url: "u",
+      labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }],
+    };
+    const io = {
+      git: async (args) => sh(main, ...args),
+      orca: async (command, args) => {
+        if (command === "orchestration" && args[0] === "run-list") return runList;
+        if (command === "orchestration" && args[0] === "run-show") return runShow;
+        if (command === "terminal" && args[0] === "list") return args[2] === `path:${worktree}` ? terminals : { terminals: [] };
+        return {};
+      },
+      gh: async (args) => {
+        if (args[0] === "issue" && args[1] === "view") return JSON.stringify(json("gh-issue-view-flow-stop.json"));
+        if (args[0] === "api") return JSON.stringify({ completed: 0, total: 0 });
+        return "[]";
+      },
+    };
+    const [line] = await statusFlows([issue], io);
+    assert.equal(line.includes("Coordinator 在线"), true);
+    assert.equal(line.includes("已中断"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  assert.equal(existsSync(root), false);
 });

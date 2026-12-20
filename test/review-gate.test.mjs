@@ -62,7 +62,7 @@ test("第 1 轮修复任务 active/done/failed 的三种结果", () => {
   assert.deepEqual(invalid, {
     type: "dispatch", stage: "implement", findingsRound: 1, attempt: 2,
     route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
-    previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交",
+    previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交\nflow 分支上没有新提交",
   });
   assert.equal(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("failed", "quota exceeded")] })).type, "open_gate");
 });
@@ -94,7 +94,7 @@ test("第 2 轮审查任务 done 但没有 round=2 标记 → retry attempt 2", 
   assert.deepEqual(action, {
     type: "dispatch", stage: "review", round: 2, attempt: 2,
     route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review,
-    previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记",
+    previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记\n期望一行：<!-- flow:review round=2 findings=<K> tradeoff=<yes|no> -->",
   });
 });
 

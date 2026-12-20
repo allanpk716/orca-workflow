@@ -17,7 +17,8 @@ contains multiple statements, except short guards such as `if (...) return x;`,
 as a Finding (ADR 0007).
 
 Deliverable — post exactly one comment on the Flow issue with `gh issue
-comment`. The first line must be exactly:
+comment`. The first line must be exactly (copy it, replacing only `<K>` and
+`<yes|no>`):
 
 `<!-- flow:review round={{ROUND}} findings=<K> tradeoff=<yes|no> -->`
 

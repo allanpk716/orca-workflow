@@ -319,7 +319,8 @@ test("implement：任务 done 但缺少提交引用时按失败重派", () => {
   const action = decideNext(snapshot({ flow: { stage: "implement" }, tickets: [ticket(5)], tasks: [task("done")] }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "implement", ticket: 5, attempt: 2,
-    route: routes.routes.implement, previous: "票 #5 的实现 Worker 已结束，但 flow-7 上没有引用 #5 的提交",
+    route: routes.routes.implement,
+    previous: "票 #5 的实现 Worker 已结束，但 flow-7 上没有引用 #5 的提交\nflow 分支上没有新提交",
   });
 });
 

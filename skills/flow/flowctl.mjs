@@ -187,11 +187,14 @@ export const FLOW_LABELS = [
 export const WAIT_LIMIT_MS = 1_440_000;
 export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
-const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
+const DIAGNOSIS_MARKER_RE = /<!--\s*flow\s*:\s*diagnosis\s*-->/i;
+const DESIGN_DONE_MARKER_RE = /<!--\s*flow\s*:\s*design-done\s*-->/i;
 const CHANGE_REQUEST_MARKER = "<!-- flow:change-request -->";
 const DESIGN_SESSION_RE =
   /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume|change_request)\s*-->/g;
-const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/;
+const REVIEW_MARKER_RE =
+  /<!--\s*flow\s*:\s*review\s+round\s*=\s*(\d+)\s+findings\s*=\s*(\d+)\s+tradeoff\s*=\s*(yes|no)\s*-->/i;
+const FIX_ROUND_RE = /\breview-fix\s+round\s*=\s*(\d+)/gi;
 const REVIEW_SUMMARY_RE = /^- \[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
@@ -206,6 +209,8 @@ const PROGRESS_ROUTE_KEYS = {
   pr: "implement",
 };
 const option = (id, label) => ({ id, label });
+const hasMarkerLine = (text, pattern) =>
+  String(text ?? "").split(/\r?\n/).some((line) => pattern.test(line.trim()));
 export const MAX_AUTO_FIX_ROUNDS = 5,
   GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
 const failureOptions = (id, label) => [
@@ -254,7 +259,7 @@ export function flowFromIssue(id, issue) {
     stage: stage ? stage.slice("stage:".length) : null,
     title: issue?.title ?? "",
     url: issue?.url ?? null,
-    diagnosis: String(issue?.body ?? "").includes(DIAGNOSIS_MARKER),
+    diagnosis: hasMarkerLine(issue?.body, DIAGNOSIS_MARKER_RE),
     ...(baseBranch ? { baseBranch } : {}),
   };
 }
@@ -337,8 +342,11 @@ export function designState(comments) {
           : last,
       -1,
     );
-  const doneAt = markerAt(DESIGN_DONE_MARKER),
-    requestAt = markerAt(CHANGE_REQUEST_MARKER);
+  const doneAt = (comments ?? []).reduce(
+    (last, comment, index) => (hasMarkerLine(comment?.body, DESIGN_DONE_MARKER_RE) ? index : last),
+    -1,
+  );
+  const requestAt = markerAt(CHANGE_REQUEST_MARKER);
   return { designDone: doneAt > requestAt, changeRequested: requestAt > sessionAt, designSessions: sessions };
 }
 
@@ -676,7 +684,7 @@ export function parseReviewMarkers(comments) {
       const marker = {
         round: Number(match[1]),
         findings: Number(match[2]),
-        tradeoff: match[3] === "yes",
+        tradeoff: match[3].toLowerCase() === "yes",
         url: comment?.url ?? null,
         details,
       };
@@ -982,6 +990,14 @@ function reviewGateQuestion(reviews, latest) {
   return lines.join("\n");
 }
 
+function commitEvidence(snapshot) {
+  const rows = (snapshot.recentCommits ?? []).slice(0, 3).map(({ sha, subject }) => {
+    const chars = [...`${sha} ${subject}`];
+    return chars.length > 60 ? `${chars.slice(0, 60).join("")}…` : chars.join("");
+  });
+  return rows.length === 0 ? "flow 分支上没有新提交" : `flow 分支上最近的提交：\n${rows.join("\n")}`;
+}
+
 export function decideNext(snapshot) {
   const action = decideNextCore(snapshot);
   if (
@@ -1031,7 +1047,8 @@ function decideNextCore(snapshot) {
         routeKey: "implement",
         label: `票 #${ticket} 实现`,
         done: () => ((snapshot.commitRefs ?? []).includes(ticket) ? { type: "close_ticket", ticket } : null),
-        failure: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交`,
+        failure: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交` +
+          `\n${commitEvidence(snapshot)}`,
       });
     const tasksFor = (ticket) =>
       (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
@@ -1080,7 +1097,8 @@ function decideNextCore(snapshot) {
       routeKey: "diagnose",
       label: "诊断",
       done: () => (flow.diagnosis ? { type: "set_stage", stage: "implement" } : null),
-      failure: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记`,
+      failure: `诊断 Worker 已结束，但 Flow issue 正文里没有 ${DIAGNOSIS_MARKER} 标记` +
+        `\n期望一行：${DIAGNOSIS_MARKER}`,
     });
   }
   if (flow.stage === "implement") {
@@ -1089,7 +1107,8 @@ function decideNextCore(snapshot) {
       routeKey: "implement",
       label: "修复 Flow 实现",
       done: () => ((snapshot.commits ?? 0) > 0 ? { type: "set_stage", stage: "review" } : null),
-      failure: `实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${flow.id} 的提交`,
+      failure: `实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${flow.id} 的提交` +
+        `\n${commitEvidence(snapshot)}`,
     });
   }
   if (flow.stage === "review") {
@@ -1102,7 +1121,8 @@ function decideNextCore(snapshot) {
       routeKey: "review",
       label: `审查第 ${round} 轮`,
       done: () => null,
-      failure: `审查 Worker 已结束，但评论里没有 flow:review round=${round} 标记`,
+      failure: `审查 Worker 已结束，但评论里没有 flow:review round=${round} 标记` +
+        `\n期望一行：<!-- flow:review round=${round} findings=<K> tradeoff=<yes|no> -->`,
     });
     if (latest === null) return settleUnit(snapshot, roundTasks(1), reviewUnit(1));
     const round = latest.round;
@@ -1124,7 +1144,8 @@ function decideNextCore(snapshot) {
           (snapshot.fixRounds ?? []).includes(round)
             ? { type: "dispatch", stage: "review", round: round + 1, attempt: 1, route: snapshot.routes.routes.review }
             : null,
-        failure: `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交`,
+        failure: `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交` +
+          `\n${commitEvidence(snapshot)}`,
       });
     }
     const question = reviewGateQuestion(reviews, latest);
@@ -1584,6 +1605,7 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
     worktree === null ? null : orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
+  const workerCommits = parseWorkerCommits(log, flow.id);
   return {
     flow,
     tickets,
@@ -1591,9 +1613,7 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
     progress: parseProgress(issue.comments),
     awaitHumans: parseAwaitHumanMarkers(issue.comments),
     pendingGate: run === null ? null : pendingGateFrom(pendingGate),
-    commits: countFlowCommits(log, flowId),
-    commitRefs: logNumbers(log, /#(\d+)/g),
-    fixRounds: logNumbers(log, /review-fix round=(\d+)/gi),
+    ...workerCommits,
     pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state,
@@ -1616,10 +1636,35 @@ async function liveDesignSessions(flow, sessions, flowId, { orca = callOrca, git
 }
 
 async function flowLog(flowId, baseBranch, git = callGit) {
-  return git(["log", `origin/${baseBranch}..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
+  return git([
+    "log",
+    `origin/${baseBranch}..refs/heads/flow-${flowId}`,
+    "--format=%h%x1f%s%x1f%B%x00",
+  ]).catch((error) => {
     if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
     return "";
   });
+}
+
+function parseFlowLog(log) {
+  return String(log ?? "")
+    .split("\0")
+    .filter(Boolean)
+    .map((entry) => {
+      const [sha = "", subject = "", ...body] = entry.split("\x1f");
+      return { sha: sha.trim(), subject: subject.trim(), body: body.join("\x1f") };
+    });
+}
+
+export function parseWorkerCommits(log, flowId) {
+  const commits = parseFlowLog(log);
+  const bodies = commits.map(({ body }) => body).join("\0");
+  return {
+    commits: countFlowCommits(bodies, flowId),
+    commitRefs: logNumbers(bodies, /#(\d+)/g),
+    fixRounds: logNumbers(bodies, FIX_ROUND_RE),
+    recentCommits: commits.slice(0, 3).map(({ sha, subject }) => ({ sha, subject })),
+  };
 }
 
 async function ghGraphql(query, variables, gh = callGh) {

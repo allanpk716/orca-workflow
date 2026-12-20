@@ -451,6 +451,45 @@ test("renderWatch keeps a human-ticket order hint visible on narrow screens", ()
   assertWithinWidth(lines, 40);
 });
 
+test("renderWatch does not repeat a short human-ticket order hint in the label", () => {
+  const label = "#7 等人工票 #12：等 #8";
+  const hint = "先 /flow merge 8";
+  const lines = renderWatch(renderModel({
+    actions: [{
+      flowId: 7, tier: 1, status: "human_ticket", text: `${label} → ${hint} → https://example.test/issues/12`,
+      label: `${label} → ${hint}`, action: "https://example.test/issues/12", command: null,
+      link: "https://example.test/issues/12", index: 1, hint, active: true,
+    }],
+  }), { now: sampleNow, color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    `1. ${label}`,
+    `   ${hint}`,
+    "   → https://example.test/issues/12",
+  ]);
+  assertWithinWidth(lines, 40);
+});
+
+test("renderWatch keeps a ready Flow's completion wording whole at 40 columns", () => {
+  const lines = renderWatch(renderModel({
+    actions: [{
+      flowId: 60, tier: 3, status: "pr_open", text: "#60 已完成 · 只差合并 → /flow merge 60",
+      label: "#60 已完成 · 只差合并", action: "/flow merge 60", command: "/flow merge 60",
+      link: null, index: 1, progress: "stage:pr 票 3/3", active: false, hint: null,
+    }],
+  }), { now: sampleNow, color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    "1. #60 已完成 · 只差合并",
+    "   → /flow merge 60",
+  ]);
+  assertWithinWidth(lines, 40);
+});
+
 test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
   const ready = [issue(7, { title: "Fix greeting output", labels: [
     { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },

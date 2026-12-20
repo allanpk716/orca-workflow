@@ -168,7 +168,7 @@ test("statusFlows derives its descriptions from Next steps", async () => {
     return io.orca(command, args);
   };
   assert.deepEqual(await statusFlows([flowIssue()], gateIo), [
-    "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
 
   const humanIo = makeIo(), humanIssue = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
@@ -320,7 +320,7 @@ test("stop without an ID handles zero, one, and many active Flows", async () => 
   };
   const lines = await stopFlows(null, many);
   assert.deepEqual(lines, [
-    "#7  fix  Fix greeting output  stage:implement  票 -  待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "#7  fix  Fix greeting output  stage:implement  票 -  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
     "#8  fix  Second Flow  stage:implement  票 -  已中断 → /flow resume 8",
     "有多个进行中的 Flow，请用 /flow stop <ID> 指定",
   ]);

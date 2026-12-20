@@ -130,7 +130,7 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(active, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
   }).steps, [
-    { text: "#7 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
+    { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
   assert.deepEqual(flowState(active, { pendingGate: { question: "合并前确认" } }).steps, [
     { text: "#7 已中断 → /flow resume 7", command: "/flow resume 7" },
@@ -158,7 +158,7 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(design, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
   }).steps, [
-    { text: "#7 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
+    { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
 
   assert.deepEqual(flowState(flow, { pr: { state: "CLOSED" } }).steps, [
@@ -230,6 +230,17 @@ test("Gate next-step line summarizes the event and recommendation", () => {
     text: "#7 待决 Gate：已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings；建议选：再修一轮（还有重要问题） → 到 Coordinator 标签页回答（/flow switch term_coord）",
     command: "/flow switch term_coord",
   }]);
+});
+
+test("flowState omits advice for an ordinary Gate without a recommendation", () => {
+  const active = { ...flow, status: "active", stage: "implement" };
+  assert.deepEqual(flowState(active, {
+    coordinatorOnline: true,
+    coordinatorHandle: "term_coord",
+    pendingGate: { question: "需要你确认发布范围" },
+  }).steps, [
+    { text: "#7 待决 Gate：需要你确认发布范围 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
+  ]);
 });
 
 test("unclaimedIssues excludes Flow and child issues, marks triage, and caps at ten", () => {
@@ -759,7 +770,7 @@ test("collectStatus finds pending Gates outside the current Run", async () => {
   const io = makeStatusIo({ active: [activeFlow], gates: { run_7: [{ id: "gate_1", question: "合并前确认" }] } });
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
   assert.equal(io.calls.some((call) => call.tool === "orca" && call.args.includes("run-current")), false);
   assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_7"]);

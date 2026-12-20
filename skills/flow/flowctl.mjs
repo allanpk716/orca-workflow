@@ -923,7 +923,7 @@ const taskUnit = (task) =>
         : "整个 Flow";
 const outputAge = (task, now) =>
   typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
-const summarizeQuestion = (question, { fallbackAdvice = true } = {}) => {
+const summarizeQuestion = (question) => {
   const lines = String(question ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const failure = /第 \d+ 次失败(?:（([^）]+)）)?：(.+)/.exec(lines[0] ?? "");
   const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
@@ -932,7 +932,7 @@ const summarizeQuestion = (question, { fallbackAdvice = true } = {}) => {
       ? "Worker 跑完了，但分支上没有新提交" : "Worker 跑完了，但没找到符合要求的提交");
   const fallback = failure
     ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次")
-    : fallbackAdvice ? "查看选项后决定" : null;
+    : null;
   const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ?? fallback;
   const clip = (value, limit) => {
     const characters = [...String(value)];
@@ -970,9 +970,7 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
     if (snapshot.pendingGate?.createdAt !== null && snapshot.pendingGate?.createdAt !== undefined) {
       const gate = snapshot.pendingGate;
       lines.push(
-        `等待你：Gate——${summarizeQuestion(gate.question, {
-          fallbackAdvice: flow.stage === "review" || (snapshot.reviews ?? []).length > 0,
-        })}（已等 ${formatWaitElapsed(
+        `等待你：Gate——${summarizeQuestion(gate.question)}（已等 ${formatWaitElapsed(
           snapshot.now - gate.createdAt,
         )}）`,
       );
@@ -2382,12 +2380,16 @@ function actionColor(action) {
 function actionLines(item, width, color) {
   const code = actionColor(item);
   const numbered = numberedLabel(item);
-  const label = item.active === false && item.progress !== undefined
-    ? numbered.replace(/^(\d+\. #\d+) /, `$1 ${item.progress} · `)
+  const hintText = item.hint === null || item.hint === undefined ? null : String(item.hint);
+  const labelWithoutHint = hintText === null ? numbered : numbered.endsWith(` → ${hintText}`)
+    ? numbered.slice(0, numbered.length - hintText.length - 3)
     : numbered;
+  const label = item.active === false && item.progress !== undefined && item.status !== "pr_open"
+    ? labelWithoutHint.replace(/^(\d+\. #\d+) /, `$1 ${item.progress} · `)
+    : labelWithoutHint;
   const lines = [paint(truncateDisplay(label, width), code, color)];
-  if (item.hint !== null && item.hint !== undefined) {
-    lines.push(paint(truncateDisplay(`   ${item.hint}`, width), code, color));
+  if (hintText !== null) {
+    lines.push(paint(truncateDisplay(`   ${hintText}`, width), code, color));
   }
   const target = item.command ?? item.link ?? item.action ?? null;
   if (target !== null) {

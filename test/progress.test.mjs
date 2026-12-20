@@ -132,7 +132,7 @@ test("progressReport：待决 Gate 等待行按创建时间显示时长", () => 
     reviews: [{ round: 2, findings: 3, tradeoff: false }],
     pendingGate: { id: "gate_1", question: "审查第 2 轮后仍有 3 条 findings", createdAt: now - 8 * 60 * 60_000 },
   }));
-  assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings；建议选：查看选项后决定（已等 8h）/);
+  assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings（已等 8h）/);
 });
 
 test("progressReport：Gate 等待行写明发生了什么和建议选哪个", () => {

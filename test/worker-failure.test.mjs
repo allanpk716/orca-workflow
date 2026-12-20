@@ -238,6 +238,23 @@ test("resolve_gate：人工票通知集合变化时不误判待决 Gate 过时",
   assert.equal(plan.gate.gateId, "gate_9");
 });
 
+test("next：有效 Gate 期间人工票集合变化时先 notify_human，不判过时", () => {
+  const state = snapshot({
+    tickets: [ticket(61), ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    tasks: [task({ ticket: 61, attempt: 2 })],
+    awaitHumans: [{ tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 }],
+    pendingGate: { id: "gate_9", createdAt: now - 2 * 60 * 60_000 },
+  });
+
+  const action = decideNext(state);
+  assert.notEqual(action.type, "resolve_gate");
+  assert.notEqual(action.choice, "stale");
+  assert.deepEqual(action, { type: "notify_human", tickets: [65], blocked: [] });
+
+  state.awaitHumans.push({ tickets: [65], createdAt: now - 60 * 60_000 });
+  assert.equal(decideNext(state).type, "await_gate");
+});
+
 test("next：过时 Gate 先 resolve，进度不再显示等待 Gate", () => {
   const state = snapshot({
     tickets: [ticket(61, { state: "closed" }), ticket(62)],

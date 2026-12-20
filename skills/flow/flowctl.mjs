@@ -572,9 +572,15 @@ const staleGatePlan = (snapshot) => ({
   say: "Gate 已过时（情况已变化），已继续",
 });
 
+function gateDecision(snapshot) {
+  const readyHumans = readyTickets(snapshot.tickets ?? []).filter((entry) => entry.human);
+  return decideNextCore({ ...snapshot, awaitHumans: [{ tickets: readyHumans.map((entry) => entry.number) }] });
+}
+
 export function decideNext(snapshot) {
   const action = decideNextCore(snapshot);
-  if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined && action.type !== "await_gate") {
+  if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined && action.type !== "await_gate" &&
+      gateDecision(snapshot).type !== "await_gate") {
     return { type: "resolve_gate", choice: "stale", ...staleGatePlan(snapshot) };
   }
   return action;
@@ -686,11 +692,7 @@ function decideNextCore(snapshot) {
 }
 
 export function resolveGatePlan(snapshot, choice) {
-  const readyHumans = readyTickets(snapshot.tickets ?? []).filter((entry) => entry.human);
-  const gate = decideNext({
-    ...snapshot,
-    awaitHumans: [{ tickets: readyHumans.map((entry) => entry.number) }],
-  });
+  const gate = gateDecision(snapshot);
   if (gate.type !== "await_gate") {
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) {
       return staleGatePlan(snapshot);

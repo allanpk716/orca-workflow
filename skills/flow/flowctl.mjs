@@ -1076,6 +1076,54 @@ export async function statusFlows(issues, { orca = callOrca, gh = callGh, git = 
   return lines;
 }
 
+function ciRefusal(flowId, pr) {
+  for (const check of pr?.statusCheckRollup ?? []) {
+    const conclusion = String(check?.conclusion ?? "").toUpperCase();
+    const state = String(check?.state ?? "").toUpperCase();
+    const url = check?.detailsUrl ?? check?.targetUrl ?? pr.url;
+    if (["FAILURE", "ERROR", "ACTION_REQUIRED", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE"].includes(conclusion) ||
+      ["FAILURE", "ERROR"].includes(state)) return `CI 失败；下一步：查看 ${url}`;
+    if (!["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion) && state !== "SUCCESS") {
+      return `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${url}`;
+    }
+  }
+  return null;
+}
+
+export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
+  const issue = await viewIssue(flowId, gh);
+  const flow = flowFromIssue(flowId, issue);
+  if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
+  if (flow.status === "active") throw new Error(`Flow #${flowId} 仍在运行，不能合并；下一步：等它到 flow:ready 后用 /flow merge ${flowId}`);
+  if (flow.status !== "ready") throw new Error(`Flow #${flowId} 是 ${flow.status ?? "未知状态"}，不能合并`);
+  const listed = await flowPullRequest(flowId, gh);
+  if (listed === null) throw new Error(`Flow #${flowId} 未找到 PR，不能合并`);
+  const pr = JSON.parse(await gh(["pr", "view", String(listed.number), "--json", "number,url,state,isDraft,mergeable,statusCheckRollup"]));
+  const state = String(pr?.state ?? "").toUpperCase();
+  if (state !== "OPEN") {
+    const message = state === "MERGED" ? `PR #${pr.number} 已合并；下一步：运行 /flow 完成清理：${pr.url}` :
+      state === "CLOSED" ? `PR #${pr.number} 已关闭未合并；下一步：/flow resume ${flowId}：${pr.url}` :
+      `PR #${pr?.number ?? listed.number} 不是 OPEN（${state || "未知"}）；下一步：查看 ${pr?.url ?? listed.url}`;
+    throw new Error(message);
+  }
+  if (pr?.isDraft === true) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
+  const ci = ciRefusal(flowId, pr);
+  if (ci !== null) throw new Error(ci);
+  const mergeable = String(pr?.mergeable ?? "");
+  if (mergeable !== "MERGEABLE") {
+    throw new Error(mergeable === "CONFLICTING"
+      ? `PR #${pr.number} 有冲突；下一步：先解决冲突，再 /flow merge ${flowId}：${pr.url}`
+      : `PR #${pr.number} mergeable=${mergeable || "未知"}；下一步：稍后重试 /flow merge ${flowId}：${pr.url}`);
+  }
+  await gh(["pr", "merge", String(pr.number), "--squash"]);
+  const [tickets, worktree] = await Promise.all([ticketSummary(flowId, gh), flowWorktree(flowId, git)]);
+  const cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
+  return [
+    ...((pr?.statusCheckRollup ?? []).length === 0 ? [`PR #${pr.number} 无 CI，已通过前置检查`] : []),
+    flowStatusLine(flow, { tickets, pr: { ...pr, state: "MERGED" }, cleanup }),
+  ];
+}
+
 export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit } = {}) {
   const [active, ready] = await Promise.all(["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)));
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()]
@@ -1399,6 +1447,11 @@ function flowIdArgument(value) {
 
 async function printLines(lines) { for (const line of await lines) console.log(line); }
 
+async function runMerge(args = []) {
+  if (args.length !== 1) throw new Error("usage: flowctl merge <ID>");
+  return printLines(mergeFlow(flowIdArgument(args[0])));
+}
+
 async function runExec(flowId, actionJson) {
   try {
     const action = JSON.parse(actionJson ?? "");
@@ -1712,6 +1765,7 @@ async function runCli() {
     next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
     status: () => printLines(collectStatus()),
     stop: () => printLines(stopFlows(first === undefined ? null : flowIdArgument(first))),
+    merge: () => runMerge(first === undefined ? rest : [first, ...rest]),
     resume: () => printLines(resumeFlow(flowIdArgument(first))),
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),

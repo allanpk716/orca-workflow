@@ -6,7 +6,8 @@ description: Start and manage an orca workflow from any agent session.
 # flow
 
 Only `/flow`, `/flow routes`, `/flow version`, `/flow <description>`,
-`/flow #<issue>`, `/flow fix`, `/flow resume`, and `/flow stop` are implemented.
+`/flow #<issue>`, `/flow fix`, `/flow merge`, `/flow resume`, and `/flow stop`
+are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -58,6 +59,10 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs stop [ID]`.
   - Relay its output verbatim. If it lists multiple Flows, ask the user for a
     Flow ID, then run `stop <ID>` and relay that output.
+- `/flow merge <ID>`: preflight-check, squash-merge, and clean up a ready Flow.
+  - Run `node <this skill directory>/flowctl.mjs merge <ID>`.
+  - Relay its output verbatim, then end this conversation turn. Do not ask for
+    confirmation; entering the command is the confirmation.
 
 Always call `flowctl.mjs` by its path relative to this skill directory. It is
 never installed into `PATH`.

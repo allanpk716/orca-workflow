@@ -143,6 +143,8 @@ hook runs the L0 tests and budget check.
 - `/flow`: list Flows.
 - `/flow version`: show the installed version.
 - `/flow routes`: show the numbered Route menu.
+- `/flow merge <ID>`: check a ready Flow's PR, squash-merge it, and run the
+  existing cleanup.
 - `/flow resume <ID>`: resume a Flow.
 - `/flow stop <ID>`: stop a Flow.
 
@@ -177,7 +179,7 @@ limited to README, GLOSSARY, ADRs, and each skill's `SKILL.md`.
 ## Not doing
 
 - 按依赖并行实现、每票子 worktree、票分支合回与冲突 Worker（M2，ADR 0004）。
-- `/flow merge` 合并队列、合并前同步 main、squash 合并。
+- `/flow merge` 合并队列、合并前同步 main。
 - 自动合并到 main、无人值守落地、自动拍板。
 - 原生 Windows（PowerShell/cmd）；Claude harness 跑 GLM 的组合（claude-glm、claude-flash）。
 - 按仓库覆盖 Route；Route 到期、迁移、已验证目录。

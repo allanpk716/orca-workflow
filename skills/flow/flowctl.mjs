@@ -155,6 +155,8 @@ const CHANGE_REQUEST_MARKER = "<!-- flow:change-request -->";
 const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume|change_request)\s*-->/g;
 const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
+const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
+const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+))?$/;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
 const PROGRESS_STAGE_RE = /^(\w+)@(\d+)@(\S+)$/;
 const PROGRESS_ROUTE_KEYS = { design: "design", diagnose: "diagnose", implement: "implement", review: "review", pr: "implement" };
@@ -265,9 +267,9 @@ export function flowTasks(flowId, taskResult) {
   const prefix = `flow-${flowId} `;
   return (taskResult?.tasks ?? [])
     .map((task) => ({ task, title: task.task_title ?? task.title ?? "" }))
-    .filter(({ title }) => title.startsWith(prefix))
+    .filter(({ title }) => title.startsWith(prefix) && TASK_TITLE_RE.test(title))
     .map(({ task, title }) => {
-      const match = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+))?$/.exec(title);
+      const match = TASK_TITLE_RE.exec(title);
       const key = match?.[3] === "findings" ? "findingsRound" : match?.[3];
       return {
         id: task.id,
@@ -333,6 +335,15 @@ function blockedByHumans(tickets, humans) {
     }
   }
   return [...blocked].sort((left, right) => left - right);
+}
+
+function readyTickets(tickets) {
+  const byId = new Map((tickets ?? []).map((entry) => [entry.number, entry]));
+  return (tickets ?? []).filter((entry) => entry.state === "open" && !entry.skipped &&
+    (entry.blockedBy ?? []).every((number) => {
+      const blocker = byId.get(number);
+      return blocker === undefined || blocker.state === "closed" || blocker.skipped;
+    }));
 }
 
 export function candidateRunIds(flowId, runList) {
@@ -406,6 +417,19 @@ export function renderReviewMarker({ round, findings, tradeoff }) {
   return `<!-- flow:review round=${round} findings=${findings} tradeoff=${tradeoff ? "yes" : "no"} -->`;
 }
 
+export function renderAwaitHumanComment({ tickets, blockedBy }) {
+  const rows = (tickets ?? []).map((number) => {
+    const blocked = (blockedBy?.[number] ?? []).map((entry) => `#${entry}`).join("、");
+    return `- #${number}（${blocked ? `挡住 ${blocked}` : "不挡其他票"}）`;
+  });
+  return [
+    `<!-- flow:await-human tickets=${(tickets ?? []).join(",")} -->`,
+    "等待你完成人工票：",
+    ...rows,
+    "关票后在 Coordinator 标签页随便说一句可以立即继续。",
+  ].join("\n");
+}
+
 export function parseReviewMarkers(comments) {
   return (comments ?? []).flatMap((comment) => [...String(comment?.body ?? "").matchAll(REVIEW_MARKER_RE)]
     .map((match) => ({ round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null })));
@@ -414,6 +438,23 @@ export function parseReviewMarkers(comments) {
 export function parseGateMarkers(comments) {
   return (comments ?? []).flatMap((comment) => [...String(comment?.body ?? "").matchAll(GATE_MARKER_RE)]
     .map((match) => ({ round: Number(match[1]), ...(match[2] ? { choice: match[2] } : {}), url: comment?.url ?? null })));
+}
+
+function timestamp(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const text = String(value ?? "");
+  const parsed = Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(text) ? text : `${text.replace(" ", "T")}Z`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function parseAwaitHumanMarkers(comments) {
+  return (comments ?? []).flatMap((comment) => {
+    const match = AWAIT_HUMAN_MARKER_RE.exec(String(comment?.body ?? "").split("\n")[0].trim());
+    if (!match) return [];
+    return [{
+      tickets: match[1].split(",").map(Number), createdAt: timestamp(comment?.createdAt), url: comment?.url ?? null,
+    }];
+  });
 }
 
 export function parseProgress(comments) {
@@ -435,12 +476,21 @@ function formatElapsed(ms) {
   if (minutes < 60) return minutes === 0 ? "<1m" : `${minutes}m`;
   return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, "0")}m`;
 }
+const formatWaitElapsed = (ms) => {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  return minutes < 60 ? formatElapsed(ms) : `${Math.floor(minutes / 60)}h`;
+};
 
 const ticketState = (ticket, tasks) => ticket.state === "closed" ? "已完成" : ticket.skipped ? "已放下" :
-  (tasks ?? []).some((task) => task.status === "active" && task.ticket === ticket.number) ? "进行中" : "待做";
+  ticket.human ? "待你完成" : (tasks ?? []).some((task) => task.status === "active" && task.ticket === ticket.number) ? "进行中" : "待做";
 const taskUnit = (task) => task.ticket != null ? `票 #${task.ticket}` : task.findingsRound != null ? `第 ${task.findingsRound} 轮修复` :
   task.round != null ? `第 ${task.round} 轮` : "整个 Flow";
 const outputAge = (task, now) => typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
+const summarizeQuestion = (question) => {
+  const text = String(question ?? "").replace(/\r?\n/g, " ");
+  const characters = [...text];
+  return characters.length > 80 ? `${characters.slice(0, 80).join("")}…` : text;
+};
 
 export function progressReport(snapshot, previous = null, { done = false } = {}) {
   const flow = snapshot.flow ?? {};
@@ -457,6 +507,15 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
     if (state.stages[0] !== undefined) lines.push(`Flow 已运行 ${formatElapsed(snapshot.now - state.stages[0].at)}`);
     const tickets = (snapshot.tickets ?? []).map((ticket) => `#${ticket.number} ${ticketState(ticket, snapshot.tasks)}`).join("、");
     if (flow.kind === "feature") lines.push(`票状态：${tickets || "无"}`);
+    if (snapshot.pendingGate?.createdAt !== null && snapshot.pendingGate?.createdAt !== undefined) {
+      lines.push(`等待你：Gate——${summarizeQuestion(snapshot.pendingGate.question)}（已等 ${formatWaitElapsed(snapshot.now - snapshot.pendingGate.createdAt)}）`);
+    }
+    for (const human of readyTickets(snapshot.tickets ?? []).filter((entry) => entry.human)) {
+      const marker = (snapshot.awaitHumans ?? []).filter((entry) => entry.tickets.includes(human.number)).at(-1);
+      if (marker?.createdAt === null || marker?.createdAt === undefined) continue;
+      const blocked = blockedByHumans(snapshot.tickets ?? [], [human]).map((number) => `#${number}`).join("、");
+      lines.push(`等待你：完成人工票 #${human.number}（挡住 ${blocked || "无"}）（已等 ${formatWaitElapsed(snapshot.now - marker.createdAt)}）`);
+    }
     const active = (snapshot.tasks ?? []).filter((task) => task.status === "active");
     lines.push(active.length > 0 ? "Worker：" : "Worker：无");
     for (const task of active) {
@@ -535,21 +594,26 @@ export function decideNext(snapshot) {
       done: () => (snapshot.commitRefs ?? []).includes(ticket) ? { type: "close_ticket", ticket } : null, failure: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交`,
     });
     const tasksFor = (ticket) => (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
-    const active = (snapshot.tasks ?? []).find((task) => task.status === "active" && task.stage === "implement" && task.ticket != null);
-    if (active !== undefined) return settle(active.ticket, tasksFor(active.ticket));
-    const ready = (entry) => entry.state === "open" && !entry.skipped && (entry.blockedBy ?? []).every((number) => {
-      const blocker = byId.get(number);
-      return blocker === undefined || blocker.state === "closed" || blocker.skipped;
-    });
     const remaining = tickets.filter((entry) => entry.state === "open" && !entry.skipped);
     if (remaining.length === 0) return { type: "set_stage", stage: "review" };
-    const candidates = order.map((number) => byId.get(number)).filter((entry) => ready(entry) && !entry.human);
+    const ready = readyTickets(tickets);
+    const readyHumans = ready.filter((entry) => entry.human);
+    const latest = (snapshot.awaitHumans ?? []).at(-1);
+    const known = latest?.tickets ?? [];
+    const changed = readyHumans.length !== known.length || readyHumans.some(({ number }) => !known.includes(number));
+    if (readyHumans.length > 0 && changed) {
+      return { type: "notify_human", tickets: readyHumans.map((entry) => entry.number), blocked: blockedByHumans(tickets, readyHumans) };
+    }
+    const active = (snapshot.tasks ?? []).find((task) => task.status === "active" && task.stage === "implement" && task.ticket != null);
+    if (active !== undefined) return settle(active.ticket, tasksFor(active.ticket));
+    const readyNumbers = new Set(ready.map((entry) => entry.number));
+    const candidates = order.map((number) => byId.get(number)).filter((entry) => readyNumbers.has(entry.number) && !entry.human);
     const choice = candidates.find((entry) => tasksFor(entry.number).length > 0) ?? candidates[0];
     if (choice === undefined) {
       const humans = remaining.filter((entry) => entry.human);
       if (humans.length === 0) return { type: "escalate", message: `Flow #${flow.id} 没有可派的票，也没有等待的人工票` };
-      const readyHumans = humans.filter(ready);
-      return { type: "await_human", tickets: readyHumans.map((entry) => entry.number), blocked: blockedByHumans(tickets, readyHumans) };
+      const awaitingHumans = humans.filter((entry) => readyNumbers.has(entry.number));
+      return { type: "await_human", tickets: awaitingHumans.map((entry) => entry.number), blocked: blockedByHumans(tickets, awaitingHumans) };
     }
     return settle(choice.number, tasksFor(choice.number));
   }
@@ -870,7 +934,7 @@ async function collectSnapshot(flowId) {
   const run = current?.runId ? { id: current.runId } : null;
   const worktree = await flowWorktree(flowId);
   const [pendingGate, taskResult, workerList, terminalList] = await Promise.all([
-    run === null ? null : callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--json"]),
+    run === null ? null : callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--full", "--json"]),
     run === null ? null : callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]),
     run === null ? null : callOrca("orchestration", ["worker-list", "--run", run.id, "--json"]),
     worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
@@ -878,7 +942,9 @@ async function collectSnapshot(flowId) {
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
   const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
   return {
-    flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments), pendingGate: run === null ? null : gate?.id ? { id: gate.id } : null,
+    flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments),
+    awaitHumans: parseAwaitHumanMarkers(issue.comments),
+    pendingGate: run === null ? null : gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null,
     commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, baseBranch, now: Date.now(),
@@ -1214,6 +1280,17 @@ async function execResolveGate(flowId, action) {
   return { choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
 }
 
+async function execNotifyHuman(flowId, action) {
+  const snapshot = await collectSnapshot(flowId);
+  const tickets = snapshot.tickets ?? [];
+  const blockedBy = Object.fromEntries((action.tickets ?? []).map((number) => [
+    number, blockedByHumans(tickets, [{ number }]),
+  ]));
+  const body = renderAwaitHumanComment({ tickets: action.tickets, blockedBy });
+  await callGh(["issue", "comment", String(flowId), "--body", body]);
+  return { tickets: action.tickets, say: `已在 Flow #${flowId} 提醒你完成人工票` };
+}
+
 async function execSetStage(flowId, stage) {
   const issue = await viewIssue(flowId);
   const remove = (issue.labels ?? [])
@@ -1270,6 +1347,7 @@ async function executeAction(flowId, action) {
   if (action?.type === "stop_worker") return execStopWorker(flowId, action);
   if (action?.type === "open_gate") return execOpenGate(flowId, action);
   if (action?.type === "resolve_gate") return execResolveGate(flowId, action);
+  if (action?.type === "notify_human") return execNotifyHuman(flowId, action);
   if (action?.type === "launch_design") return execLaunchDesign(flowId, action);
   if (action?.type === "close_ticket") return execCloseTicket(flowId, action);
   if (action?.type === "set_stage") return execSetStage(flowId, action.stage);

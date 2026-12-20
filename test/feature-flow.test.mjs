@@ -7,7 +7,9 @@ import {
   decideNext,
   designState,
   flowTasks,
+  parseAwaitHumanMarkers,
   parseRoutes,
+  renderAwaitHumanComment,
   renderDispatchSpec,
   ticketOrder,
   ticketsFromGraphql,
@@ -25,6 +27,7 @@ function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "feature", status: "active", stage: "design", ...flow },
     tickets: [], commitRefs: [], fixRounds: [], gateChoices: [], pendingGate: null,
+    awaitHumans: [],
     designDone: false, changeRequested: false, designSessions: [],
     reviews: [], commits: 0, pr: null, lastEvent: null, routes,
     run: { id: "run_1" }, tasks: [], ...overrides,
@@ -201,8 +204,11 @@ test("implement：人工票不派 Worker、不堵无关票，无票可派时 awa
       state.tickets.find((ticket) => ticket.number === action.ticket).state = "closed";
     } else if (action.type === "await_human") {
       state.tickets.find((ticket) => ticket.number === action.tickets[0]).state = "closed";
+    } else if (action.type === "notify_human") {
+      state.awaitHumans = [{ tickets: action.tickets, createdAt: 1_700_000_000_000 }];
     } else break;
   }
+  assert.deepEqual(actions[0], { type: "notify_human", tickets: [60], blocked: [63, 64] });
   assert.deepEqual(actions.filter((action) => action.type === "dispatch").map((action) => action.ticket), [59, 61, 62, 63, 64]);
   assert.equal(actions.some((action) => action.type === "dispatch" && state.tickets.find((ticket) => ticket.number === action.ticket)?.human), false);
   const awaiting = actions.findIndex((action) => action.type === "await_human");
@@ -210,6 +216,46 @@ test("implement：人工票不派 Worker、不堵无关票，无票可派时 awa
   assert.ok(awaiting > actions.findIndex((action) => action.type === "dispatch" && action.ticket === 62));
   assert.ok(awaiting < actions.findIndex((action) => action.type === "dispatch" && action.ticket === 63));
   assert.deepEqual(actions.at(-1), { type: "set_stage", stage: "review" });
+});
+
+test("implement：就绪人工票集合变化时再次 notify_human", () => {
+  const tickets = [
+    ticket(59, { state: "closed" }),
+    ticket(60, { human: true }),
+    ticket(65, { human: true, blockedBy: [59] }),
+  ];
+  const state = { flow: { stage: "implement" }, tickets, awaitHumans: [{ tickets: [60], createdAt: 1 }] };
+  assert.deepEqual(decideNext(snapshot(state)), {
+    type: "notify_human", tickets: [60, 65], blocked: [],
+  });
+  state.awaitHumans.push({ tickets: [60, 65], createdAt: 2 });
+  assert.deepEqual(decideNext(snapshot(state)), {
+    type: "await_human", tickets: [60, 65], blocked: [],
+  });
+});
+
+test("await-human 标记按评论解析并保留创建时间", () => {
+  assert.deepEqual(parseAwaitHumanMarkers([
+    { body: "<!-- flow:await-human tickets=60 -->\n请完成 #60", createdAt: "2026-12-20T00:00:00Z", url: "https://example.test/c/1" },
+    { body: "<!-- flow:await-human tickets=60,65 -->\n请完成 #60 和 #65", createdAt: "2026-12-20T01:00:00Z", url: "https://example.test/c/2" },
+    { body: "普通评论", createdAt: "2026-12-20T02:00:00Z" },
+  ]), [
+    { tickets: [60], createdAt: Date.parse("2026-12-20T00:00:00Z"), url: "https://example.test/c/1" },
+    { tickets: [60, 65], createdAt: Date.parse("2026-12-20T01:00:00Z"), url: "https://example.test/c/2" },
+  ]);
+});
+
+test("renderAwaitHumanComment：标记列出每张人工票和它挡住的票", () => {
+  assert.equal(renderAwaitHumanComment({
+    tickets: [60, 65],
+    blockedBy: { 60: [63, 64], 65: [] },
+  }), [
+    "<!-- flow:await-human tickets=60,65 -->",
+    "等待你完成人工票：",
+    "- #60（挡住 #63、#64）",
+    "- #65（不挡其他票）",
+    "关票后在 Coordinator 标签页随便说一句可以立即继续。",
+  ].join("\n"));
 });
 
 test("implement：当前票有 active 任务时 wait", () => {

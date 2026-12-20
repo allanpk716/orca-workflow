@@ -103,11 +103,20 @@ test("real Orca keeps the snapshot query and inbox message fields", async () => 
     assert.ok(current.runId.length > 0);
   }
 
-  const runs = await callOrca("orchestration", ["run-list", "--json", "--limit", "10"]);
+  const runs = await callOrca("orchestration", ["run-list", "--json", "--limit", "100"]);
   assert.ok(runs.runs.length > 0);
-  const gates = await callOrca("orchestration", ["gate-list", "--run", runs.runs[0].id, "--status", "pending", "--json"]);
-  assert.ok(Array.isArray(gates.gates));
-  for (const gate of gates.gates) assert.equal(typeof gate.id, "string");
+  let gateRow = null;
+  for (const run of runs.runs) {
+    const gates = await callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--full", "--json"]);
+    assert.ok(Array.isArray(gates.gates));
+    if (gates.gates.length > 0) {
+      gateRow = gates.gates[0];
+      break;
+    }
+  }
+  assert.ok(gateRow, "no pending gate found");
+  assert.equal(typeof gateRow.id, "string");
+  assert.equal(typeof gateRow.created_at, "string");
 
   // check --all 是 flowctl check --wait 的只读同类查询：不标记已读。
   const terminals = await callOrca("terminal", ["list", "--worktree", `path:${process.cwd()}`, "--json"]);

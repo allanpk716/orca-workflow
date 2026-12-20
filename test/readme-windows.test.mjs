@@ -50,3 +50,29 @@ test("README's WSL table keeps the field-acceptance prerequisites", async () => 
     assert.ok(wslSection.includes(text), `WSL section must keep: ${text}`);
   }
 });
+
+test("README's WSL section covers codex invocation, config placement, fresh WSL, and GLM setup", async () => {
+  const readme = await readFile("README.md");
+  const wslSection = readme.match(/### Windows \(WSL2\)\n\n([\s\S]*?)\n### Uninstall/)?.[1];
+  assert.ok(wslSection, "README must have a Windows (WSL2) install section");
+
+  for (const text of [
+    "$flow",
+    "wsl --install -d Ubuntu-24.04",
+    "first `[table]`",
+    "model_provider",
+    "model_catalog_json",
+    "base_url",
+    "wire_api",
+    "env_key",
+    "models.json",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "ZAI_API_KEY",
+  ]) {
+    assert.ok(wslSection.includes(text), `WSL section must document: ${text}`);
+  }
+
+  assert.match(wslSection, /`glm-5\.3`/);
+  assert.match(wslSection, /`glm-5\.3-flash`/);
+});

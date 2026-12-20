@@ -74,6 +74,17 @@ the WSL2 host in Orca for Windows, then run every command below in that host's
 WSL terminal. The repository, toolchain, and agents all stay inside WSL;
 Claude Code is not required.
 
+When this README shows a `/flow …` command, use `$flow …` in codex instead.
+For example, check the version with `$flow version`, or merge a completed Flow
+with `$flow merge <ID>`. codex 0.164.0 does not recognize the `/flow …` form.
+
+On a Windows machine without an Ubuntu distribution, install one from
+PowerShell with `wsl --install -d Ubuntu-24.04`. On first launch, create the
+default Linux user when Ubuntu asks for it. If another WSL distribution is
+already the default, run `wsl --set-default Ubuntu-24.04`, then add this
+distribution as the host in Orca for Windows. Machines that already have WSL2
+enabled, for example through Docker Desktop, usually do not need a restart.
+
 | Check | Fix |
 |---|---|
 | Orca for Windows lists the WSL2 host | add the WSL2 host in Orca for Windows |
@@ -82,8 +93,19 @@ Claude Code is not required.
 | in WSL: `orca --version` prints a version | add `~/.orca/cli/bin` to `PATH`; Orca for Windows installs the CLI there but does not put it on the default `PATH` |
 | in WSL: `git config user.name` and `git config user.email` print values | run `git config --global user.name <name>` and `git config --global user.email <email>` so worktree commits succeed |
 | in WSL: `codex --version` prints a version | install the codex CLI in WSL |
-| in WSL: `codex` starts without an update prompt | set `check_for_update_on_startup = false` in `~/.codex/config.toml`; an update prompt blocks unattended agent sessions |
-| `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL |
+| in WSL: `codex` starts without an update prompt | set `check_for_update_on_startup = false` in `~/.codex/config.toml`; like `model_provider` and `model_catalog_json`, it is a top-level key and must be placed before the first `[table]` in that file—appending it at the end puts it in the last table, where it does not take effect; an update prompt blocks unattended agent sessions |
+| `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL as described below |
+
+For the codex GLM models, use a provider ID of your choice and configure:
+
+- Top-level keys in `~/.codex/config.toml`, before the first `[table]`:
+  `model_provider = "<id>"` and `model_catalog_json = "~/.codex/models.json"`.
+- In the `[model_providers.<id>]` table, set `base_url` to the Zhipu official
+  Responses endpoint, `wire_api = "responses"`, and
+  `env_key = "ZAI_API_KEY"` (the placeholder variable name).
+- In `~/.codex/models.json`, list both `glm-5.3` and `glm-5.3-flash`.
+- Provide the API key only through the environment variable named by
+  `env_key`, such as `ZAI_API_KEY`; do not put a real key in these files.
 
 Keep the repository in the WSL home directory; do not clone or move it under
 `/mnt/c`:

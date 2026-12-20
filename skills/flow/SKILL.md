@@ -30,6 +30,18 @@ Every other command below must answer: "not implemented yet".
 - `/flow`: show the Next steps list.
   - Run `node <this skill directory>/flowctl.mjs status`.
   - Relay its output verbatim.
+  - The list follows the 建议顺序: query failures first, then gates/human/design
+    work, interrupted or broken PRs, merge, cleanup, and checks; the same tier
+    is ordered by Flow ID. Lines without a command or link are not numbered.
+    A Flow that this `/flow` call has just cleaned up reserves its old number
+    so later numbers do not shift, but its completed line is unnumbered and
+    has no command.
+  - When a mergeable PR exists, unclaimed issues say `先 /flow merge … 再开`.
+    Do not offer their `/flow #N` commands first: a new worktree should be
+    based on 最新 main.
+  - To hold an issue until its dependency closes, write `依赖: #N` (or
+    `依赖：#N`) in the issue body or a comment. Multiple issue numbers are
+    allowed; unresolved dependencies move the issue to `等待中`.
   - When the user replies with only a number from that list, execute the
     command shown on that exact numbered line; do not recalculate it from the
     number. A line that shows only a link gets only that link relayed. For
@@ -40,8 +52,9 @@ Every other command below must answer: "not implemented yet".
   - Read `help.md` in this skill directory and relay its content verbatim.
 - `/flow watch`: open or switch to the repository's one read-only Watch tab.
   - Run `node <this skill directory>/flowctl.mjs watch start`.
-  - Relay its output verbatim. Watch redraws the unnumbered Next steps list
-    every `watch_interval`; it never executes a step or calls a model.
+  - Relay its output verbatim. Watch redraws the numbered Next steps list with
+    the same numbers as `/flow` every `watch_interval`; it never executes a
+    step or calls a model.
 - `/flow version`: show the installed version.
   - Run `node <this skill directory>/flowctl.mjs version`.
   - Relay its output verbatim.

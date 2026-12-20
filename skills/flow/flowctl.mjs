@@ -543,7 +543,7 @@ export function flowState(flow, info = {}) {
   }
   if (prState === "MERGED") {
     if (info.cleanup?.ok)
-      return { status: "done", description: "已合并，已清理（flow:done，issue 已关闭）", steps: [] };
+      return state(`#${flow.id} 已合并，已清理（flow:done，issue 已关闭）`, "merged");
     const detail = info.cleanup?.error ? `，清理失败：${info.cleanup.error}` : "，未清理";
     return state(`#${flow.id} 已合并${detail} → /flow`, info.cleanup?.error ? "cleanup_failed" : "merged", {
       command: "/flow",
@@ -645,21 +645,129 @@ export async function stopWatch({ orca = callOrca, git = callGit } = {}) {
   return lines;
 }
 
-export function unclaimedIssues(issues) {
+export function unclaimedIssues(issues, { limit = 10 } = {}) {
   const rows = (issues ?? [])
     .filter((entry) => !entry.parent && !labelNames(entry).some((name) => name.startsWith("flow:")))
     .sort((left, right) => left.number - right.number);
   return {
-    items: rows.slice(0, 10).map((entry) => ({
+    items: rows.slice(0, limit).map((entry) => ({
+      number: entry.number,
       text: `#${entry.number} ${entry.title}${triageLabel(entry)} → /flow #${entry.number}`,
       command: `/flow #${entry.number}`,
     })),
-    more: Math.max(0, rows.length - 10),
+    more: Math.max(0, rows.length - limit),
   };
 }
 
 const triageLabel = (entry) =>
   labelNames(entry).includes("needs-triage") ? "（待分诊）" : "";
+
+export function parseDependencies(texts) {
+  const numbers = [];
+  for (const text of texts ?? []) {
+    for (const line of String(text ?? "").split(/\r?\n/)) {
+      const body = /^依赖[：:]\s*(.*)$/.exec(line.trim())?.[1] ?? "";
+      const sequence = /^(?:#\d+(?:[\s,，、]+#\d+)*)/.exec(body);
+      if (sequence === null) continue;
+      numbers.push(...[...sequence[0].matchAll(/#(\d+)/g)].map((match) => Number(match[1])));
+    }
+  }
+  return [...new Set(numbers)].sort((left, right) => left - right);
+}
+
+const ACTION_TIERS = {
+  query_failed: 0,
+  pending_gate: 1,
+  human_ticket: 1,
+  design: 1,
+  active: 2,
+  pr_conflict: 2,
+  pr_ci_failed: 2,
+  pr_draft: 2,
+  pr_closed: 2,
+  no_pr: 2,
+  pr_open: 3,
+  merged: 4,
+  cleanup_failed: 4,
+  pr_ci_running: 5,
+  pr_mergeable_unknown: 5,
+  unknown: 5,
+};
+
+function splitActionText(text) {
+  const value = String(text ?? "");
+  const separator = value.lastIndexOf(" → ");
+  return separator === -1 ? { label: value, action: null } : {
+    label: value.slice(0, separator),
+    action: value.slice(separator + 3),
+  };
+}
+
+function actionModel(flow, step, status) {
+  const { label, action } = splitActionText(step.text);
+  const tier = status === "active" && step.command === `/flow resume ${flow.id}` ? 2 : ACTION_TIERS[status] ?? 5;
+  return {
+    flowId: flow.id,
+    tier,
+    status,
+    text: step.text,
+    label,
+    action,
+    command: step.command ?? null,
+    link: step.link ?? null,
+    index: null,
+  };
+}
+
+const keepsCleanupNumber = (item) => item.status === "merged" && item.command === null && item.link === null;
+
+function stageStartTime(flow, info) {
+  const stages = (info?.progress?.stages ?? []).filter((entry) => entry.stage === flow.stage);
+  const at = stages.length > 0 ? stages.at(-1).at : null;
+  return Number.isFinite(at) ? at : null;
+}
+
+async function dependencyStates(numbers, gh = callGh) {
+  if (numbers.length === 0) return { states: new Map(), error: null };
+  const variables = numbers.map((_, index) => `$number${index}:Int!`).join(",");
+  const aliases = numbers
+    .map(
+      (_, index) =>
+        `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ` +
+        `... on PullRequest { number state } }`,
+    )
+    .join(" ");
+  const query =
+    `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`;
+  const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
+  try {
+    const repository = (await ghGraphql(query, values, gh))?.data?.repository ?? {};
+    return { states: dependencyStatesFrom(repository, numbers), error: null };
+  } catch (error) {
+    const repository = partialGraphqlRepository(error.message);
+    if (repository === null) return { states: new Map(), error: String(error.message).split("\n")[0] };
+    return { states: dependencyStatesFrom(repository, numbers), error: null };
+  }
+}
+
+function dependencyStatesFrom(repository, numbers) {
+  const states = new Map();
+  for (const [index, number] of numbers.entries()) {
+    const entry = repository[`n${index}`];
+    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
+  }
+  return states;
+}
+
+function partialGraphqlRepository(message) {
+  const text = String(message ?? "");
+  const start = text.indexOf('{"data"');
+  if (start === -1) return null;
+  const parsed = parseJson(text.slice(start));
+  const repository = parsed?.data?.repository;
+  return repository && typeof repository === "object" ? repository : null;
+}
+
 
 export function renderAwaitHumanComment({ tickets, blockedBy }) {
   const rows = (tickets ?? []).map((number) => {
@@ -1850,6 +1958,7 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
       if (flow.status === "active") {
         const issue = await viewIssue(flow.id, gh),
           state = designState(issue.comments);
+        info.progress = parseProgress(issue.comments);
         const runState = await flowRunState(flow.id, runList, worktree, orca);
         const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
         const humans = marker
@@ -1868,9 +1977,10 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
         if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
           info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
       }
-      rows.push({ flow, info, steps: flowState(flow, info).steps });
+      const { steps, status } = flowState(flow, info);
+      rows.push({ flow, info, steps, status });
     } catch (error) {
-      rows.push({ flow, error: String(error.message).split("\n")[0] });
+      rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
     }
   return rows;
 }
@@ -1933,6 +2043,11 @@ export async function collectStatus({
   cleanup = true,
   numbered = true,
 } = {}) {
+  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup };
+  return renderStatusText(await statusModel(io), { numbered: renderNumbered });
+}
+
+export async function statusModel({ orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
   const [active, ready, open] = await Promise.all([
     ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)),
     openIssues(gh).catch((error) => ({ error: String(error.message).split("\n")[0] })),
@@ -1945,49 +2060,382 @@ export async function collectStatus({
   const actions = [],
     running = [],
     completed = [];
-  for (const { flow, info, steps, error } of rows) {
+  for (const row of rows) {
+    const { flow, info, steps, error } = row;
     if (error !== undefined) {
-      actions.push({ text: `#${flow.id} ${flow.title} 查询失败：${error}` });
+      actions.push({
+        flowId: flow.id,
+        tier: 0,
+        status: "query_failed",
+        text: `#${flow.id} ${flow.title} 查询失败：${error}`,
+        ...splitActionText(`#${flow.id} ${flow.title} 查询失败：${error}`),
+        command: null,
+        link: null,
+        index: null,
+      });
+      if (flow.status === "active") running.push({
+        flowId: flow.id,
+        title: flow.title,
+        kind: flow.kind,
+        stage: flow.stage,
+        stageStartedAt: null,
+        tickets: { completed: 0, total: 0 },
+        coordinator: "interrupted",
+        hasAction: true,
+      });
       continue;
     }
-    if (steps.length > 0) actions.push(...steps);
-    else if (flow.status === "active" && info.coordinatorOnline)
-      running.push(`#${flow.id} stage:${flow.stage ?? "?"} 票 ${ticketProgress(info)}`);
+    const status = row.status;
+    actions.push(...steps.map((step) => actionModel(flow, step, status)));
     if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
+    if (flow.status === "active") running.push({
+      flowId: flow.id,
+      title: flow.title,
+      kind: flow.kind,
+      stage: flow.stage,
+      stageStartedAt: stageStartTime(flow, info),
+      tickets: {
+        completed: Number(info.tickets?.completed ?? 0),
+        total: Number(info.tickets?.total ?? 0),
+      },
+      coordinator: flow.stage === "design" && info.designSessionHandle ? "design" :
+        info.coordinatorOnline ? "online" : "interrupted",
+      hasAction: steps.length > 0,
+    });
   }
-  const unclaimed = Array.isArray(open)
-      ? unclaimedIssues(open)
-      : { items: [{ text: `查询失败：${open.error}` }], more: 0 },
-    lines = [];
-  if (actions.length === 0 && unclaimed.items.length === 0) lines.push("无需操作");
-  let number = 1;
-  const label = (item) => (numbered && (item.command || item.link) ? `${number++}. ${item.text}` : item.text);
-  const section = (header, items) => {
-    if (items.length === 0) return;
-    lines.push(header, ...items.map(label));
+  actions.sort((left, right) => left.tier - right.tier || left.flowId - right.flowId);
+  const baseUnclaimed = Array.isArray(open) ? unclaimedIssues(open, { limit: Infinity }) : { items: [], more: 0 };
+  const mergeFirst = rows.filter(({ status }) => status === "pr_open")
+    .map(({ flow }) => flow.id).sort((left, right) => left - right);
+  const openById = new Map((Array.isArray(open) ? open : []).map((entry) => [entry.number, entry]));
+  const candidates = baseUnclaimed.items.map((item) => openById.get(item.number))
+    .filter((entry) => entry !== undefined);
+  const dependenciesByNumber = new Map(candidates.map((entry) => [entry.number, parseDependencies([
+    entry.body, ...(entry.comments ?? []).map((comment) => comment?.body ?? comment ?? ""),
+  ])]));
+  const dependencyNumbers = [...new Set([...dependenciesByNumber.values()].flat())].sort((left, right) => left - right);
+  const { states: dependencyStatus, error: waitingError } = await dependencyStates(dependencyNumbers, gh);
+  const unresolvedDependency = (number) => {
+    const state = dependencyStatus?.get(number);
+    return state === undefined || state === null || state === "OPEN";
   };
-  section("需要你处理：", actions);
+  const hasUnresolvedDependency = (entry) =>
+    (dependenciesByNumber.get(entry.number) ?? []).some((number) => unresolvedDependency(number));
+  const availableEntries = candidates.filter((entry) => !hasUnresolvedDependency(entry));
+  const waitingEntries = candidates.filter(hasUnresolvedDependency);
+  const unclaimedItems = availableEntries.slice(0, 10).map((entry) => {
+    const triage = labelNames(entry).includes("needs-triage");
+    const command = mergeFirst.length > 0 ? null : `/flow #${entry.number}`;
+    const label = `#${entry.number} ${entry.title}${triage ? "（待分诊）" : ""}`;
+    const text = command === null ? label : `${label} → ${command}`;
+    return {
+      number: entry.number,
+      title: entry?.title ?? "",
+      triage,
+      text,
+      ...splitActionText(text),
+      command,
+      index: null,
+    };
+  });
+  const waitingItems = waitingEntries.map((entry) => ({
+    number: entry.number,
+    title: entry.title,
+    triage: labelNames(entry).includes("needs-triage"),
+    waitingOn: (dependenciesByNumber.get(entry.number) ?? []).filter((number) => unresolvedDependency(number)),
+  }));
+  let index = 1;
+  for (const item of actions) {
+    if (item.command !== null || item.link !== null || keepsCleanupNumber(item)) item.index = index++;
+  }
+  for (const item of unclaimedItems) if (item.command !== null) item.index = index++;
+  return {
+    actions,
+    running: running.sort((left, right) => left.flowId - right.flowId),
+    unclaimed: {
+      items: unclaimedItems,
+      more: Math.max(0, availableEntries.length - 10),
+      mergeFirst,
+      error: Array.isArray(open) ? null : open.error,
+    },
+    waiting: {
+      items: waitingItems.slice(0, 10),
+      more: Math.max(0, waitingItems.length - 10),
+      error: waitingError,
+    },
+    completed,
+  };
+}
+
+export function renderStatusText(model, { numbered = true } = {}) {
+  const lines = [];
+  const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
+  const actions = model.actions.filter((item) => keepsCleanupNumber(item) === false);
+  if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
+  if (actions.length > 0) lines.push("需要你处理：", ...actions.map(itemLine));
+  const running = model.running.filter((flow) => flow.hasAction === false)
+    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
-  section("未接手 issue：", unclaimed.items);
-  if (unclaimed.more > 0) lines.push(`另有 ${unclaimed.more} 个`);
-  lines.push(...completed);
+  if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
+    lines.push(model.unclaimed.mergeFirst.length > 0
+      ? `未接手 issue（先 /flow merge ${model.unclaimed.mergeFirst.join("、")} 再开，新 worktree 要基于最新 main）：`
+      : "未接手 issue：");
+    if (model.unclaimed.error !== null) lines.push(`查询失败：${model.unclaimed.error}`);
+    lines.push(...model.unclaimed.items.map(itemLine));
+    if (model.unclaimed.more > 0) lines.push(`另有 ${model.unclaimed.more} 个`);
+  }
+  if (model.waiting.items.length > 0 || model.waiting.error !== null) {
+    lines.push("等待中：");
+    if (model.waiting.error !== null) lines.push(`查询失败：${model.waiting.error}`);
+    for (const item of model.waiting.items) {
+      const waitingOn = item.waitingOn.map((number) => `#${number}`).join("、");
+      const label = `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""}`;
+      lines.push(`${label} → 等 ${waitingOn} 合并`);
+    }
+    if (model.waiting.more > 0) lines.push(`另有 ${model.waiting.more} 个`);
+  }
+  lines.push(...(model.completed ?? []));
   return lines;
 }
 
 async function openIssues(gh = callGh) {
-  const query =
-    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" +
-    "issues(first:100,states:OPEN){nodes{number title url " +
-    "labels(first:20){nodes{name}} parent{number}}}}}";
-  return (await ghGraphql(query, {}, gh))?.data?.repository?.issues?.nodes ?? [];
+  const query = `query($owner:String!,$name:String!,$after:String){
+    repository(owner:$owner,name:$name){
+      issues(first:100,states:OPEN,after:$after){
+        pageInfo{hasNextPage endCursor}
+        nodes{number title url body
+          comments(first:100){nodes{body}pageInfo{hasNextPage endCursor}}
+          labels(first:20){nodes{name}} parent{number}}
+      }
+    }
+  }`;
+  let cursor = null, nodes = [];
+  do {
+    const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;
+    nodes.push(...await Promise.all((page?.nodes ?? []).map((node) => completeIssueComments(node, gh))));
+    cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
+  } while (cursor !== null);
+  return nodes;
+}
+
+async function completeIssueComments(issue, gh = callGh) {
+  if (issue?.comments === undefined || issue?.comments === null || Array.isArray(issue.comments)) return issue;
+  let comments = issue.comments;
+  while (comments.pageInfo?.hasNextPage === true) {
+    const query = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
+      repository(owner:$owner,name:$name){issue(number:$number){
+        comments(first:100,after:$after){nodes{body}pageInfo{hasNextPage endCursor}}
+      }}
+    }`;
+    const next = (await ghGraphql(query, { number: issue.number, after: comments.pageInfo.endCursor }, gh))
+      ?.data?.repository?.issue?.comments;
+    comments = {
+      nodes: [...(comments.nodes ?? []), ...(next?.nodes ?? [])],
+      pageInfo: next?.pageInfo ?? { hasNextPage: false, endCursor: null },
+    };
+  }
+  return { ...issue, comments: comments.nodes ?? [] };
 }
 
 const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE", { hour12: false });
 
 const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
 
-export async function watchStatus({ now = Date.now, ...io } = {}) {
-  return [`Watch ${localTime(now())}`, ...(await collectStatus({ ...io, cleanup: false, numbered: false }))];
+const WATCH_WIDTH_LIMIT = 40;
+const WIDE_CHARACTER_RE = new RegExp(
+  "[\\u1100-\\u115F\\u2329\\u232A\\u2E80-\\u303E\\u3041-\\u33FF\\u3400-\\u9FFF\\uA960-\\uA97F" +
+    "\\uAC00-\\uD7A3\\uF900-\\uFAFF\\uFE10-\\uFE6F\\uFF00-\\uFF60\\uFFE0-\\uFFE6\\u{20000}-\\u{3FFFD}]",
+  "u",
+);
+const WATCH_STAGE_NAMES = { design: "设计", diagnose: "诊断", implement: "实现", review: "审查", pr: "PR" };
+const FEATURE_STAGE_KEYS = ["design", "implement", "review", "pr"];
+const FIX_STAGE_KEYS = ["diagnose", "implement", "review", "pr"];
+const COORDINATOR_LABELS = { online: "在线", interrupted: "已中断", design: "讨论中" };
+const ANSI_COLORS = { red: 31, green: 32, yellow: 33, cyan: 36, grey: 90 };
+
+export function displayWidth(text) {
+  let width = 0;
+  for (const character of String(text ?? "")) width += WIDE_CHARACTER_RE.test(character) ? 2 : 1;
+  return width;
+}
+
+export function truncateDisplay(text, width) {
+  const value = String(text ?? "");
+  if (width <= 0) return "";
+  if (displayWidth(value) <= width) return value;
+  let kept = "", used = 0;
+  for (const character of value) {
+    const characterWidth = WIDE_CHARACTER_RE.test(character) ? 2 : 1;
+    if (used + characterWidth > width - 1) break;
+    kept += character;
+    used += characterWidth;
+  }
+  return `${kept}…`;
+}
+
+const paint = (text, code, color) =>
+  color === true && code != null && text !== "" ? `\x1b[${code}m${text}\x1b[0m` : text;
+const watchClock = (value) => new Date(value).toLocaleTimeString("sv-SE", { hour12: false });
+const numberedLabel = (item) => item.index !== null ? `${item.index}. ${item.label}` : item.label;
+const titleWithSuffix = (item, width) => {
+  const suffix = item.triage ? "（待分诊）" : "";
+  const prefix = item.index != null ? `${item.index}. ` : "";
+  const title = `${prefix}#${item.number} ${item.title ?? ""}`;
+  const line = `${truncateDisplay(title, width - displayWidth(suffix))}${suffix}`;
+  return displayWidth(line) <= width ? line : truncateDisplay(line, width);
+};
+
+function renderSegments(segments, width, color) {
+  let remaining = width;
+  const parts = [];
+  for (const segment of segments) {
+    if (remaining <= 0) break;
+    const visible = truncateDisplay(segment.text, remaining);
+    remaining -= displayWidth(visible);
+    if (visible !== "") parts.push(paint(visible, segment.code, color));
+  }
+  return parts.join("");
+}
+
+function actionColor(action) {
+  if (action.tier === 0 || ["pr_conflict", "pr_ci_failed", "cleanup_failed", "active"].includes(action.status))
+    return ANSI_COLORS.red;
+  if ([1, 3, 4].includes(action.tier)) return ANSI_COLORS.yellow;
+  if (action.tier === 5) return ANSI_COLORS.grey;
+  return null;
+}
+
+function actionLines(item, width, color) {
+  const code = actionColor(item);
+  const lines = [paint(truncateDisplay(numberedLabel(item), width), code, color)];
+  const target = item.command ?? item.link ?? item.action ?? null;
+  if (target !== null) {
+    const arrow = `   → ${target}`;
+    const truncatable = item.command !== null || item.link === null;
+    lines.push(paint(truncatable ? truncateDisplay(arrow, width) : arrow, code, color));
+  }
+  return lines;
+}
+
+function stageSegments(flow) {
+  const keys = flow.kind === "fix" ? FIX_STAGE_KEYS : FEATURE_STAGE_KEYS;
+  const current = keys.indexOf(flow.stage);
+  const segments = [];
+  keys.forEach((key, index) => {
+    const state = index < current ? { text: "✓", code: ANSI_COLORS.green }
+      : index === current ? { text: "●", code: ANSI_COLORS.cyan }
+        : { text: "○", code: ANSI_COLORS.grey };
+    if (index > 0) segments.push({ text: " ", code: null });
+    segments.push(state, { text: WATCH_STAGE_NAMES[key] ?? key, code: null });
+  });
+  return segments;
+}
+
+function runningLines(flow, now, width, color, showCoordinator = true) {
+  const lines = [truncateDisplay(`#${flow.flowId} ${flow.title}`, width)];
+  const indent = " ".repeat(Math.min(2, width));
+  lines.push(`${indent}${renderSegments(stageSegments(flow), width - indent.length, color)}`);
+  const parts = [];
+  if (flow.stage != null && Number.isFinite(flow.stageStartedAt)) {
+    parts.push([{
+      text: `${WATCH_STAGE_NAMES[flow.stage] ?? flow.stage} ${formatElapsed(now - flow.stageStartedAt)}`,
+      code: null,
+    }]);
+  }
+  const tickets = flow.tickets ?? {};
+  const completed = Math.max(0, Number(tickets.completed ?? 0));
+  const total = Math.max(0, Number(tickets.total ?? 0));
+  if (flow.kind !== "fix" && total > 0) {
+    if (total > 10) {
+      parts.push([{ text: `票 ${completed}/${total}`, code: null }]);
+    } else {
+      parts.push([
+        { text: "票 ", code: null },
+        { text: "■".repeat(Math.min(completed, total)), code: ANSI_COLORS.green },
+        { text: "□".repeat(Math.max(0, total - Math.min(completed, total))), code: ANSI_COLORS.grey },
+        { text: ` ${completed}/${total}`, code: null },
+      ]);
+    }
+  }
+  if (showCoordinator) {
+    parts.push([{
+      text: COORDINATOR_LABELS[flow.coordinator] ?? String(flow.coordinator ?? ""),
+      code: flow.coordinator === "interrupted" ? ANSI_COLORS.red : null,
+    }]);
+  }
+  const segments = parts.flatMap((part, index) => index > 0 ? [{ text: " · ", code: null }, ...part] : part);
+  if (parts.length > 0) lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
+  return lines;
+}
+
+export function renderWatch(model, { now = Date.now(), interval = "30s", color = false, columns } = {}) {
+  const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
+  const lines = [paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color)];
+  const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);
+  const group = (title, count, code) => [paint(truncateDisplay(`【${title} ${count}】`, width), code, color)];
+  const groups = [];
+  if (model.actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) {
+    groups.push(["无需操作"]);
+  }
+  if (model.actions.length > 0) {
+    const count = model.actions.filter((action) => action.status !== "query_failed").length;
+    const body = group("需要你处理", count, ANSI_COLORS.yellow);
+    for (const action of model.actions) body.push(...actionLines(action, width, color));
+    groups.push(body);
+  }
+  if (model.running.length > 0) {
+    const body = group("运行中", model.running.length, ANSI_COLORS.cyan);
+    const queryFailedFlows = new Set(model.actions.filter((action) => action.status === "query_failed")
+      .map((action) => action.flowId));
+    for (const flow of model.running) {
+      body.push(...runningLines(flow, now, width, color, !queryFailedFlows.has(flow.flowId)));
+    }
+    groups.push(body);
+  }
+  if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
+    const body = group("未接手", model.unclaimed.items.length, null);
+    if (model.unclaimed.mergeFirst.length > 0) {
+      body.push(grey(`  先 /flow merge ${model.unclaimed.mergeFirst.join("、")} 再开`));
+    }
+    if (model.unclaimed.error !== null) {
+      body.push(paint(truncateDisplay(`查询失败：${model.unclaimed.error}`, width), ANSI_COLORS.red, color));
+    }
+    for (const item of model.unclaimed.items) {
+      body.push(paint(titleWithSuffix(item, width), null, color));
+      if (item.command !== null) body.push(paint(truncateDisplay(`   → ${item.command}`, width), null, color));
+    }
+    if (model.unclaimed.more > 0) body.push(grey(`另有 ${model.unclaimed.more} 个`));
+    groups.push(body);
+  }
+  if (model.waiting.items.length > 0 || model.waiting.error !== null) {
+    const body = group("等待中", model.waiting.items.length, ANSI_COLORS.grey);
+    if (model.waiting.error !== null) {
+      body.push(grey(`查询失败：${model.waiting.error}`));
+    }
+    for (const item of model.waiting.items) {
+      body.push(paint(titleWithSuffix(item, width), ANSI_COLORS.grey, color));
+      body.push(grey(`  等 ${item.waitingOn.map((number) => `#${number}`).join("、")} 合并`));
+    }
+    if (model.waiting.more > 0) body.push(grey(`另有 ${model.waiting.more} 个`));
+    groups.push(body);
+  }
+  for (const body of groups) lines.push("", ...body);
+  return lines;
+}
+
+export async function watchStatus({
+  now = Date.now,
+  readRoutes = readAndParseRoutes,
+  stdout = process.stdout,
+  ...io
+} = {}) {
+  const { routes } = await readRoutes();
+  return renderWatch(await statusModel({ ...io, cleanup: false }), {
+    now: now(),
+    interval: routes.watchInterval,
+    color: stdout.isTTY === true && !process.env.NO_COLOR,
+    columns: stdout.columns,
+  });
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {

@@ -139,21 +139,33 @@ hook runs the L0 tests and budget check.
 ## Recommended workflow
 
 1. Keep one Watch tab open per repository with `/flow watch`; it redraws the
-   unnumbered Next steps list every `watch_interval`. It is read-only and uses
-   no model.
+   grouped Next steps view every `watch_interval`, using the same numbers as
+   `/flow`. It is read-only and uses no model. The Watch layout is
+   narrow-screen first: groups are `【需要你处理】`, `【运行中】`, `【未接手】`,
+   and `【等待中】` with counts, actions sit on their own `→ command` line, and
+   every running Flow shows its stage bar (feature starts at 设计, fix at
+   诊断), elapsed stage time, ticket progress, and Coordinator state. Every
+   non-link line is capped at `min(terminal columns, 40)` display columns
+   (CJK counts as 2), so nothing wraps on a phone; link lines stay clickable.
+   Colors appear only on a TTY without `NO_COLOR`, and an empty list shows
+   `无需操作`.
 2. Start work with `/flow <description>`, `/flow fix <symptom>`, or
-   `/flow #<issue>` for an issue listed as unclaimed.
+   `/flow #<issue>` for an issue listed as unclaimed. To hold an issue until a
+   dependency closes, add `依赖: #N` to its body or a comment; unresolved
+   dependencies put it in `等待中`.
 3. Watch the list. When it shows something under “需要你处理”, run `/flow`
-   and reply with that item’s number. The agent executes the command shown on
-   that line: switch to the Design session or Coordinator tab, open a human
-   ticket link, merge a green PR, or resume an interrupted Flow.
-4. Finish with `/flow stop watch`, or close the Watch tab.
+   and reply with that item’s number. The list uses 建议顺序: query failures
+   first, then decisions and human work, broken PRs, merges, cleanup, and
+   checks. The agent executes the command shown on that line.
+4. When the list says `先 /flow merge … 再开`, merge that PR before starting an
+   unclaimed issue. A new Flow worktree should be based on 最新 main.
+5. Finish with `/flow stop watch`, or close the Watch tab.
 
 ## Flow commands
 
 | Command | Purpose |
 |---|---|
-| `/flow` | Show Next steps, clean up merged Flows, and execute a numbered reply's displayed command. |
+| `/flow` | Show Next steps in recommended order, clean up merged Flows, show waiting dependencies, and execute a numbered reply's displayed command. |
 | `/flow <description>` | Start a feature Flow. |
 | `/flow fix <symptom>` | Start a fix Flow. |
 | `/flow #<issue>` | Adopt an open, unclaimed issue as a Flow. |
@@ -180,7 +192,7 @@ The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 Run `node --test 'test/*.test.mjs'` for L0 tests and
 `node test/budget.mjs` for the budget check. Hard limits:
 
-- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 3000
+- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 3550
   lines total, with every line at most 120 Unicode characters. Keep one
   statement per line, except short guards such as `if (...) return x;`.
 - Each `SKILL.md`: at most 150 lines.

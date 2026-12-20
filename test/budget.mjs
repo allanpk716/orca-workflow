@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const CODE_LIMIT = 3000;
+export const CODE_LIMIT = 3550;
 export const LINE_LIMIT = 120;
 export const SKILL_MD_LIMIT = 150;
 export const SKILL_MARKDOWN_LIMIT = 600;

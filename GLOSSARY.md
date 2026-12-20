@@ -35,8 +35,12 @@ Coordinator 对整个 Flow 进度的汇报：有事件时立即发出，没有�
 _Avoid_: heartbeat, 心跳
 
 **Next steps**（下一步清单）:
-`/flow` 列出的、需要用户处理的事，每项是"现状 → 命令或动作"，由 flowctl 确定性算出；只有用户选了某一项才执行，从不替用户挑。
+`/flow` 列出的、需要用户处理的事，每项是"现状 → 命令或动作"，由 flowctl 确定性算出，按建议顺序排列（编号 1 最该先做）；只有用户选了某一项才执行，从不替用户挑。
 _Avoid_: todo, 待办
+
+**Dependency note**（依赖登记）:
+issue 正文或评论里以 `依赖: #N` 开头的一行，表示这张 issue 要等 #N 关闭后才该开 Flow。由用户登记，Next steps 只读、不推断；没满足的未接手 issue 列在"等待中"，不给命令。
+_Avoid_: blocker（那是票之间的原生依赖）, 前置
 
 **Watch**:
 每个仓库最多一个的纯终端标签页，按固定间隔重画下一步清单；只显示，不执行任何动作，也不调用模型。它和 Progress report 不同：Progress report 只针对一个 Flow，写在 Flow issue 上。

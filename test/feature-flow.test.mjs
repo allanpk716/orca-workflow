@@ -8,6 +8,7 @@ import {
   designState,
   flowTasks,
   parseRoutes,
+  renderDispatchSpec,
   ticketOrder,
   ticketsFromGraphql,
 } from "../skills/flow/flowctl.mjs";
@@ -127,6 +128,31 @@ test("design：有标记但都不 live 时启动 resume Design session", () => {
   assert.deepEqual(decideNext(snapshot({ designSessions: [{ handle: "term_1", reason: "initial", live: false }] })), {
     type: "launch_design", reason: "resume", route: { agent: "claude", model: "opus", effort: "high" },
   });
+});
+
+test("design 派发说明：人工决定前置，模板占位符不变", async () => {
+  const template = await readFlowFile("stages/design.md");
+  const placeholders = [...template.matchAll(/\{\{(\w+)\}\}/g)].map((match) => match[1]);
+  assert.deepEqual([...new Set(placeholders)].sort(), ["FLOW_ID", "ISSUE_URL", "REASON", "RUN_ID", "SKILLS_DIR", "WORKTREE"]);
+  const rendered = renderDispatchSpec(template, {
+    FLOW_ID: 35,
+    ISSUE_URL: "https://example.test/issues/35",
+    WORKTREE: "/worktrees/flow-35",
+    REASON: "initial",
+    SKILLS_DIR: "/skills",
+    RUN_ID: "run_1",
+  });
+  const compact = rendered.replaceAll("\n", " ");
+
+  assert.match(compact, /能设计时由用户拍板的事（UI 方案和 mockit、口径确认、\s*取舍）/);
+  assert.match(compact, /在 session 里直接问用户，或等用户拍板/);
+  assert.match(compact, /不为这些\s*事开人工票/);
+  assert.match(compact, /人工票只收实现中途、PR 之前确实要人做的事/);
+  assert.match(compact, /--label ready-for-human/);
+  assert.match(compact, /普通票不打 `flow:\*` 或.*`stage:\*` 标签/);
+  assert.match(compact, /合并后才能做的事.*后续人工事项/);
+  assert.match(compact, /design-done.*重新读.*全部评论/);
+  assert.equal(rendered.includes("{{"), false);
 });
 
 test("implement：resume 时跳过已关票，派发第一张待做票", () => {

@@ -31,10 +31,20 @@ to-spec 偏离：把规格写入 Flow issue 正文
 （`gh issue edit {{FLOW_ID}} --body-file -`），原始需求保留为正文开头的
 引用，不要新开 issue。
 
+人工决定尽量前置：能设计时由用户拍板的事（UI 方案和 mockit、口径确认、
+取舍），在 session 里直接问用户，或等用户拍板；结论写进规格，不为这些
+事开人工票。人工票只收实现中途、PR 之前确实要人做的事（例如拿凭证、
+对中间产物做真机验收）；合并后才能做的事（上线、合并后验收）不建票，
+写进规格的「后续人工事项」一节。
+
 to-tickets 偏离：每张票用
 `gh issue create --parent {{FLOW_ID}} [--blocked-by <票号,...>]` 建成子
-issue，按依赖先后建（被依赖的先建）；只用 GitHub 原生依赖，不打
-`flow:*` 或 `stage:*` 标签。
+issue，按依赖先后建（被依赖的先建）；只用 GitHub 原生依赖。普通票不打
+`flow:*` 或 `stage:*` 标签；人工票建票时加 `--label ready-for-human`，
+仍不打 `flow:*` 或 `stage:*` 标签。
+
+发 `flow:design-done` 前：重新读一遍 Flow issue 的全部评论，核对有没有
+已经拍板、但规格和票里没反映的结论；有遗漏就先补进规格和票。
 
 收尾：先发一条评论，首行恰好是 `<!-- flow:design-done -->`，下面列出票号
 与标题；再执行

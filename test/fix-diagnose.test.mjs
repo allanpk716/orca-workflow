@@ -209,6 +209,26 @@ test("rebase Worker done while the PR is still conflicting → retry attempt 2",
   });
 });
 
+test("rebase Worker done and the PR is mergeable again → finish on the next tick", () => {
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "MERGEABLE" },
+    tasks: [{ id: "task_1", stage: "pr", attempt: 1, rebase: true, status: "done", result: null }],
+  })), { type: "finish" });
+});
+
+test("PR mergeable missing → wait instead of finish", () => {
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN" },
+  })), { type: "wait" });
+});
+
+test("rebase template tells the Worker how to give up without leaving a mess", () => {
+  const template = readFileSync(new URL("../skills/flow/stages/rebase.md", import.meta.url), "utf8");
+  assert.match(template, /git rebase --abort/);
+  assert.match(template, /leave the worktree clean/);
+  assert.match(template, /--outcome failed/);
+});
+
 test("pr done without a PR → retry attempt 2", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, pr: null, tasks: [task("pr", "done")] }));
   assert.equal(action.type, "dispatch");

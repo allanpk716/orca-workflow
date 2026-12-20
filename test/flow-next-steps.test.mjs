@@ -110,6 +110,9 @@ test("nextSteps covers every user-visible next-step state", () => {
   assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: "UNKNOWN" }) }), [
     { text: "#7 PR 合并状态检查中，稍后再看" },
   ]);
+  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: undefined }) }), [
+    { text: "#7 PR 合并状态检查中，稍后再看" },
+  ]);
 
   const active = { ...flow, status: "active", stage: "implement" };
   assert.deepEqual(nextSteps(active, { coordinatorOnline: true }), []);

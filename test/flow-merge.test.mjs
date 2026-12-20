@@ -93,6 +93,8 @@ test("merge rejects each failed preflight and never merges", async () => {
     ["CI running", { prView: { statusCheckRollup: [{ name: "build", status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/9" }] } }, /CI 进行中.*稍后重跑 \/flow merge 7.*https:\/\/ci\.test\/9/],
     ["mergeable unknown", { prView: { mergeable: "UNKNOWN" } }, /mergeable=UNKNOWN.*稍后重试 \/flow merge 7/],
     ["mergeable conflicting", { prView: { mergeable: "CONFLICTING" } }, /与 main 冲突.*\/flow resume 7/],
+    ["mergeable missing", { prView: { mergeable: undefined } }, /mergeable=UNKNOWN.*稍后重试 \/flow merge 7/],
+    ["mergeable lowercase conflicting", { prView: { mergeable: "conflicting" } }, /与 main 冲突.*\/flow resume 7/],
   ];
   for (const [name, options, pattern] of cases) {
     const io = makeIo(options);

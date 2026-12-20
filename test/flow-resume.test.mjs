@@ -55,7 +55,7 @@ test("resumePlan：ready 且 PR 已关闭 → 去掉 flow:ready", () => {
 });
 
 test("resumePlan：ready 且 PR 待合并或已合并 → 拒绝恢复", () => {
-  for (const [state, mergeable] of [["OPEN", "MERGEABLE"], ["OPEN", undefined], ["MERGED", "MERGEABLE"]]) {
+  for (const [state, mergeable] of [["OPEN", "MERGEABLE"], ["MERGED", "MERGEABLE"]]) {
     const plan = resumePlan(planInput({
       flow: flow({ status: "ready", stage: "pr" }),
       pr: { url: "https://example.test/pull/9", state, mergeable },
@@ -68,6 +68,25 @@ test("resumePlan：ready 且 PR OPEN 冲突 → 去掉 flow:ready 恢复", () =>
   assert.deepEqual(resumePlan(planInput({
     flow: flow({ status: "ready", stage: "pr" }),
     pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：ready 且 PR mergeable 缺失或为空 → 等合并状态检查完", () => {
+  for (const mergeable of [undefined, ""]) {
+    const plan = resumePlan(planInput({
+      flow: flow({ status: "ready", stage: "pr" }),
+      pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable },
+    }));
+    assert.equal(plan.refuse, "Flow #7 PR 合并状态检查中，稍后再试");
+  }
+});
+
+test("resumePlan：mergeable 归一大小写，小写 conflicting 也按冲突恢复", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "conflicting" },
   })), {
     labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
   });

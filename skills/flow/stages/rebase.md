@@ -15,6 +15,10 @@ Rebase the Flow branch onto the latest base branch, in the Flow worktree:
    Flow worktree and commit with a message that includes `#{{FLOW_ID}}`.
 5. `git push --force-with-lease origin flow-{{FLOW_ID}}`
 
+If a conflict needs a semantic decision you cannot make, run
+`git rebase --abort`, leave the worktree clean, and report worker_done with
+`--outcome failed` and the blocker.
+
 Do not create a new PR, do not merge, and do not touch labels.
 
 When done, follow the Orca preamble's worker_done convention and report.

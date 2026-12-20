@@ -483,10 +483,10 @@ test("dependency query failures affect only the waiting group", async () => {
   ]);
 });
 
-test("dependency batch failures keep dependencies waiting without per-item retries", async () => {
+test("dependency batch failures use partial GraphQL data without per-item retries", async () => {
   const rows = [
-    issue(21, { body: "依赖: #59、#63" }),
-    issue(23),
+    issue(21, { body: "依赖: #59" }),
+    issue(23, { body: "依赖: #99999" }),
   ];
   const io = makeStatusIo({ unclaimed: rows });
   const originalGh = io.gh;
@@ -494,15 +494,18 @@ test("dependency batch failures keep dependencies waiting without per-item retri
   io.gh = async (args) => {
     if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => String(arg).includes("issueOrPullRequest"))) {
       dependencyQueries += 1;
-      throw new Error("batch query failed");
+      throw new Error(
+        'gh: Could not resolve to an issue or pull request with the number of 99999.\n' +
+          '{"data":{"repository":{"n0":{"number":59,"state":"CLOSED"},"n1":null}},"errors":[{"type":"NOT_FOUND"}]}',
+      );
     }
     return originalGh(args);
   };
   const model = await statusModel(io);
   assert.equal(dependencyQueries, 1);
-  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [23]);
-  assert.deepEqual(model.waiting.items, [{ number: 21, title: "Issue 21", triage: false, waitingOn: [59, 63] }]);
-  assert.equal(model.waiting.error, "batch query failed");
+  assert.deepEqual(model.unclaimed.items.map((item) => item.number), [21]);
+  assert.deepEqual(model.waiting.items, [{ number: 23, title: "Issue 23", triage: false, waitingOn: [99999] }]);
+  assert.equal(model.waiting.error, null);
 });
 
 test("waiting issues are capped at ten with a remaining count", async () => {

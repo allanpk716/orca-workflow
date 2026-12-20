@@ -742,15 +742,30 @@ async function dependencyStates(numbers, gh = callGh) {
   const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
   try {
     const repository = (await ghGraphql(query, values, gh))?.data?.repository ?? {};
-    const states = new Map();
-    for (const [index, number] of numbers.entries()) {
-      const entry = repository[`n${index}`];
-      states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
-    }
-    return { states, error: null };
+    return { states: dependencyStatesFrom(repository, numbers), error: null };
   } catch (error) {
-    return { states: new Map(), error: String(error.message).split("\n")[0] };
+    const repository = partialGraphqlRepository(error.message);
+    if (repository === null) return { states: new Map(), error: String(error.message).split("\n")[0] };
+    return { states: dependencyStatesFrom(repository, numbers), error: null };
   }
+}
+
+function dependencyStatesFrom(repository, numbers) {
+  const states = new Map();
+  for (const [index, number] of numbers.entries()) {
+    const entry = repository[`n${index}`];
+    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
+  }
+  return states;
+}
+
+function partialGraphqlRepository(message) {
+  const text = String(message ?? "");
+  const start = text.indexOf('{"data"');
+  if (start === -1) return null;
+  const parsed = parseJson(text.slice(start));
+  const repository = parsed?.data?.repository;
+  return repository && typeof repository === "object" ? repository : null;
 }
 
 

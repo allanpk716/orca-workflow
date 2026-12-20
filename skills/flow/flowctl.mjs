@@ -161,7 +161,6 @@ const PROGRESS_ROUTE_KEYS = { design: "design", diagnose: "diagnose", implement:
 const option = (id, label) => ({ id, label });
 export const GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
 const failureOptions = (id, label) => [option("retry", "再试一次"), option("reroute", "先改 Route 再试"), option(id, label)];
-export const FAILURE_OPTIONS_TICKET = failureOptions("skip", "放下这张票，其他票继续");
 export const FAILURE_OPTIONS_STAGE = failureOptions("stop", "停止 Flow");
 export const STALL_MS = 15 * 60_000;
 export const QUOTA_RE = /quota|usage limit|rate limit|insufficient (?:balance|credit)|余额不足|额度/i;
@@ -306,6 +305,15 @@ export function skipCascade(tickets, ticket) {
     for (const child of children.get(id) ?? []) if (open.has(child) && !seen.has(child)) seen.add(child);
   }
   return [...seen].sort((left, right) => left - right);
+}
+
+function failureGateOptions(tickets, ticket) {
+  if (ticket === undefined) return FAILURE_OPTIONS_STAGE;
+  const cascaded = skipCascade(tickets, ticket).filter((number) => number !== ticket);
+  const downstream = cascaded.map((number) => `#${number}`).join("、");
+  return failureOptions("skip", downstream
+    ? `放下 #${ticket}（连带放下 ${downstream}），其他票继续`
+    : `放下 #${ticket}，其他票继续`);
 }
 
 function blockedByHumans(tickets, humans) {
@@ -470,7 +478,7 @@ function failureGate(snapshot, unit, last, reason, quota) {
   return {
     type: pending ? "await_gate" : "open_gate", ...(pending ? { gateId: pending.id } : {}), kind: "failure",
     question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}`,
-    options: ticket !== undefined ? FAILURE_OPTIONS_TICKET : FAILURE_OPTIONS_STAGE, routeKey: unit.routeKey,
+    options: failureGateOptions(snapshot.tickets, ticket), routeKey: unit.routeKey,
     ...(ticket !== undefined ? { ticket } : {}), retry: unitDispatch(snapshot, unit, last.attempt + 1, reason),
   };
 }
@@ -596,6 +604,20 @@ export function decideNext(snapshot) {
     dispatch: { stage: "pr" }, routeKey: "implement", label: "PR",
     done: () => snapshot.pr !== null && ["OPEN", "MERGED"].includes(snapshot.pr?.state) ? { type: "finish" } : null, failure: "PR Worker 已结束，但没有找到 Flow PR",
   });
+}
+
+export function resolveGatePlan(snapshot, choice) {
+  const gate = decideNext(snapshot);
+  if (gate.type !== "await_gate") {
+    if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) {
+      return { stale: true, gateId: snapshot.pendingGate.id, resolution: "stale", say: "Gate 已过时（情况已变化），已继续" };
+    }
+    return { error: "当前没有待决的 Gate" };
+  }
+  if (!(gate.options ?? []).some((option) => option.id === choice)) {
+    return { error: `invalid Gate choice: ${choice ?? "(missing)"}` };
+  }
+  return { gate, choice };
 }
 
 export function parseRunReceipt(result) {
@@ -1163,29 +1185,33 @@ async function execOpenGate(flowId, action) {
 
 async function execResolveGate(flowId, action) {
   const snapshot = await collectSnapshot(flowId);
-  const gate = decideNext(snapshot);
-  if (gate.type !== "await_gate") throw new Error("当前没有待决的 Gate");
-  if (!(gate.options ?? []).some((option) => option.id === action.choice)) throw new Error(`invalid Gate choice: ${action.choice ?? "(missing)"}`);
-  await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", action.choice, "--json"]);
-  if (gate.kind === "review") {
-    const label = (gate.options ?? []).find((option) => option.id === action.choice)?.label ?? action.choice;
-    await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate round=${gate.round} choice=${action.choice} -->\n用户选择：${label}`]);
-    if (action.choice === "pr") await execSetStage(flowId, "pr");
-    if (action.choice === "stop") await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
-    return { choice: action.choice, say: action.choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr" : action.choice === "fix" ? "用户选择：再修一轮" : `用户选择：停止，Flow #${flowId} 已停止` };
+  const plan = resolveGatePlan(snapshot, action.choice);
+  if (plan.error !== undefined) throw new Error(plan.error);
+  if (plan.stale === true) {
+    await callOrca("orchestration", ["gate-resolve", "--id", String(plan.gateId), "--resolution", plan.resolution, "--json"]);
+    return { say: plan.say };
   }
-  if (action.choice === "retry" || action.choice === "reroute") {
+  const gate = plan.gate, choice = plan.choice;
+  await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
+  if (gate.kind === "review") {
+    const label = (gate.options ?? []).find((option) => option.id === choice)?.label ?? choice;
+    await callGh(["issue", "comment", String(flowId), "--body", `<!-- flow:gate round=${gate.round} choice=${choice} -->\n用户选择：${label}`]);
+    if (choice === "pr") await execSetStage(flowId, "pr");
+    if (choice === "stop") await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
+    return { choice, say: choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr" : choice === "fix" ? "用户选择：再修一轮" : `用户选择：停止，Flow #${flowId} 已停止` };
+  }
+  if (choice === "retry" || choice === "reroute") {
     const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];
     const dispatch = await execDispatch(flowId, { ...gate.retry, route });
-    return { choice: action.choice, ...dispatch, say: dispatch.rejected ? dispatch.say : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）` };
+    return { choice, ...dispatch, say: dispatch.rejected ? dispatch.say : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）` };
   }
-  if (action.choice === "skip") {
+  if (choice === "skip") {
     const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
     for (const number of numbers) await callGh(issueEditArgs(number, "flow:skipped"));
-    return { choice: action.choice, say: `已放下票 #${numbers[0]}${numbers.length > 1 ? `（连带 ${numbers.slice(1).map((number) => `#${number}`).join("、")}）` : ""}，其他票继续` };
+    return { choice, say: `已放下票 #${numbers[0]}${numbers.length > 1 ? `（连带 ${numbers.slice(1).map((number) => `#${number}`).join("、")}）` : ""}，其他票继续` };
   }
   await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
-  return { choice: action.choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
+  return { choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
 }
 
 async function execSetStage(flowId, stage) {

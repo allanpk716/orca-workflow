@@ -74,6 +74,8 @@ the WSL2 host in Orca for Windows, then run every command below in that host's
 WSL terminal. The repository, toolchain, and agents all stay inside WSL;
 Claude Code is not required.
 
+Last verified: 2026-12-20, Ubuntu 24.04, Orca for Windows 1.4.316, codex 0.164.0, orca-workflow commit 67592f6.
+
 When this README shows a `/flow …` command, use `$flow …` in codex instead.
 For example, check the version with `$flow version`, or merge a completed Flow
 with `$flow merge <ID>`. codex 0.164.0 does not recognize the `/flow …` form.

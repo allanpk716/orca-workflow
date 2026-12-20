@@ -27,7 +27,7 @@ function issue(number, overrides = {}) {
   };
 }
 
-function makeStatusIo({ ready = [] } = {}) {
+function makeStatusIo({ active = [], ready = [], views = {}, summaries = {} } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
   return {
@@ -35,13 +35,24 @@ function makeStatusIo({ ready = [] } = {}) {
     gh: async (args) => {
       record("gh", args[0], args);
       if (args[0] === "issue" && args[1] === "list") {
-        return JSON.stringify(args[5] === "flow:ready" ? ready : []);
+        return JSON.stringify(args[5] === "flow:ready" ? ready : active);
+      }
+      if (args[0] === "issue" && args[1] === "view") {
+        const id = Number(args[2]);
+        return JSON.stringify(views[id] ?? issue(id, {
+          labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }],
+        }));
       }
       if (args[0] === "api" && String(args[1]).startsWith("repos/")) {
-        return JSON.stringify({ completed: 4, total: 14 });
+        const id = Number(String(args[1]).split("/").at(-1));
+        if (summaries[id] instanceof Error) throw summaries[id];
+        return JSON.stringify(summaries[id] ?? { completed: 4, total: 14 });
       }
       if (args[0] === "api" && args[1] === "graphql") {
-        return JSON.stringify({ data: { repository: { issues: { nodes: [], pageInfo: { hasNextPage: false } } } } });
+        const numberQuery = args.some((arg) => arg.startsWith("number="));
+        return JSON.stringify(numberQuery
+          ? { data: { repository: { issue: { subIssues: { nodes: [] } } } } }
+          : { data: { repository: { issues: { nodes: [], pageInfo: { hasNextPage: false } } } } });
       }
       if (args[0] === "pr" && args[1] === "list") {
         return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "MERGED" }]);
@@ -54,6 +65,8 @@ function makeStatusIo({ ready = [] } = {}) {
     },
     orca: async (command, args) => {
       record("orca", command, args);
+      if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
+      if (command === "terminal" && args[0] === "list") return { terminals: [] };
       return {};
     },
   };
@@ -385,11 +398,96 @@ test("watchStatus renders the shared model read-only with the route interval", a
     "Watch 12:05:06 · 每 1s 刷新",
     "",
     "【需要你处理 1】",
-    "1. #7 已合并，未清理",
+    "1. #7 stage:pr 票 4/14 · 已合并，未清理",
     "   → /flow",
   ]);
   assert.equal(io.calls.some(({ command }) => ["rm", "branch", "push"].includes(command)), false);
   assert.equal(io.calls.some(({ tool, command, args }) => tool === "gh" && command === "issue" && ["edit", "close"].includes(args[1])), false);
+});
+
+test("watchStatus keeps active action progress in the running group only", async () => {
+  const active = issue(7, { title: "Fix greeting output", labels: [
+    { name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" },
+  ] });
+  const lines = await watchStatus({
+    ...makeStatusIo({ active: [active] }),
+    now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
+    readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+    stdout: { isTTY: false, columns: 100 },
+  });
+  assert.deepEqual(lines, [
+    "Watch 12:05:06 · 每 1s 刷新",
+    "",
+    "【需要你处理 1】",
+    "1. #7 已中断",
+    "   → /flow resume 7",
+    "",
+    "【运行中 1】",
+    "#7 Fix greeting output",
+    "  ✓设计 ●实现 ○审查 ○PR",
+    "  票 4/14 · 已中断",
+  ]);
+  assert.equal(lines.filter((line) => line.includes("4/14")).length, 1);
+});
+
+test("renderWatch keeps a human-ticket order hint visible on narrow screens", () => {
+  const label = "#7 等人工票 #12：#8（Second Flow）合并到 main 后关闭本票";
+  const model = renderModel({
+    actions: [{
+      flowId: 7, tier: 1, status: "human_ticket", text: `${label} → https://example.test/issues/12`,
+      label, action: "https://example.test/issues/12", command: null,
+      link: "https://example.test/issues/12", index: 1, hint: "先 /flow merge 8", active: true,
+    }],
+  });
+  const lines = renderWatch(model, { now: sampleNow, color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    truncateDisplay(`1. ${label}`, 40),
+    "   先 /flow merge 8",
+    "   → https://example.test/issues/12",
+  ]);
+  assertWithinWidth(lines, 40);
+});
+
+test("renderWatch does not repeat a short human-ticket order hint in the label", () => {
+  const label = "#7 等人工票 #12：等 #8";
+  const hint = "先 /flow merge 8";
+  const lines = renderWatch(renderModel({
+    actions: [{
+      flowId: 7, tier: 1, status: "human_ticket", text: `${label} → ${hint} → https://example.test/issues/12`,
+      label: `${label} → ${hint}`, action: "https://example.test/issues/12", command: null,
+      link: "https://example.test/issues/12", index: 1, hint, active: true,
+    }],
+  }), { now: sampleNow, color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    `1. ${label}`,
+    `   ${hint}`,
+    "   → https://example.test/issues/12",
+  ]);
+  assertWithinWidth(lines, 40);
+});
+
+test("renderWatch keeps a ready Flow's completion wording whole at 40 columns", () => {
+  const lines = renderWatch(renderModel({
+    actions: [{
+      flowId: 60, tier: 3, status: "pr_open", text: "#60 已完成 · 只差合并 → /flow merge 60",
+      label: "#60 已完成 · 只差合并", action: "/flow merge 60", command: "/flow merge 60",
+      link: null, index: 1, progress: "stage:pr 票 3/3", active: false, hint: null,
+    }],
+  }), { now: sampleNow, color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    "1. #60 已完成 · 只差合并",
+    "   → /flow merge 60",
+  ]);
+  assertWithinWidth(lines, 40);
 });
 
 test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
@@ -412,7 +510,7 @@ test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
       sgr(90, "Watch 12:05:06 · 每 1s 刷新"),
       "",
       sgr(33, "【需要你处理 1】"),
-      sgr(33, "1. #7 已合并，未清理"),
+      sgr(33, "1. #7 stage:pr 票 4/14 · 已合并，未清理"),
       sgr(33, "   → /flow"),
     ]);
     assertWithinWidth(colored.map(visibleText), 40);

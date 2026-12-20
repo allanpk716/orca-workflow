@@ -224,6 +224,26 @@ test("rebase Worker done while the PR is still conflicting → retry attempt 2",
   });
 });
 
+test("PR and rebase failure Gates advise retry without evidence", () => {
+  const pr = { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" };
+  const prGate = decideNext(snapshot({
+    flow: { stage: "pr" },
+    tasks: [{ ...task("pr", "done"), attempt: 2 }],
+  }));
+  assert.equal(
+    prGate.question,
+    "PR 第 2 次失败：PR Worker 已结束，但没有找到 Flow PR\n系统建议：再试一次",
+  );
+  const rebaseGate = decideNext(snapshot({
+    flow: { stage: "pr" }, pr,
+    tasks: [{ ...task("pr", "done"), attempt: 2, rebase: true }],
+  }));
+  assert.equal(
+    rebaseGate.question,
+    "rebase 解冲突 第 2 次失败：rebase Worker 已结束，但 PR 仍与 base 冲突\n系统建议：再试一次",
+  );
+});
+
 test("rebase Worker done and the PR is mergeable again → finish on the next tick", () => {
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "MERGEABLE" },

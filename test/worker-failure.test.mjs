@@ -4,16 +4,22 @@ import test from "node:test";
 import {
   DEFAULT_ROUTES_TEXT,
   FAILURE_OPTIONS_STAGE,
-  FAILURE_OPTIONS_TICKET,
   STALL_MS,
   decideNext,
   parseRoutes,
+  progressReport,
+  resolveGatePlan,
   skipCascade,
   withWorkerState,
 } from "../skills/flow/flowctl.mjs";
 
 const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
 const now = 1_700_000_000_000;
+const ticketFailureOptions = [
+  { id: "retry", label: "再试一次" },
+  { id: "reroute", label: "先改 Route 再试" },
+  { id: "skip", label: "放下 #5，其他票继续" },
+];
 
 function ticket(number, overrides = {}) {
   return { number, state: "open", skipped: false, blockedBy: [], ...overrides };
@@ -49,9 +55,26 @@ test("票实现第 2 次仍失败 → 打开失败 Gate，可重试到第 3 次"
     tickets: [ticket(5)], tasks: [task({ attempt: 2, result: "worker crashed" })],
   })), {
     type: "open_gate", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
-    options: FAILURE_OPTIONS_TICKET, routeKey: "implement", ticket: 5,
+    options: ticketFailureOptions, routeKey: "implement", ticket: 5,
     retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
   });
+});
+
+test("失败 Gate 的 skip 文案写明连带放下的票", () => {
+  const action = decideNext(snapshot({
+    tickets: [ticket(5), ticket(6, { blockedBy: [5] }), ticket(7, { blockedBy: [6] })],
+    tasks: [task({ attempt: 2 })],
+  }));
+  assert.deepEqual(action.options, [
+    { id: "retry", label: "再试一次" },
+    { id: "reroute", label: "先改 Route 再试" },
+    { id: "skip", label: "放下 #5（连带放下 #6、#7），其他票继续" },
+  ]);
+});
+
+test("失败 Gate 的 skip 文案在无下游票时写明当前票", () => {
+  const action = decideNext(snapshot({ tickets: [ticket(5)], tasks: [task({ attempt: 2 })] }));
+  assert.equal(action.options.find((option) => option.id === "skip")?.label, "放下 #5，其他票继续");
 });
 
 test("已有 pending Gate 时失败 Gate 变为 await_gate 并带 gateId", () => {
@@ -59,7 +82,7 @@ test("已有 pending Gate 时失败 Gate 变为 await_gate 并带 gateId", () =>
     tickets: [ticket(5)], tasks: [task({ attempt: 2 })], pendingGate: { id: "gate_9" },
   })), {
     type: "await_gate", gateId: "gate_9", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
-    options: FAILURE_OPTIONS_TICKET, routeKey: "implement", ticket: 5,
+    options: ticketFailureOptions, routeKey: "implement", ticket: 5,
     retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
   });
 });
@@ -186,6 +209,75 @@ test("withWorkerState：按 taskId 和 terminal handle 关联 Worker 状态", ()
 });
 
 test("失败 Gate 选项 id：票是 retry/reroute/skip，非票单元是 retry/reroute/stop", () => {
-  assert.deepEqual(FAILURE_OPTIONS_TICKET.map((option) => option.id), ["retry", "reroute", "skip"]);
+  assert.deepEqual(ticketFailureOptions.map((option) => option.id), ["retry", "reroute", "skip"]);
   assert.deepEqual(FAILURE_OPTIONS_STAGE.map((option) => option.id), ["retry", "reroute", "stop"]);
+});
+
+test("resolve_gate：过时 Gate 直接 resolve，真没有待决 Gate 仍报错", () => {
+  const movedOn = snapshot({
+    tickets: [ticket(5, { state: "closed" }), ticket(8, { blockedBy: [5] })],
+  });
+  assert.deepEqual(resolveGatePlan({ ...movedOn, pendingGate: { id: "gate_9" } }, "retry"), {
+    stale: true, gateId: "gate_9", resolution: "stale", say: "Gate 已过时（情况已变化），已继续",
+  });
+  assert.deepEqual(resolveGatePlan(movedOn, "retry"), { error: "当前没有待决的 Gate" });
+});
+
+test("resolve_gate：人工票通知集合变化时不误判待决 Gate 过时", () => {
+  const plan = resolveGatePlan(snapshot({
+    tickets: [ticket(61), ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    tasks: [task({ ticket: 61, attempt: 2 })],
+    awaitHumans: [{ tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 }],
+    pendingGate: { id: "gate_9", createdAt: now - 2 * 60 * 60_000 },
+  }), "retry");
+
+  assert.equal(plan.error, undefined);
+  assert.equal(plan.stale, undefined);
+  assert.equal(plan.choice, "retry");
+  assert.equal(plan.gate.type, "await_gate");
+  assert.equal(plan.gate.gateId, "gate_9");
+});
+
+test("next：有效 Gate 期间人工票集合变化时先 notify_human，不判过时", () => {
+  const state = snapshot({
+    tickets: [ticket(61), ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    tasks: [task({ ticket: 61, attempt: 2 })],
+    awaitHumans: [{ tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 }],
+    pendingGate: { id: "gate_9", createdAt: now - 2 * 60 * 60_000 },
+  });
+
+  const action = decideNext(state);
+  assert.notEqual(action.type, "resolve_gate");
+  assert.notEqual(action.choice, "stale");
+  assert.deepEqual(action, { type: "notify_human", tickets: [65], blocked: [] });
+
+  state.awaitHumans.push({ tickets: [65], createdAt: now - 60 * 60_000 });
+  assert.equal(decideNext(state).type, "await_gate");
+});
+
+test("next：过时 Gate 先 resolve，进度不再显示等待 Gate", () => {
+  const state = snapshot({
+    tickets: [ticket(61, { state: "closed" }), ticket(62)],
+    pendingGate: {
+      id: "gate_old",
+      question: "票 #61 实现 第 2 次失败：boom",
+      createdAt: now - 8 * 60 * 60_000,
+    },
+  });
+
+  assert.deepEqual(decideNext(state), {
+    type: "resolve_gate",
+    choice: "stale",
+    stale: true,
+    gateId: "gate_old",
+    resolution: "stale",
+    say: "Gate 已过时（情况已变化），已继续",
+  });
+
+  const report = progressReport({ ...state, pendingGate: null });
+  assert.doesNotMatch(report.text, /等待你：Gate/);
+  assert.match(report.text, /#61 已完成、#62 待做/);
+  assert.deepEqual(decideNext({ ...state, pendingGate: null }), {
+    type: "dispatch", stage: "implement", ticket: 62, attempt: 1, route: routes.routes.implement,
+  });
 });

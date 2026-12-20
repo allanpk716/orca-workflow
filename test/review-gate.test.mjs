@@ -148,16 +148,17 @@ test("旧轮次已完成审查任务不影响第 2 轮判断", () => {
   })).findingsRound, 2);
 });
 
-test("flowTasks 解析 round/findings 尾段，gate 任务不属于任何 Stage", () => {
+test("flowTasks 解析 round/findings 尾段，gate 任务被丢弃", () => {
   const tasks = flowTasks(7, { tasks: [
     { id: "task_review", task_title: "flow-7 review attempt=1 round=2", status: "completed", result: null },
     { id: "task_fix", task_title: "flow-7 implement attempt=1 findings=3", status: "completed", result: null },
     { id: "task_gate", task_title: "flow-7 gate round=2", status: "dispatched", result: null },
+    { id: "task_failure_gate", task_title: "flow-7 gate failure", status: "dispatched", result: null },
     { id: "task_old", task_title: "flow-7 review attempt=1", status: "completed", result: null },
   ] });
   assert.equal(tasks.find((entry) => entry.id === "task_review").round, 2);
   assert.equal(tasks.find((entry) => entry.id === "task_fix").findingsRound, 3);
-  assert.equal(tasks.find((entry) => entry.id === "task_gate").stage, null);
+  assert.equal(tasks.some((entry) => entry.id === "task_gate" || entry.id === "task_failure_gate"), false);
   assert.equal(tasks.find((entry) => entry.id === "task_old").round, undefined);
   assert.equal(tasks.some((entry) => ["diagnose", "implement", "review", "pr"].includes(entry.stage)), true);
 });

@@ -19,7 +19,7 @@ const now = 1_700_000_000_000;
 const commentUrl = "https://github.com/allanpk716/orca-workflow/issues/7#issuecomment-123";
 
 function ticket(number, overrides = {}) {
-  return { number, state: "open", skipped: false, blockedBy: [], ...overrides };
+  return { number, state: "open", skipped: false, human: false, blockedBy: [], ...overrides };
 }
 
 function task(overrides = {}) {
@@ -30,7 +30,7 @@ function snapshot(overrides = {}) {
   return {
     flow: { id: 7, kind: "feature", status: "active", stage: "implement", title: "Progress reporting" },
     tickets: [], reviews: [], pendingGate: null, commits: 0, commitRefs: [], fixRounds: [],
-    gateChoices: [], designDone: false, designSessions: [], lastEvent: null,
+    gateChoices: [], awaitHumans: [], designDone: false, designSessions: [], lastEvent: null,
     routes, run: { id: "run_1" }, tasks: [], now, ...overrides,
   };
 }
@@ -71,6 +71,52 @@ test("progressReport：票状态、active 任务和最近输出", () => {
   assert.match(report.text, /#4 已放下/);
   assert.match(report.text, /Stage review，第 1 轮，attempt 1，最近输出 无输出记录/);
   assert.match(report.text, /Stage implement，票 #2，attempt 2，最近输出 5m 前/);
+});
+
+test("progressReport：人工票等待显示待你完成、挡住的票和已等时长", () => {
+  const report = progressReport(snapshot({
+    tickets: [
+      ticket(60, { human: true }),
+      ticket(63, { blockedBy: [60] }),
+      ticket(64, { blockedBy: [60] }),
+    ],
+    awaitHumans: [{ tickets: [60], createdAt: now - 8 * 60 * 60_000 }],
+  }));
+  assert.match(report.text, /#60 待你完成/);
+  assert.match(report.text, /等待你：完成人工票 #60（挡住 #63、#64）（已等 8h）/);
+});
+
+test("progressReport：人工票等待时长取最早通知，集合变化后不清零", () => {
+  const report = progressReport(snapshot({
+    tickets: [ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    awaitHumans: [
+      { tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 },
+      { tickets: [65], createdAt: now - 60_000 },
+    ],
+  }));
+
+  assert.match(report.text, /等待你：完成人工票 #65（挡住 无）（已等 2h）/);
+});
+
+test("progressReport：待决 Gate 等待行按创建时间显示时长", () => {
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "review" },
+    reviews: [{ round: 2, findings: 3, tradeoff: false }],
+    pendingGate: { id: "gate_1", question: "审查第 2 轮后仍有 3 条 findings", createdAt: now - 8 * 60 * 60_000 },
+  }));
+  assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings（已等 8h）/);
+});
+
+test("progressReport：Gate 与人工票等待可以同时出现，长问题截断", () => {
+  const question = "长".repeat(100);
+  const report = progressReport(snapshot({
+    tickets: [ticket(60, { human: true }), ticket(63, { blockedBy: [60] })],
+    awaitHumans: [{ tickets: [60], createdAt: now - 8 * 60 * 60_000 }],
+    pendingGate: { id: "gate_1", question, createdAt: now - 8 * 60 * 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(gateLine, `等待你：Gate——${"长".repeat(80)}…（已等 8h）`);
+  assert.match(report.text, /等待你：完成人工票 #60（挡住 #63）（已等 8h）/);
 });
 
 test("progressReport：fix Flow 没有票也不报错", () => {

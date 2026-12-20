@@ -575,10 +575,9 @@ export function flowStatusLine(flow, info = {}) {
 }
 const ticketProgress = (info) =>
   Number(info.tickets?.total ?? 0) > 0 ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}` : "-";
-const dependencyHint = (id, state) =>
-  state?.status === "pr_open"
-    ? `先 /flow merge ${id}`
-    : ["done", "merged", "cleanup_failed"].includes(state?.status)
+const activeText = (flow, info) => info.coordinatorOnline ? `stage:${flow.stage ?? "?"}` : "已中断";
+const dependencyHint = (id, state) => state?.status === "pr_open" ? `先 /flow merge ${id}` :
+  ["done", "merged", "cleanup_failed"].includes(state?.status)
       ? ""
       : `等 #${id} 完成（当前 ${state?.description ?? "状态未知"}）`;
 const humanReason = (ticket) => String(ticket?.title ?? "").trim().replace(/^人工[：:]\s*/, "") || null;
@@ -930,7 +929,7 @@ const summarizeQuestion = (question) => {
   const failure = /第 \d+ 次失败(?:（[^）]+）)?：(.+)/.exec(lines[0] ?? "");
   const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
   const event = (failure?.[1] ?? lines[0] ?? "需要你决定").replace(/Worker 已结束，但 \S+ 上没有.*的提交/,
-    evidence ? "Worker 跑完了，但没认出它的提交" : "Worker 跑完了，但分支上没有新提交");
+    evidence ? "Worker 跑完了，但没找到符合要求的提交" : "Worker 跑完了，但分支上没有新提交");
   const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
     (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次") : "查看选项后决定");
   const clip = (value, limit) => {
@@ -2038,11 +2037,10 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
       rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
     }
   const flowStates = new Map(
-    rows.map(({ flow, status, state }) => [flow.id, {
+    rows.map(({ flow, info, status, state }) => [flow.id, {
       status,
-      description: status === "active"
-        ? `stage:${flow.stage ?? "?"}`
-        : `${state?.description ?? "状态未知"}`.split("：")[0],
+      description:
+        status === "active" ? activeText(flow, info) : `${state?.description ?? "状态未知"}`.split(" → ")[0].split("：")[0],
     }]),
   );
   for (const row of rows) {

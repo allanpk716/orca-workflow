@@ -671,6 +671,76 @@ test("collectStatus keeps dependency order hints short", async () => {
   ]);
 });
 
+test("collectStatus keeps a conflicting dependency hint free of commands and links", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const dependency = issue(8, { title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  const view = { ...activeFlow, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] };
+  const io = makeStatusIo({
+    active: [activeFlow], ready: [dependency], views: { 7: view },
+    summaries: { 7: { completed: 1, total: 3 }, 8: { completed: 3, total: 3 } },
+  });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number=7"))) {
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{
+        number: 12, state: "OPEN", url: "https://example.test/issues/12", title: "人工：#8 合并到 main 后关闭本票",
+      }] } } } } });
+    }
+    if (args[0] === "pr" && args[1] === "list" && args.includes("flow-8")) {
+      return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      return JSON.stringify({
+        number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false,
+        mergeable: "CONFLICTING", statusCheckRollup: [],
+      });
+    }
+    return originalGh(args);
+  };
+  assert.deepEqual(await collectStatus(io), [
+    "需要你处理：",
+    "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
+      "→ 等 #8 完成（当前 PR 与 main 冲突） → https://example.test/issues/12",
+    "2. #8 stage:pr 票 3/3 · PR 与 main 冲突 → /flow resume 8",
+  ]);
+});
+
+test("collectStatus says an interrupted dependency must be resumed", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const dependency = issue(8, { title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const view = { ...activeFlow, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] };
+  const io = makeStatusIo({
+    active: [activeFlow, dependency], views: { 7: view },
+    summaries: { 7: { completed: 1, total: 3 }, 8: { completed: 2, total: 3 } },
+  });
+  const originalOrca = io.orca;
+  io.orca = async (command, args) => {
+    if (command === "terminal" && args[0] === "list") {
+      return {
+        terminals: args.includes("path:/worktrees/flow-7")
+          ? [{ handle: "term_coord", worktreePath: "/worktrees/flow-7", verdict: "live" }]
+          : [],
+      };
+    }
+    return originalOrca(command, args);
+  };
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number=7"))) {
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{
+        number: 12, state: "OPEN", url: "https://example.test/issues/12", title: "人工：#8 合并到 main 后关闭本票",
+      }] } } } } });
+    }
+    return originalGh(args);
+  };
+  assert.deepEqual(await collectStatus(io), [
+    "需要你处理：",
+    "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
+      "→ 等 #8 完成（当前 已中断） → https://example.test/issues/12",
+    "2. #8 stage:implement 票 2/3 · 已中断 → /flow resume 8",
+  ]);
+});
+
 test("collectStatus isolates an unclaimed-issue query failure", async () => {
   const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }] });
   const io = makeStatusIo({ active: [activeFlow], unclaimed: new Error("GraphQL timeout") });

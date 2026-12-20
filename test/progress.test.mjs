@@ -155,8 +155,26 @@ test("progressReport：#52 失败 Gate 压成人话并保留提交证据", () =>
   const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
   assert.equal(
     gateLine,
-    "等待你：Gate——第 1 轮修复 Worker 跑完了，但没认出它的提交；" +
+    "等待你：Gate——第 1 轮修复 Worker 跑完了，但没找到符合要求的提交；" +
       "证据：1717cc0 Review-Fix round=1 #52: fix parsing；建议选：再试一次，先看证据（已等 1m）",
+  );
+});
+
+test("progressReport：提交证据属于别的票时不预设认出失败", () => {
+  const question = [
+    "票 #12 的实现 第 2 次失败：票 #12 的实现 Worker 已结束，但 flow-7 上没有引用 #12 的提交",
+    "flow 分支上最近的提交：",
+    "abc1234 feat: ticket #11 done (#11)",
+  ].join("\n");
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "implement" },
+    pendingGate: { id: "gate_1", question, createdAt: now - 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(
+    gateLine,
+    "等待你：Gate——票 #12 的实现 Worker 跑完了，但没找到符合要求的提交；" +
+      "证据：abc1234 feat: ticket #11 done (#11)；建议选：再试一次，先看证据（已等 1m）",
   );
 });
 

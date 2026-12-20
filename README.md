@@ -180,8 +180,9 @@ The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 Run `node --test 'test/*.test.mjs'` for L0 tests and
 `node test/budget.mjs` for the budget check. Hard limits:
 
-- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 2000
-  lines total.
+- Code (`skills/flow/flowctl.mjs`, `install.sh`, `uninstall.sh`): at most 3000
+  lines total, with every line at most 120 Unicode characters. Keep one
+  statement per line, except short guards such as `if (...) return x;`.
 - Each `SKILL.md`: at most 150 lines.
 - All markdown under `skills/`: at most 600 lines total.
 

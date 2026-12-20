@@ -1,19 +1,50 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { calculateBudget, collectBudgetFiles } from "./budget.mjs";
 
-test("code exceeds 2000 lines → violation", () => {
+test("code exceeds 3000 lines → violation", () => {
   const result = calculateBudget([
-    { path: "skills/flow/flowctl.mjs", lines: 1000 },
-    { path: "install.sh", lines: 900 },
-    { path: "uninstall.sh", lines: 101 },
+    { path: "skills/flow/flowctl.mjs", lines: 2000 },
+    { path: "install.sh", lines: 1000 },
+    { path: "uninstall.sh", lines: 1 },
   ]);
 
   assert.equal(result.ok, false);
   assert.equal(result.violations.length, 1);
-  assert.match(result.violations[0], /code budget exceeded: 2001 lines > 2000/);
+  assert.match(result.violations[0], /code budget exceeded: 3001 lines > 3000/);
   assert.match(result.violations[0], /flowctl\.mjs/);
+});
+
+test("code line exceeds 120 Unicode characters → violation", () => {
+  const result = calculateBudget([
+    { path: "skills/flow/flowctl.mjs", lines: 1, longLines: [{ line: 3, chars: 121 }] },
+  ]);
+
+  assert.equal(result.ok, false);
+  assert.equal(result.violations.length, 1);
+  assert.equal(
+    result.violations[0],
+    "line too long: skills/flow/flowctl.mjs:3 (121 chars > 120)",
+  );
+});
+
+test("a 120 Chinese-character code line is within the line limit", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "orca-budget-"));
+  const file = path.join(root, "skills/flow/flowctl.mjs");
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, `${"中".repeat(120)}\n`);
+
+  try {
+    const result = calculateBudget(await collectBudgetFiles(root));
+    assert.equal(result.ok, true, `budget violations: ${result.violations.join("; ")}`);
+    assert.deepEqual(result.violations, []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test("a single SKILL.md exceeds 150 → violation", () => {

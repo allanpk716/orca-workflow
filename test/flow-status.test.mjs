@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-  classifyFlow,
   collectStatus,
+  flowState,
   flowStatusLine,
   liveCoordinatorHandles,
   statusFlows,
@@ -14,6 +14,11 @@ import {
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
+}
+
+function classification(flow, info) {
+  const { status, description } = flowState(flow, info);
+  return { status, description };
 }
 
 const WORKTREE = "/worktrees/flow-7";
@@ -93,12 +98,12 @@ test("flow status lines cover every user-visible state", () => {
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: null }), "#7  fix  Fix greeting output  stage:pr  票 4/14  未找到 PR → /flow resume 7");
 });
 
-test("classifyFlow reports the internal state behind each line", () => {
-  assert.deepEqual(classifyFlow({ id: 7, status: "active" }, { coordinatorOnline: true }), { status: "active", description: "Coordinator 在线" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u", mergeable: "MERGEABLE" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "CONFLICTING" } }), { status: "pr_conflict", description: "PR 与 main 冲突 → /flow resume 7" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "UNKNOWN" } }), { status: "pr_mergeable_unknown", description: "PR 合并状态检查中，稍后再看" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR → /flow resume 7" });
+test("flowState reports the internal state behind each line", () => {
+  assert.deepEqual(classification({ id: 7, status: "active" }, { coordinatorOnline: true }), { status: "active", description: "Coordinator 在线" });
+  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u", mergeable: "MERGEABLE" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
+  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "CONFLICTING" } }), { status: "pr_conflict", description: "PR 与 main 冲突 → /flow resume 7" });
+  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "UNKNOWN" } }), { status: "pr_mergeable_unknown", description: "PR 合并状态检查中，稍后再看" });
+  assert.deepEqual(classification({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR → /flow resume 7" });
 });
 
 test("Coordinator is online only for a live terminal handle from this worktree", async () => {

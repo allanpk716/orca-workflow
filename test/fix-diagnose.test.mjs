@@ -15,7 +15,6 @@ import {
   parseWorkerReceipt,
   parseReviewMarkers,
   parseRoutes,
-  renderReviewMarker,
 } from "../skills/flow/flowctl.mjs";
 
 function text(name) {
@@ -300,12 +299,10 @@ test("unknown Stage → escalate not implemented", () => {
   assert.deepEqual(action, { type: "escalate", message: "stage:design 尚未实现（见 #6/#8）" });
 });
 
-test("review markers render and parse back", () => {
-  assert.equal(renderReviewMarker({ round: 1, findings: 3, tradeoff: true }), "<!-- flow:review round=1 findings=3 tradeoff=yes -->");
-  assert.equal(renderReviewMarker({ round: 2, findings: 0, tradeoff: false }), "<!-- flow:review round=2 findings=0 tradeoff=no -->");
+test("literal review markers parse back", () => {
   assert.deepEqual(parseReviewMarkers([
     { body: "Findings:\n<!-- flow:review round=1 findings=3 tradeoff=yes -->\n- x" },
-    { body: renderReviewMarker({ round: 2, findings: 0, tradeoff: false }) },
+    { body: "<!-- flow:review round=2 findings=0 tradeoff=no -->" },
   ]), [
     { round: 1, findings: 3, tradeoff: true, url: null, details: "- x" },
     { round: 2, findings: 0, tradeoff: false, url: null, details: "" },

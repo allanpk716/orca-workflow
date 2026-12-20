@@ -6,7 +6,7 @@ import {
   callOrca,
   normalizeCatalog,
   parseRoutes,
-  validateRoutes,
+  validateRoute,
 } from "../skills/flow/flowctl.mjs";
 
 test("real Orca responses match the Route catalog contract", async () => {
@@ -50,7 +50,7 @@ test("real Orca responses match the Route catalog contract", async () => {
   assert.ok(claude.models.some((model) => model.id === "opus"));
 
   const catalog = normalizeCatalog(installed, [codex, claude]);
-  validateRoutes(parseRoutes(DEFAULT_ROUTES_TEXT), catalog);
+  for (const route of Object.values(parseRoutes(DEFAULT_ROUTES_TEXT).routes)) validateRoute(route, catalog);
 });
 
 test("real Orca keeps the status and stop response fields", async () => {

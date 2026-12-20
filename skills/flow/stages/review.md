@@ -11,6 +11,11 @@ Input: `git diff origin/{{BASE_BRANCH}}...HEAD` in {{WORKTREE}}, reviewed agains
 Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
 after `<!-- flow:diagnosis -->`).
 
+Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
+`install.sh`, `uninstall.sh`, report any line within 120 characters that
+contains multiple statements, except short guards such as `if (...) return x;`,
+as a Finding (ADR 0007).
+
 Deliverable — post exactly one comment on the Flow issue with `gh issue
 comment`. The first line must be exactly:
 

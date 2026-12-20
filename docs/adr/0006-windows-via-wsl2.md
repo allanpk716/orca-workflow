@@ -28,14 +28,14 @@ ADR 0001 规定 v1 只支持 macOS，并把"范围外扩到 Windows"列为前身
 ### 2026-12-20（Flow #77）
 
 NUC10 与 train3060 各自在 Ubuntu 24.04 WSL2 里先完成完整功能 Flow 实测；#81
-修复后，两台机器在 Flow #77 分支 `67592f6` 上重测受影响步骤，结论均为「通过」。
+修复后，两台机器在 Flow #77 merge commit（source branch `67592f6`）上重测受影响步骤，结论均为「通过」。
 
 | 机器 | Windows | WSL | Orca for Windows | codex | node | gh | orca-workflow | 用时 | 结论 |
 |---|---|---|---|---|---|---|---|---|---|
-| NUC10 | Windows 11 Pro 10.0.22621 | Ubuntu 24.04.1 LTS | 1.4.316 | 0.164.0 | v22.22.1 | 2.108.0 | `67592f6`（Flow #77 分支） | 沿用首测 | 通过 |
-| train3060 | Windows 10 Pro 22H2 (build 19045) | Ubuntu 24.04.5 LTS (WSL2) | 1.4.316 | 0.164.0 | v22.24.0 | 2.108.0 | `67592f6`（Flow #77 分支） | 沿用首测 | 通过 |
+| NUC10 | Windows 11 Pro 10.0.22621 | Ubuntu 24.04.1 LTS | 1.4.316 | 0.164.0 | v22.22.1 | 2.108.0 | Flow #77 merge commit (source branch `67592f6`) | 沿用首测 | 通过 |
+| train3060 | Windows 10 Pro 22H2 (build 19045) | Ubuntu 24.04.5 LTS (WSL2) | 1.4.316 | 0.164.0 | v22.24.0 | 2.108.0 | Flow #77 merge commit (source branch `67592f6`) | 沿用首测 | 通过 |
 
-用时沿用首测：NUC10 start→merge 11m12s（从第一次 `/flow` 尝试算起 14m25s）；
+用时沿用首测（首测在 `947fcdd` 上完成）：NUC10 start→merge 11m12s（从第一次 `/flow` 尝试算起 14m25s）；
 train3060 start→merge 18m47s。
 
 首测发现的本仓库问题均已由 #81 修复：README 补上 codex 里的 `$flow …`
@@ -47,3 +47,5 @@ train3060 start→merge 18m47s。
 - Orca for Windows 升级后，WSL host 里的 `orcad`/CLI 不会随之更新，需要手工部署并重启 WSL runtime。
 - Orca for Windows 的 `/S` 静默安装第一次可能不生效，需先结束 `Orca.exe` 和 `orca-sidecar.exe` 再安装。
 - Orca 1.4.316 的 CLI 没有 `host add`，添加 WSL host 只能在 GUI 里完成。
+
+另记录：非交互 shell 的 PATH 在代跑 preflight 时再次出现，判定为代跑链路问题，不计入。

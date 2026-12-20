@@ -160,6 +160,22 @@ test("progressReport：#52 失败 Gate 压成人话并保留提交证据", () =>
   );
 });
 
+test("progressReport：rebase 和 PR 失败 Gate 保留各自原因", () => {
+  const gateLine = (question) =>
+    progressReport(snapshot({
+      flow: { ...snapshot().flow, kind: "fix", stage: "pr" },
+      pendingGate: { id: "gate_1", question, createdAt: now - 60_000 },
+    })).text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(
+    gateLine("rebase 解冲突 第 2 次失败：rebase Worker 已结束，但 PR 仍与 base 冲突\n系统建议：再试一次"),
+    "等待你：Gate——rebase Worker 已结束，但 PR 仍与 base 冲突；建议选：再试一次（已等 1m）",
+  );
+  assert.equal(
+    gateLine("PR 第 2 次失败：PR Worker 已结束，但没有找到 Flow PR\n系统建议：再试一次"),
+    "等待你：Gate——PR Worker 已结束，但没有找到 Flow PR；建议选：再试一次（已等 1m）",
+  );
+});
+
 test("progressReport：多行审查 Gate question 压成一行可读的话", () => {
   const report = progressReport(snapshot({
     flow: { ...snapshot().flow, stage: "review" },

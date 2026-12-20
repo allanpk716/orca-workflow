@@ -928,10 +928,11 @@ const summarizeQuestion = (question) => {
     .map((line) => line.trim())
     .filter(Boolean);
   const failure = /第 \d+ 次失败(?:（[^）]+）)?：(.+)/.exec(lines[0] ?? "");
-  const event = (failure?.[1] ?? lines[0] ?? "需要你决定").replace(/Worker 已结束，但.*/, "Worker 跑完了，但没认出它的提交");
-  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
-    (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : "再试一次，先看证据") : "查看选项后决定");
   const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
+  const event = (failure?.[1] ?? lines[0] ?? "需要你决定").replace(/Worker 已结束，但 \S+ 上没有.*的提交/,
+    evidence ? "Worker 跑完了，但没认出它的提交" : "Worker 跑完了，但分支上没有新提交");
+  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
+    (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : evidence ? "再试一次，先看证据" : "再试一次") : "查看选项后决定");
   const clip = (value, limit) => {
     const characters = [...String(value)];
     return characters.length > limit ? `${characters.slice(0, limit).join("")}…` : String(value);
@@ -1019,9 +1020,8 @@ function failureGateOptions(tickets, ticket) {
 }
 
 function failureGate(snapshot, unit, last, reason, quota) {
-  const ticket = unit.dispatch.ticket,
-    pending = snapshot.pendingGate;
-  const advice = quota ? "等一会儿再重试" : /Worker 已结束/.test(reason) ? "再试一次，先看证据" : "再试一次";
+  const ticket = unit.dispatch.ticket, pending = snapshot.pendingGate;
+  const advice = quota ? "等一会儿再重试" : /^flow 分支上最近的提交：$/m.test(reason) ? "再试一次，先看证据" : "再试一次";
   return {
     type: pending ? "await_gate" : "open_gate",
     ...(pending ? { gateId: pending.id } : {}),
@@ -2042,7 +2042,7 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
       status,
       description: status === "active"
         ? `stage:${flow.stage ?? "?"}`
-        : `${state?.description ?? "状态未知"}`.split(" → ")[0],
+        : `${state?.description ?? "状态未知"}`.split("：")[0],
     }]),
   );
   for (const row of rows) {

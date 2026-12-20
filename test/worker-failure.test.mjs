@@ -138,7 +138,7 @@ test("票实现产出不合约定第 2 次仍不合约定 → 失败 Gate", () =
   assert.equal(action.type, "open_gate");
   assert.equal(action.kind, "failure");
   assert.match(action.question, /票 #5 实现 第 2 次失败/);
-  assert.match(action.question, /系统建议：再试一次，先看证据/);
+  assert.match(action.question, /系统建议：再试一次$/);
   assert.match(action.question, /flow 分支上没有新提交/);
 });
 

@@ -78,6 +78,23 @@ test("第 1 轮修复第 2 次失败 → 失败 Gate", () => {
   });
 });
 
+test("提交类失败 Gate 只在有提交证据时建议看证据", () => {
+  const failed = (recentCommits) => decideNext(snapshot({
+    reviews: [review(1, 2)], recentCommits,
+    tasks: [task("implement", "done", null, { findingsRound: 1, attempt: 2 })],
+  }));
+  assert.equal(
+    failed([]).question,
+    "第 1 轮修复 第 2 次失败：第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交\n" +
+      "flow 分支上没有新提交\n系统建议：再试一次",
+  );
+  assert.equal(
+    failed([{ sha: "1717cc0", subject: "Review-Fix round=1 #7: fix parsing" }]).question,
+    "第 1 轮修复 第 2 次失败：第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交\n" +
+      "flow 分支上最近的提交：\n1717cc0 Review-Fix round=1 #7: fix parsing\n系统建议：再试一次，先看证据",
+  );
+});
+
 test("第 1 轮修复提交后 → 派发第 2 轮审查；第 2 轮审查 active → wait", () => {
   assert.deepEqual(decideNext(snapshot({ reviews: [review(1, 2)], fixRounds: [1] })), {
     type: "dispatch", stage: "review", attempt: 1, round: 2,

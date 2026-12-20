@@ -44,6 +44,7 @@ test("gh graphql sub-issues keep the ticket snapshot fields", async () => {
     number: node.number,
     state: node.state.toLowerCase() === "closed" ? "closed" : "open",
     skipped: node.labels.nodes.some((label) => label.name === "flow:skipped"),
+    human: node.labels.nodes.some((label) => label.name === "ready-for-human"),
     blockedBy: node.blockedBy.nodes.map((entry) => entry.number),
   })));
 });

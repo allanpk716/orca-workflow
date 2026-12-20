@@ -13,6 +13,10 @@ Loop:
 1. Run `flowctl next <ID>`.
 2. Act on the returned action:
    - `wait` → run `flowctl wait <ID>`, then handle its result below.
+   - `await_human` → treat it exactly like `wait`: run `flowctl wait <ID>`,
+     then handle its result below and restart the loop. It is not a Gate and
+     not a failure; the user must finish the human `tickets` themselves, and
+     closing them lets the Flow continue.
    - `exit` → tell the user the reason and stop.
    - `escalate` → show `message` verbatim, then stop and wait for user
      instructions; if the user says continue, restart the loop.

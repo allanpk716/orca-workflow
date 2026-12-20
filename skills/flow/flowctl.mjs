@@ -216,6 +216,7 @@ export function ticketsFromGraphql(json) {
     number: node.number,
     state: String(node.state).toLowerCase() === "closed" ? "closed" : "open",
     skipped: (node.labels?.nodes ?? []).some((label) => label?.name === "flow:skipped"),
+    human: (node.labels?.nodes ?? []).some((label) => label?.name === "ready-for-human"),
     blockedBy: (node.blockedBy?.nodes ?? []).map((entry) => entry.number),
   }));
 }
@@ -305,6 +306,25 @@ export function skipCascade(tickets, ticket) {
     for (const child of children.get(id) ?? []) if (open.has(child) && !seen.has(child)) seen.add(child);
   }
   return [...seen].sort((left, right) => left - right);
+}
+
+function blockedByHumans(tickets, humans) {
+  const children = new Map();
+  for (const entry of tickets ?? []) {
+    for (const blocker of entry.blockedBy ?? []) children.set(blocker, [...(children.get(blocker) ?? []), entry.number]);
+  }
+  const live = new Set((tickets ?? []).filter((entry) => entry.state === "open" && !entry.skipped).map((entry) => entry.number));
+  const blocked = new Set();
+  for (const human of humans ?? []) {
+    const seen = new Set([human.number]);
+    const stack = [human.number];
+    while (stack.length > 0) {
+      for (const child of children.get(stack.pop()) ?? []) {
+        if (live.has(child) && !seen.has(child)) { seen.add(child); blocked.add(child); stack.push(child); }
+      }
+    }
+  }
+  return [...blocked].sort((left, right) => left - right);
 }
 
 export function candidateRunIds(flowId, runList) {
@@ -502,14 +522,28 @@ export function decideNext(snapshot) {
     const order = ticketOrder(tickets);
     if (order === null) return { type: "escalate", message: `Flow #${flow.id} 的票依赖有环：${tickets.map((entry) => entry.number).join(", ")}` };
     const byId = new Map(tickets.map((entry) => [entry.number, entry]));
-    const todo = order.filter((number) => byId.get(number).state === "open" && !byId.get(number).skipped);
-    if (todo.length === 0) return { type: "set_stage", stage: "review" };
-    const ticket = todo[0];
-    const tasks = (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
-    return settleUnit(snapshot, tasks, {
+    const settle = (ticket, tasks) => settleUnit(snapshot, tasks, {
       dispatch: { stage: "implement", ticket }, routeKey: "implement", label: `票 #${ticket} 实现`,
       done: () => (snapshot.commitRefs ?? []).includes(ticket) ? { type: "close_ticket", ticket } : null, failure: `票 #${ticket} 的实现 Worker 已结束，但 flow-${flow.id} 上没有引用 #${ticket} 的提交`,
     });
+    const tasksFor = (ticket) => (snapshot.tasks ?? []).filter((entry) => entry.stage === "implement" && entry.ticket === ticket);
+    const active = (snapshot.tasks ?? []).find((task) => task.status === "active" && task.stage === "implement" && task.ticket != null);
+    if (active !== undefined) return settle(active.ticket, tasksFor(active.ticket));
+    const ready = (entry) => entry.state === "open" && !entry.skipped && (entry.blockedBy ?? []).every((number) => {
+      const blocker = byId.get(number);
+      return blocker === undefined || blocker.state === "closed" || blocker.skipped;
+    });
+    const remaining = tickets.filter((entry) => entry.state === "open" && !entry.skipped);
+    if (remaining.length === 0) return { type: "set_stage", stage: "review" };
+    const candidates = order.map((number) => byId.get(number)).filter((entry) => ready(entry) && !entry.human);
+    const choice = candidates.find((entry) => tasksFor(entry.number).length > 0) ?? candidates[0];
+    if (choice === undefined) {
+      const humans = remaining.filter((entry) => entry.human);
+      if (humans.length === 0) return { type: "escalate", message: `Flow #${flow.id} 没有可派的票，也没有等待的人工票` };
+      const readyHumans = humans.filter(ready);
+      return { type: "await_human", tickets: readyHumans.map((entry) => entry.number), blocked: blockedByHumans(tickets, readyHumans) };
+    }
+    return settle(choice.number, tasksFor(choice.number));
   }
   const tasks = (snapshot.tasks ?? []).filter((task) => task.stage === flow.stage);
 

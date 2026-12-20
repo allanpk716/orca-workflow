@@ -82,6 +82,7 @@ Claude Code is not required.
 | in WSL: `orca --version` prints a version | add `~/.orca/cli/bin` to `PATH`; Orca for Windows installs the CLI there but does not put it on the default `PATH` |
 | in WSL: `git config user.name` and `git config user.email` print values | run `git config --global user.name <name>` and `git config --global user.email <email>` so worktree commits succeed |
 | in WSL: `codex --version` prints a version | install the codex CLI in WSL |
+| in WSL: `codex` starts without an update prompt | set `check_for_update_on_startup = false` in `~/.codex/config.toml`; an update prompt blocks unattended agent sessions |
 | `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL |
 
 Keep the repository in the WSL home directory; do not clone or move it under

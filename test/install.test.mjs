@@ -21,7 +21,7 @@ async function git(args, cwd) {
   });
 }
 
-async function commandStubs(root) {
+async function commandStubs(root, { authStatusFails = false } = {}) {
   const bin = path.join(root, "bin");
   const orca = path.join(bin, "orca");
   const gh = path.join(bin, "gh");
@@ -38,7 +38,7 @@ async function commandStubs(root) {
   await fs.writeFile(gh, [
     "#!/bin/sh",
     'case "$*" in',
-    '  "auth status") ;;',
+    `  "auth status") ${authStatusFails ? 'echo "not logged in" >&2; exit 1 ;;' : ";;"}`,
     '  "label list --json name --limit 200") echo "[]" ;;',
     '  "label create "*) ;;',
     "  *) echo 'unexpected gh call: '$* >&2; exit 2 ;;",
@@ -85,17 +85,63 @@ async function checkoutEnvironment() {
   return { root, home, config, external, checkout };
 }
 
-function run(args, env) {
+function run(args, env, cwd) {
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...env };
     delete childEnv.FLOW_ROUTES_FILE;
-    const child = spawn(process.execPath, [flowctl, ...args], { env: childEnv });
+    const child = spawn(process.execPath, [flowctl, ...args], { env: childEnv, cwd });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
+}
+
+async function targetRepository(root, origin) {
+  const repo = path.join(root, "target");
+  await fs.mkdir(repo, { recursive: true });
+  await git(["init", "--initial-branch=main"], repo);
+  await git(["remote", "add", "origin", origin], repo);
+  return repo;
+}
+
+function isolatedGitConfig(root) {
+  return {
+    GIT_CONFIG_GLOBAL: path.join(root, "empty-git-config"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+}
+
+const GIT_IDENTITY = [
+  ["user.name", "Test"],
+  ["user.email", "test@example.invalid"],
+];
+const HTTPS_CREDENTIAL_HELPER = ["credential.https://github.com/example/x.git.helper", "!gh auth git-credential"];
+
+function gitConfigEnv(entries) {
+  const env = { GIT_CONFIG_COUNT: String(entries.length) };
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return env;
+}
+
+async function preflightInRepository(env, repo, gitEntries = GIT_IDENTITY, stubs = {}) {
+  const bin = await commandStubs(env.root, stubs);
+  await fs.writeFile(path.join(env.root, "empty-git-config"), "");
+  return run(
+    ["preflight"],
+    {
+      HOME: env.home,
+      XDG_CONFIG_HOME: env.config,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      ...isolatedGitConfig(env.root),
+      ...gitConfigEnv(gitEntries),
+    },
+    repo,
+  );
 }
 
 test("install creates, updates, is idempotent, and uninstall removes only owned links", async () => {
@@ -160,15 +206,75 @@ test("install and preflight use the fixed checkout when the plugin registry is a
     }
     assert.equal(await fs.readFile(path.join(env.config, "orca-workflow", "routes"), "utf8"), DEFAULT_ROUTES_TEXT);
 
-    const bin = await commandStubs(env.root);
-    const preflight = await run(["preflight"], {
-      HOME: env.home,
-      XDG_CONFIG_HOME: env.config,
-      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-    });
+    const repo = await targetRepository(env.root, "https://github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo, [...GIT_IDENTITY, HTTPS_CREDENTIAL_HELPER]);
     assert.equal(preflight.code, 0);
     assert.match(preflight.stdout, /preflight: ok/);
     assert.match(preflight.stderr, /mattpocock-skills checkout .* differs from UPSTREAM .*; smoke-test before relying on it/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight fails with a fix when git identity is missing", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "https://github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo, []);
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /git identity is not configured/);
+    assert.match(preflight.stderr, /fix: run: git config --global user\.name <name> && git config --global user\.email <email>/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight fails with a fix when an https origin has no credential helper", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "https://github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo);
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /git has no credential helper for https:\/\/github\.com\/example\/x\.git/);
+    assert.match(preflight.stderr, /fix: run: gh auth setup-git/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight accepts an ssh origin without a credential helper", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "git@github.com:example/x.git");
+    const preflight = await preflightInRepository(env, repo);
+    assert.equal(preflight.code, 0);
+    assert.match(preflight.stdout, /preflight: ok/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight's gh auth fix includes git credential setup", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "https://github.com/example/x.git");
+    const preflight = await preflightInRepository(
+      env,
+      repo,
+      [...GIT_IDENTITY, HTTPS_CREDENTIAL_HELPER],
+      { authStatusFails: true },
+    );
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /gh auth status failed: not logged in/);
+    assert.match(preflight.stderr, /fix: run: gh auth login, then gh auth setup-git/);
   } finally {
     await fs.rm(env.root, { recursive: true });
   }
@@ -204,12 +310,8 @@ test("install tolerates a checkout that is not a git repository and preflight wa
       );
     }
 
-    const bin = await commandStubs(env.root);
-    const preflight = await run(["preflight"], {
-      HOME: env.home,
-      XDG_CONFIG_HOME: env.config,
-      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-    });
+    const repo = await targetRepository(env.root, "https://github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo, [...GIT_IDENTITY, HTTPS_CREDENTIAL_HELPER]);
     assert.equal(preflight.code, 0);
     assert.match(preflight.stderr, /mattpocock-skills checkout unknown differs from UPSTREAM .*; smoke-test before relying on it/);
   } finally {

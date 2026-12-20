@@ -36,3 +36,17 @@ test("README requires Node 22 and steers WSL away from Ubuntu's apt Node 18", as
   assert.match(nodeRows[1], /NodeSource|nvm/);
   assert.match(nodeRows[1], /do not use Ubuntu's apt `nodejs`/);
 });
+
+test("README's WSL table keeps the field-acceptance prerequisites", async () => {
+  const readme = await readFile("README.md");
+  const wslSection = readme.match(/### Windows \(WSL2\)\n\n([\s\S]*?)\n### Uninstall/)?.[1];
+  assert.ok(wslSection, "README must have a Windows (WSL2) install section");
+  for (const text of [
+    "gh auth setup-git",
+    "~/.orca/cli/bin",
+    "user.email",
+    "check_for_update_on_startup = false",
+  ]) {
+    assert.ok(wslSection.includes(text), `WSL section must keep: ${text}`);
+  }
+});

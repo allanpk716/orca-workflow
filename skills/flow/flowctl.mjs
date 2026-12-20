@@ -3349,7 +3349,7 @@ async function preflight() {
   try {
     await capture("gh", ["auth", "status"], { timeout: 15_000 });
   } catch (error) {
-    throw preflightFailure(`gh auth status failed: ${error.message}`, "run: gh auth login");
+    throw preflightFailure(`gh auth status failed: ${error.message}`, "run: gh auth login, then gh auth setup-git");
   }
   const home = process.env.HOME ?? "";
   await assertSymlink(path.join(home, ".claude", "skills", "flow"), "Claude flow skill");
@@ -3363,6 +3363,17 @@ async function preflight() {
     throw preflightFailure(error.message, "fix the Route table, or recreate it from flowctl routes default");
   }
   const root = (await callGit(["rev-parse", "--show-toplevel"])).trim();
+  for (const key of ["user.name", "user.email"])
+    if (!(await callGit(["config", key]).catch(() => "")).trim())
+      throw preflightFailure(
+        "git identity is not configured",
+        "run: git config --global user.name <name> && git config --global user.email <email>",
+      );
+  const origin = (await callGit(["remote", "get-url", "origin"]).catch(() => "")).trim();
+  if (origin.startsWith("https://")) {
+    const helper = (await callGit(["config", "--get-urlmatch", "credential.helper", origin]).catch(() => "")).trim();
+    if (!helper) throw preflightFailure(`git has no credential helper for ${origin}`, "run: gh auth setup-git");
+  }
   try {
     await callOrca("repo", ["show", "--repo", `path:${root}`, "--json"]);
   } catch (error) {

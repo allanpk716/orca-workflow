@@ -234,7 +234,6 @@ test("statusModel exposes running Flow metadata and stage start time", async () 
     }],
     unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
     waiting: { items: [], more: 0, error: null },
-    completed: [],
   });
 });
 
@@ -339,6 +338,60 @@ test("collectStatus orders actions, applies merge-first, and uses the shared ren
   assert.deepEqual(model.unclaimed.mergeFirst, [7]);
   assert.deepEqual(await collectStatus(io), expected);
   assert.deepEqual(renderStatusText(model), expected);
+});
+
+test("statusModel keeps Watch numbers stable when /flow cleanup succeeds", async () => {
+  const ready = [issue(7, { title: "Fix greeting output", labels: [
+    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
+  ] }), issue(8, { title: "Second Flow", labels: [
+    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
+  ] })];
+  const io = makeStatusIo({ ready, unclaimed: [issue(20)] });
+  const originalGh = io.gh;
+  const prs = {
+    7: { number: 9, url: "https://example.test/pull/9", state: "MERGED" },
+    8: { number: 10, url: "https://example.test/pull/10", state: "OPEN" },
+  };
+  const details = {
+    9: { number: 9, url: "https://example.test/pull/9", state: "MERGED" },
+    10: {
+      number: 10, url: "https://example.test/pull/10", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/10" }],
+    },
+  };
+  io.gh = async (args) => {
+    if (args[0] === "pr" && args[1] === "list") {
+      const flowId = Number(args[3].slice("flow-".length));
+      return JSON.stringify(prs[flowId] ? [prs[flowId]] : []);
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      return JSON.stringify(details[Number(args[2])]);
+    }
+    return originalGh(args);
+  };
+  const numbered = (model) => [...model.actions, ...model.unclaimed.items]
+    .filter((item) => item.index !== null)
+    .map((item) => [item.index, item.flowId ?? item.number, item.command ?? item.link]);
+
+  const beforeCleanup = await statusModel({ ...io, cleanup: false });
+  const afterCleanup = await statusModel({ ...io, cleanup: true });
+  assert.deepEqual(numbered(beforeCleanup), [
+    [1, 7, "/flow"],
+    [2, 8, "https://ci.test/10"],
+    [3, 20, "/flow #20"],
+  ]);
+  assert.deepEqual(numbered(afterCleanup), [
+    [1, 7, null],
+    [2, 8, "https://ci.test/10"],
+    [3, 20, "/flow #20"],
+  ]);
+  assert.deepEqual(renderStatusText(afterCleanup), [
+    "需要你处理：",
+    "1. #7 已合并，已清理（flow:done，issue 已关闭）",
+    "2. #8 PR CI 进行中 → https://ci.test/10",
+    "未接手 issue：",
+    "3. #20 Issue 20 → /flow #20",
+  ]);
 });
 
 test("statusModel moves issues with unresolved dependencies into waiting", async () => {
@@ -608,8 +661,8 @@ test("collectStatus still cleans up a merged Flow and reports the result", async
     return originalGit(args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "无需操作",
-    "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
+    "需要你处理：",
+    "1. #7 已合并，已清理（flow:done，issue 已关闭）",
   ]);
   const commands = io.calls.map(({ tool, command, args }) => {
     const rest = tool === "gh" || tool === "git" ? args.slice(1) : args;

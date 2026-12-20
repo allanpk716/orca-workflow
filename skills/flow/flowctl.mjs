@@ -408,7 +408,8 @@ function flowState(flow, info = {}) {
     return state(`#${flow.id} PR 待合并，CI 绿 → /flow merge ${flow.id}`, "pr_open", { command: `/flow merge ${flow.id}` });
   }
   if (prState === "MERGED") {
-    if (info.cleanup?.ok) return { status: "done", description: "已合并，已清理（flow:done，issue 已关闭）", steps: [] };
+    if (info.cleanup?.ok) return state(
+      `#${flow.id} 已合并，已清理（flow:done，issue 已关闭）`, "merged");
     const detail = info.cleanup?.error ? `，清理失败：${info.cleanup.error}` : "，未清理";
     return state(`#${flow.id} 已合并${detail} → /flow`, info.cleanup?.error ? "cleanup_failed" : "merged", { command: "/flow" });
   }
@@ -1397,7 +1398,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     .sort((left, right) => left.number - right.number);
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
   const rows = await collectFlowRows(flows, { orca, gh, git, cleanup });
-  const actions = [], running = [], completed = [];
+  const actions = [], running = [];
   for (const row of rows) {
     const { flow, info, steps, error } = row;
     if (error !== undefined) {
@@ -1425,7 +1426,6 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     }
     const status = row.status;
     actions.push(...steps.map((step) => actionModel(flow, step, status)));
-    if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
     if (flow.status === "active") running.push({
       flowId: flow.id,
       title: flow.title,
@@ -1482,7 +1482,10 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     waitingOn: (dependenciesByNumber.get(entry.number) ?? []).filter((number) => unresolvedDependency(number)),
   }));
   let index = 1;
-  for (const item of actions) if (item.command !== null || item.link !== null) item.index = index++;
+  for (const item of actions) {
+    const keepsCleanupNumber = item.status === "merged" && item.command === null && item.link === null;
+    if (item.command !== null || item.link !== null || keepsCleanupNumber) item.index = index++;
+  }
   for (const item of unclaimedItems) if (item.command !== null) item.index = index++;
   return {
     actions,
@@ -1498,7 +1501,6 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
       more: Math.max(0, waitingItems.length - 10),
       error: waitingError,
     },
-    completed,
   };
 }
 
@@ -1525,7 +1527,6 @@ export function renderStatusText(model, { numbered = true } = {}) {
       `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""} → 等 ${item.waitingOn.map((number) => `#${number}`).join("、")} 合并`));
     if (model.waiting.more > 0) lines.push(`另有 ${model.waiting.more} 个`);
   }
-  lines.push(...(model.completed ?? []));
   return lines;
 }
 

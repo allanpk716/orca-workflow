@@ -107,6 +107,26 @@ test("progressReport：待决 Gate 等待行按创建时间显示时长", () => 
   assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings（已等 8h）/);
 });
 
+test("progressReport：多行审查 Gate question 压成一行可读的话", () => {
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "review" },
+    reviews: [{ round: 2, findings: 1, tradeoff: false }],
+    pendingGate: {
+      id: "gate_1", createdAt: now - 60_000,
+      question: [
+        "审查第 2 轮后仍有 1 条 findings",
+        "1. [次要] 示例问题（修复：小）",
+        "各轮 findings：1 → 1，旧问题均已修复",
+        "系统建议：带遗留 findings 开 PR（只剩次要问题）",
+        "详情：https://example.test/c/8",
+      ].join("\n"),
+    },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(gateLine, "等待你：Gate——审查第 2 轮后仍有 1 条 findings 1. [次要] 示例问题（修复：小） 各轮 findings：1 → 1，旧问题均已修复 系统建议：带遗留 fi…（已等 1m）");
+  assert.equal(report.text.split("\n").filter((line) => line.startsWith("等待你：Gate")).length, 1);
+});
+
 test("progressReport：Gate 与人工票等待可以同时出现，长问题截断", () => {
   const question = "长".repeat(100);
   const report = progressReport(snapshot({

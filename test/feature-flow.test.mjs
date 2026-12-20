@@ -297,6 +297,13 @@ test("coordinator.md：await_human 像 wait 一样处理，不开 Gate", async (
   assert.ok(script.includes("not a Gate"), "await_human 必须写明不是 Gate");
 });
 
+test("coordinator.md：Gate 的系统建议只供参考，不得据此代选", async () => {
+  const script = await readFlowFile("coordinator.md");
+  const bullet = script.slice(script.indexOf("- `await_gate`"), script.indexOf("- `finish`"));
+  assert.ok(bullet?.includes("系统建议"), "await_gate 必须提到 question 里的系统建议");
+  assert.ok(bullet?.includes("不得据此代选"), "系统建议只供参考，不得据此代选");
+});
+
 test("implement：任务 done 且提交引用当前票时 close_ticket", () => {
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "implement" }, tickets: [ticket(5)], commitRefs: [5], tasks: [task("done")],

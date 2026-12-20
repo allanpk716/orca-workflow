@@ -159,7 +159,8 @@ export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DESIGN_DONE_MARKER = "<!-- flow:design-done -->";
 const CHANGE_REQUEST_MARKER = "<!-- flow:change-request -->";
 const DESIGN_SESSION_RE = /<!--\s*flow:design-session handle=(term_[^ ]+) reason=(initial|resume|change_request)\s*-->/g;
-const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/g;
+const REVIEW_MARKER_RE = /<!--\s*flow:review round=(\d+) findings=(\d+) tradeoff=(yes|no)\s*-->/;
+const REVIEW_SUMMARY_RE = /^- \[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/;
 const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
 const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+))?$/;
@@ -505,8 +506,18 @@ export function renderAwaitHumanComment({ tickets, blockedBy }) {
 }
 
 export function parseReviewMarkers(comments) {
-  return (comments ?? []).flatMap((comment) => [...String(comment?.body ?? "").matchAll(REVIEW_MARKER_RE)]
-    .map((match) => ({ round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null })));
+  return (comments ?? []).flatMap((comment) => {
+    const lines = String(comment?.body ?? "").split(/\r?\n/);
+    return lines.flatMap((line, index) => {
+      const match = REVIEW_MARKER_RE.exec(line);
+      if (match === null) return [];
+      const marker = { round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null };
+      const summaries = [];
+      for (let next = index + 1; REVIEW_SUMMARY_RE.test(lines[next] ?? ""); next += 1) summaries.push(lines[next].slice(2));
+      if (summaries.length > 0 && summaries.length === marker.findings) marker.summaries = summaries;
+      return [marker];
+    });
+  });
 }
 
 export function parseGateMarkers(comments) {
@@ -646,6 +657,37 @@ function gateDecision(snapshot) {
   return decideNextCore({ ...snapshot, awaitHumans: [{ tickets: readyHumans.map((entry) => entry.number) }] });
 }
 
+function reviewTrendLine(reviews, latest) {
+  const counts = reviews.reduce((map, review) => {
+    if (!map.has(review.round)) map.set(review.round, review.findings);
+    return map;
+  }, new Map());
+  const trend = [...counts.entries()].sort(([left], [right]) => left - right).map(([, count]) => count);
+  const stale = latest.summaries.filter((summary) => summary.includes("[未修好]")).length;
+  return `各轮 findings：${trend.join(" → ")}${stale === 0 ? "，旧问题均已修复" : `，有 ${stale} 条旧问题未修好`}`;
+}
+
+function reviewAdvice(reviews, latest) {
+  if (latest.tradeoff) return "需要你取舍，详见评论";
+  const tagged = (review) => (review?.summaries ?? []).some((summary) => summary.includes("[回归]") || summary.includes("[未修好]"));
+  const previous = reviews.find((review) => review.round === latest.round - 1);
+  if (latest.summaries.some((summary) => summary.includes("（修复：大）")) || (tagged(latest) && tagged(previous))) return "停止（这一块需要重新设计）";
+  if (latest.summaries.some((summary) => summary.includes("[重要]"))) return "再修一轮（还有重要问题）";
+  return "带遗留 findings 开 PR（只剩次要问题）";
+}
+
+function reviewGateQuestion(reviews, latest) {
+  const lead = latest.round >= 2 && latest.findings > 0
+    ? `审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings`
+    : latest.tradeoff ? `审查第 ${latest.round} 轮标记需要人取舍` : `审查第 ${latest.round} 轮需要人决定`;
+  if (!Array.isArray(latest.summaries)) return latest.url ? `${lead}：${latest.url}` : lead;
+  const lines = [lead, ...latest.summaries.map((summary, index) => `${index + 1}. ${summary}`)];
+  if (latest.round >= 2) lines.push(reviewTrendLine(reviews, latest));
+  lines.push(`系统建议：${reviewAdvice(reviews, latest)}`);
+  if (latest.url) lines.push(`详情：${latest.url}`);
+  return lines.join("\n");
+}
+
 export function decideNext(snapshot) {
   const action = decideNextCore(snapshot);
   if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined && action.type !== "await_gate" &&
@@ -748,10 +790,7 @@ function decideNextCore(snapshot) {
       });
     }
 
-    const lead = latest.round >= 2 && latest.findings > 0
-      ? `审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings`
-      : latest.tradeoff ? `审查第 ${latest.round} 轮标记需要人取舍` : `审查第 ${latest.round} 轮需要人决定`;
-    const question = latest.url ? `${lead}：${latest.url}` : lead;
+    const question = reviewGateQuestion(reviews, latest);
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) return { type: "await_gate", gateId: snapshot.pendingGate.id, kind: "review", round, question, options: GATE_OPTIONS };
     return { type: "open_gate", kind: "review", round, question, options: GATE_OPTIONS };
   }
@@ -1029,11 +1068,12 @@ async function collectSnapshot(flowId) {
   ]);
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
   const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
+  const logText = await log;
   return {
     flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments),
     awaitHumans: parseAwaitHumanMarkers(issue.comments),
     pendingGate: run === null ? null : gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null,
-    commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
+    commits: countFlowCommits(logText, flowId), commitRefs: logNumbers(logText, /#(\d+)/g), fixRounds: logNumbers(logText, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, baseBranch, now: Date.now(),
   };

@@ -79,9 +79,10 @@ const reviewFinding = [
   "1. `--exclaim` 缺少测试：请补充覆盖单独使用以及与 `--times` 组合的用例。",
 ].join("\n");
 
-const reviewPassed = [
-  "<!-- flow:review round=1 findings=0 tradeoff=no -->",
-  "第 1 轮审查通过，无 findings。",
+const reviewLeftover = [
+  "<!-- flow:review round=1 findings=1 tradeoff=no -->",
+  "- [次要] --exclaim 缺少 CLI 测试（修复：小）",
+  "第 1 轮审查：--exclaim 已实现，但缺少 CLI 测试。",
 ].join("\n");
 
 async function seedBug(worktree) {
@@ -363,7 +364,7 @@ test("stage: review", { timeout: stageTimeout }, async () => {
       stage: "review",
       title: "greet.mjs 增加 --exclaim",
       body: exclaimSpec,
-      seed: (worktree, flowId) => seedExclaim(worktree, flowId, { withTests: true }),
+      seed: (worktree, flowId) => seedExclaim(worktree, flowId, { withTests: false }),
     },
     driveOptions: {
       deadlineMs: stageTimeout - 30_000,
@@ -373,6 +374,8 @@ test("stage: review", { timeout: stageTimeout }, async () => {
         if (round1.length === 0) return false;
         assert.ok(round1.every((marker) => Number.isInteger(marker.findings) && marker.findings >= 0));
         assert.ok(round1.every((marker) => typeof marker.tradeoff === "boolean"));
+        assert.ok(round1.every((marker) => marker.findings > 0 && Array.isArray(marker.summaries)),
+          "review comment must carry one compliant summary line per finding");
         log(`review markers parsed by flowctl: ${JSON.stringify(round1)}`);
         return true;
       },
@@ -415,7 +418,7 @@ test("stage: pr", { timeout: stageTimeout }, async () => {
       title: "greet.mjs 增加 --exclaim",
       body: exclaimSpec,
       seed: (worktree, flowId) => seedExclaim(worktree, flowId, { withTests: true }),
-      comments: [reviewPassed],
+      comments: [reviewLeftover],
     },
     driveOptions: { deadlineMs: stageTimeout - 30_000 },
     verify: async (context, result) => {
@@ -423,6 +426,8 @@ test("stage: pr", { timeout: stageTimeout }, async () => {
       const pr = (await flowPRs(context.flowId)).find((entry) => String(entry.state).toUpperCase() === "OPEN");
       assert.ok(pr, "no open Flow PR");
       assert.match(pr.body ?? "", new RegExp(`Refs #${context.flowId}`), "PR body does not reference the Flow issue");
+      assert.match(pr.body ?? "", /^- \[次要\] --exclaim 缺少 CLI 测试（修复：小）$/m,
+        "PR body does not list the leftover finding summary line");
       const issue = await issueView(context.flowId, "labels,comments");
       assert.ok((issue.labels ?? []).some((label) => (label.name ?? label) === "flow:ready"));
       assert.ok((issue.comments ?? []).some((comment) =>

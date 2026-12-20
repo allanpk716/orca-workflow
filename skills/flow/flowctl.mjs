@@ -2966,15 +2966,25 @@ async function runExec(flowId, actionJson) {
   }
 }
 
-async function runWait(flowId) {
+export async function runWait(
+  flowId,
+  {
+    view = viewIssue,
+    readRoutes = readAndParseRoutes,
+    progress = writeProgress,
+    wait = waitWithHumanTickets,
+    print = console.log,
+    now = Date.now,
+  } = {},
+) {
   flowIdArgument(flowId);
-  const issue = await viewIssue(flowId);
+  const issue = await view(flowId);
   const previous = parseProgress(issue.comments);
-  const { routes } = await readAndParseRoutes();
+  const { routes } = await readRoutes();
   const intervalMs = parseDurationMs(routes.reportInterval);
   const reportDue = async () =>
-    console.log(JSON.stringify({ type: "report_due", report: await writeProgress(flowId) }));
-  const remaining = reportWaitMs(previous?.reportedAt, intervalMs, Date.now());
+    print(JSON.stringify({ type: "report_due", report: await progress(flowId) }));
+  const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
   if (remaining <= 0) return reportDue();
   const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
   const watchTickets = marker === undefined ? [] : await awaitedHumanTickets(flowId, marker.tickets);
@@ -2990,37 +3000,37 @@ async function runWait(flowId) {
     const result = parseCheckOutput(run.stdout);
     return result.type === "messages" ? result : { type: "timeout" };
   };
-  const result = await waitWithHumanTickets({
+  const result = await wait({
     humanTickets: watchTickets,
     timeoutMs,
     check,
     checkTickets: async (tickets) => (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+    sleep: delay,
   });
   if (result.type === "messages") {
-    return console.log(
-      JSON.stringify({ type: "messages", messages: result.messages, report: await writeProgress(flowId) }),
+    return print(
+      JSON.stringify({ type: "messages", messages: result.messages, report: await progress(flowId) }),
     );
   }
   if (result.type === "interrupted" || result.reason === "human_ticket_closed") {
-    return console.log(JSON.stringify(result));
+    return print(JSON.stringify(result));
   }
-  if (reportWaitMs(previous?.reportedAt, intervalMs, Date.now()) <= 0) return reportDue();
-  console.log(JSON.stringify({ type: "timeout" }));
+  if (reportWaitMs(previous?.reportedAt, intervalMs, now()) <= 0) return reportDue();
+  print(JSON.stringify({ type: "timeout" }));
 }
 
-async function awaitedHumanTickets(flowId, tickets) {
+export async function awaitedHumanTickets(flowId, tickets, fetch = fetchFlowTickets) {
   try {
-    const states = await fetchFlowTickets(flowId);
-    const hasOpen = tickets.some((number) =>
-      states.some((ticket) => ticket.number === number && String(ticket.state).toLowerCase() !== "closed"),
+    const states = await fetch(flowId);
+    return tickets.filter((number) =>
+      states.some((ticket) => ticket.number === number && ticket.state === "open" && !ticket.skipped),
     );
-    return hasOpen ? tickets : [];
   } catch {
     return tickets;
   }
 }
 
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function runWatchLoop({
   readRoutes = readAndParseRoutes,
   status = watchStatus,

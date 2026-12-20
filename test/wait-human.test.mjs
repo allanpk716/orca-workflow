@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { HUMAN_TICKET_POLL_MS, waitWithHumanTickets } from "../skills/flow/flowctl.mjs";
+import {
+  awaitedHumanTickets,
+  delay,
+  HUMAN_TICKET_POLL_MS,
+  runWait,
+  WAIT_LIMIT_MS,
+  waitWithHumanTickets,
+} from "../skills/flow/flowctl.mjs";
 
 test("waitWithHumanTickets：人工票分段后关闭，提前返回 human_ticket_closed", async () => {
   let now = 0;
@@ -130,4 +137,45 @@ test("waitWithHumanTickets：没有开着的人工票时只调用一次 check，
   assert.deepEqual(result, { type: "timeout" });
   assert.deepEqual(checks, [150_000]);
   assert.deepEqual(ticketChecks, []);
+});
+
+test("awaitedHumanTickets：开 wait 时标记里已有关闭或放下的票，不再监视它们", async () => {
+  const states = [
+    { number: 63, state: "closed" },
+    { number: 64, state: "open", skipped: true },
+    { number: 65, state: "open" },
+  ];
+
+  assert.deepEqual(await awaitedHumanTickets(42, [63, 64, 65], async () => states), [65]);
+});
+
+test("awaitedHumanTickets：查票失败时保留标记里的票继续监视", async () => {
+  const watched = await awaitedHumanTickets(42, [63, 64], async () => {
+    throw new Error("GitHub timeout");
+  });
+
+  assert.deepEqual(watched, [63, 64]);
+});
+
+test("runWait：给 waitWithHumanTickets 传模块级 delay 作为 sleep", async () => {
+  const now = () => 1_000;
+  const waitOptions = [];
+  const printed = [];
+  await runWait(42, {
+    view: async () => ({ comments: [{ body: "<!-- flow:progress reported=1000 stages= -->" }] }),
+    readRoutes: async () => ({ routes: { reportInterval: "30m" } }),
+    progress: async () => "progress report",
+    wait: async (options) => {
+      waitOptions.push(options);
+      return { type: "timeout" };
+    },
+    print: (line) => printed.push(line),
+    now,
+  });
+
+  assert.equal(waitOptions.length, 1);
+  assert.deepEqual(waitOptions[0].humanTickets, []);
+  assert.equal(waitOptions[0].timeoutMs, WAIT_LIMIT_MS);
+  assert.equal(waitOptions[0].sleep, delay);
+  assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
 });

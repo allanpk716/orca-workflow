@@ -142,6 +142,24 @@ test("progressReport：Gate 等待行写明发生了什么和建议选哪个", (
   assert.equal(gateLine, "等待你：Gate——已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings；建议选：再修一轮（还有重要问题）（已等 1m）");
 });
 
+test("progressReport：#52 失败 Gate 压成人话并保留提交证据", () => {
+  const question = [
+    "第 1 轮修复 第 3 次失败：第 1 轮修复 Worker 已结束，但 flow-52 上没有 review-fix round=1 的提交",
+    "flow 分支上最近的提交：",
+    "1717cc0 Review-Fix round=1 #52: fix parsing",
+  ].join("\n");
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, kind: "fix", stage: "review" },
+    pendingGate: { id: "gate_1", question, createdAt: now - 60_000 },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(
+    gateLine,
+    "等待你：Gate——第 1 轮修复 Worker 跑完了，但没认出它的提交；" +
+      "证据：1717cc0 Review-Fix round=1 #52: fix parsing；建议选：再试一次，先看证据（已等 1m）",
+  );
+});
+
 test("progressReport：多行审查 Gate question 压成一行可读的话", () => {
   const report = progressReport(snapshot({
     flow: { ...snapshot().flow, stage: "review" },
@@ -170,7 +188,7 @@ test("progressReport：Gate 与人工票等待可以同时出现，长问题截�
     pendingGate: { id: "gate_1", question, createdAt: now - 8 * 60 * 60_000 },
   }));
   const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
-  assert.equal(gateLine, `等待你：Gate——${"长".repeat(45)}…；建议选：再修一轮（已等 8h）`);
+  assert.equal(gateLine, `等待你：Gate——${"长".repeat(60)}…；建议选：再修一轮（已等 8h）`);
   assert.match(report.text, /等待你：完成人工票 #60（挡住 #63）（已等 8h）/);
 });
 

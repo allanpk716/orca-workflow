@@ -71,7 +71,8 @@ test("第 1 轮修复第 2 次失败 → 失败 Gate", () => {
   assert.deepEqual(decideNext(snapshot({
     reviews: [review(1, 2)], tasks: [task("implement", "failed", "worker crashed", { findingsRound: 1, attempt: 2 })],
   })), {
-    type: "open_gate", kind: "failure", question: "第 1 轮修复 第 2 次失败：worker crashed",
+    type: "open_gate", kind: "failure",
+    question: "第 1 轮修复 第 2 次失败：worker crashed\n系统建议：再试一次",
     options: FAILURE_OPTIONS_STAGE, routeKey: "implement",
     retry: { type: "dispatch", stage: "implement", findingsRound: 1, attempt: 3, route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "worker crashed" },
   });

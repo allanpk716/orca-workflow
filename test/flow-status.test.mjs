@@ -185,7 +185,7 @@ test("statusFlows derives its descriptions from Next steps", async () => {
   ]);
 });
 
-test("statusFlows uses unrequested dependency Flows for order context", async () => {
+test("statusFlows queries only the requested Flow", async () => {
   const human = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
   const dependency = flowIssue({
     number: 8, title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:ready" }, { name: "stage:pr" }],
@@ -207,8 +207,10 @@ test("statusFlows uses unrequested dependency Flows for order context", async ()
     return originalGh(args);
   };
   assert.deepEqual(await statusFlows([human], io), [
-    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12：#8 合并到 main 后关闭本票 → 先 /flow merge 8 → https://example.test/issues/12",
+    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12：#8 合并到 main 后关闭本票 → https://example.test/issues/12",
   ]);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list"), false);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "pr" && call.args[3] === "flow-8"), false);
 });
 
 test("collectStatus reports a conflicting ready Flow as a resume command", async () => {
@@ -240,8 +242,6 @@ test("merged Flow cleanup calls the steps in order and reports success", async (
   const issue = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
   assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）"]);
   assert.deepEqual(io.calls.map(commandText), [
-    "gh issue list --state open --label flow:active --json number,title,labels,url",
-    "gh issue list --state open --label flow:ready --json number,title,labels,url",
     "gh api repos/{owner}/{repo}/issues/7 --jq .sub_issues_summary",
     "git worktree list --porcelain",
     "gh pr list --head flow-7 --state all --json number,url,state --limit 1",

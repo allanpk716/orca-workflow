@@ -581,10 +581,7 @@ const dependencyHint = (id, state) =>
     : ["done", "merged", "cleanup_failed"].includes(state?.status)
       ? ""
       : `等 #${id} 完成（当前 ${state?.description ?? "状态未知"}）`;
-const humanReason = (ticket) =>
-  String(ticket?.title ?? "")
-    .trim()
-    .replace(/^人工[：:]\s*/, "") || null;
+const humanReason = (ticket) => String(ticket?.title ?? "").trim().replace(/^人工[：:]\s*/, "") || null;
 const prMergeState = (pr) => String(pr?.mergeable ?? "").toUpperCase() || "UNKNOWN";
 function prPrecheck(pr) {
   return {
@@ -930,12 +927,16 @@ const summarizeQuestion = (question) => {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length);
+  const failure = /第 \d+ 次失败(?:（[^）]+）)?：(.+)/.exec(lines[0] ?? "");
+  const event = (failure?.[1] ?? lines[0] ?? "需要你决定").replace(/Worker 已结束，但.*/, "Worker 跑完了，但没认出它的提交");
+  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length) ??
+    (failure ? (lines[0].includes("额度用尽") ? "等一会儿再重试" : "再试一次，先看证据") : "查看选项后决定");
+  const evidence = lines.find((_, index) => lines[index - 1] === "flow 分支上最近的提交：") ?? null;
   const clip = (value, limit) => {
     const characters = [...String(value)];
     return characters.length > limit ? `${characters.slice(0, limit).join("")}…` : String(value);
   };
-  return `${clip(lines[0] ?? "需要你决定", 45)}；建议选：${clip(advice ?? "查看选项后决定", 25)}`;
+  return `${clip(event, 60)}${evidence ? `；证据：${clip(evidence, 45)}` : ""}；建议选：${clip(advice, 25)}`;
 };
 
 export function progressReport(snapshot, previous = null, { done = false } = {}) {
@@ -1020,11 +1021,12 @@ function failureGateOptions(tickets, ticket) {
 function failureGate(snapshot, unit, last, reason, quota) {
   const ticket = unit.dispatch.ticket,
     pending = snapshot.pendingGate;
+  const advice = quota ? "等一会儿再重试" : /Worker 已结束/.test(reason) ? "再试一次，先看证据" : "再试一次";
   return {
     type: pending ? "await_gate" : "open_gate",
     ...(pending ? { gateId: pending.id } : {}),
     kind: "failure",
-    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}`,
+    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}\n系统建议：${advice}`,
     options: failureGateOptions(snapshot.tickets, ticket),
     routeKey: unit.routeKey,
     ...(ticket !== undefined ? { ticket } : {}),
@@ -1999,15 +2001,11 @@ async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
   return { ok: true };
 }
 
-async function collectFlowRows(
-  flows,
-  { orca = callOrca, gh = callGh, git = callGit, cleanup = true, cleanupIds = null } = {},
-) {
+async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
   const rows = [];
-  // One Flow's query failure must not hide the others (or a cleanup already done).
   for (const flow of flows)
     try {
       const [tickets, worktree] = await Promise.all([ticketSummary(flow.id, gh), flowWorktree(flow.id, git)]);
@@ -2031,8 +2029,7 @@ async function collectFlowRows(
           state.designSessions.filter((session) => runState.live.has(session.handle)).at(-1)?.handle ?? null;
       } else {
         info.pr = await openPrDetail(await flowPullRequest(flow.id, gh), gh);
-        const mayCleanup = cleanupIds === null || cleanupIds.has(flow.id);
-        if (cleanup && mayCleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
+        if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
           info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
       }
       const state = flowState(flow, info);
@@ -2059,27 +2056,10 @@ async function collectFlowRows(
 }
 
 export async function statusFlows(issues, io = {}) {
-  const requested = issues.map((issue) => flowFromIssue(issue.number, issue));
-  const requestedIds = new Set(requested.map((flow) => flow.id));
-  const listed =
-    issues.length === 0
-      ? []
-      : (await Promise.all(
-          ["flow:active", "flow:ready"].map((label) => listFlowIssues(label, io.gh ?? callGh).catch(() => [])),
-        )).flat();
-  const flows = new Map(requested.map((flow) => [flow.id, flow]));
-  for (const issue of listed) {
-    if (!flows.has(issue.number)) flows.set(issue.number, flowFromIssue(issue.number, issue));
-  }
-  const rows = await collectFlowRows([...flows.values()], {
-    ...io,
-    cleanupIds: requestedIds,
-  });
-  return rows
-    .filter(({ flow }) => requestedIds.has(flow.id))
-    .map(({ flow, info, error }) =>
-      error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
-    );
+  const rows = await collectFlowRows(issues.map((issue) => flowFromIssue(issue.number, issue)), io);
+  return rows.map(({ flow, info, error }) =>
+    error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
+  );
 }
 
 export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {

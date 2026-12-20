@@ -54,7 +54,8 @@ test("票实现第 2 次仍失败 → 打开失败 Gate，可重试到第 3 次"
   assert.deepEqual(decideNext(snapshot({
     tickets: [ticket(5)], tasks: [task({ attempt: 2, result: "worker crashed" })],
   })), {
-    type: "open_gate", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
+    type: "open_gate", kind: "failure",
+    question: "票 #5 实现 第 2 次失败：worker crashed\n系统建议：再试一次",
     options: ticketFailureOptions, routeKey: "implement", ticket: 5,
     retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
   });
@@ -81,7 +82,8 @@ test("已有 pending Gate 时失败 Gate 变为 await_gate 并带 gateId", () =>
   assert.deepEqual(decideNext(snapshot({
     tickets: [ticket(5)], tasks: [task({ attempt: 2 })], pendingGate: { id: "gate_9" },
   })), {
-    type: "await_gate", gateId: "gate_9", kind: "failure", question: "票 #5 实现 第 2 次失败：worker crashed",
+    type: "await_gate", gateId: "gate_9", kind: "failure",
+    question: "票 #5 实现 第 2 次失败：worker crashed\n系统建议：再试一次",
     options: ticketFailureOptions, routeKey: "implement", ticket: 5,
     retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
   });
@@ -93,6 +95,7 @@ test("额度错误第 1 次失败也直接打开 Gate，不自动重试", () => 
     assert.equal(action.type, "open_gate");
     assert.equal(action.kind, "failure");
     assert.match(action.question, /额度用尽，未自动重试/);
+    assert.match(action.question, /系统建议：等一会儿再重试/);
     assert.equal(action.retry.attempt, 2);
   }
 });
@@ -135,6 +138,8 @@ test("票实现产出不合约定第 2 次仍不合约定 → 失败 Gate", () =
   assert.equal(action.type, "open_gate");
   assert.equal(action.kind, "failure");
   assert.match(action.question, /票 #5 实现 第 2 次失败/);
+  assert.match(action.question, /系统建议：再试一次，先看证据/);
+  assert.match(action.question, /flow 分支上没有新提交/);
 });
 
 test("非票单元第 2 次失败 → Stage 失败选项和对应 routeKey", () => {
@@ -148,7 +153,8 @@ test("非票单元第 2 次失败 → Stage 失败选项和对应 routeKey", () 
       flow: { kind: "fix", stage }, tasks: [{ id: "task_1", stage, attempt: 2, status: "failed", result: "worker crashed" }],
     }));
     assert.deepEqual(action, {
-      type: "open_gate", kind: "failure", question: `${stage === "diagnose" ? "诊断" : stage === "review" ? "审查第 1 轮" : "PR"} 第 2 次失败：worker crashed`,
+      type: "open_gate", kind: "failure",
+      question: `${stage === "diagnose" ? "诊断" : stage === "review" ? "审查第 1 轮" : "PR"} 第 2 次失败：worker crashed\n系统建议：再试一次`,
       options: FAILURE_OPTIONS_STAGE, routeKey, retry: {
         type: "dispatch", stage, ...(stage === "review" ? { round: 1 } : {}), attempt: 3,
         route: routes.routes[routeKey], previous: "worker crashed",

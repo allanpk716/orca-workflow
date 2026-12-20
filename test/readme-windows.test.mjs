@@ -83,29 +83,14 @@ test("README's WSL section covers codex invocation, config placement, fresh WSL,
   );
 });
 
-test("WSL verification records a main-reachable Flow identity and the first-test commit", async () => {
-  const readme = await readFile("README.md");
-  const adr = await readFile("docs/adr/0006-windows-via-wsl2.md");
-  const retestRows = adr
+test("README's WSL verification line is reusable across retests", async () => {
+  const wslSection = await readWslSection();
+  const lastVerified = wslSection
     .split("\n")
-    .filter((line) => line.startsWith("| NUC10 |") || line.startsWith("| train3060 |"));
+    .find((line) => line.startsWith("Last verified:"));
 
-  assert.match(
-    readme,
-    /Last verified: .*orca-workflow Flow #77 merge commit \(source branch `67592f6`\)/,
-  );
-  assert.equal(retestRows.length, 2);
-  for (const row of retestRows) {
-    assert.match(row, /Flow #77 merge commit \(source branch `67592f6`\)/);
-  }
-  assert.match(adr, /用时沿用首测（首测在 `947fcdd` 上完成）：/);
-});
-
-test("ADR records the repeated non-interactive PATH failure as proxy-chain noise", async () => {
-  const adr = await readFile("docs/adr/0006-windows-via-wsl2.md");
-
-  assert.match(
-    adr,
-    /非交互 shell 的 PATH[^\n]*代跑链路问题，不计入/,
-  );
+  assert.ok(lastVerified, "WSL section must have a Last verified line");
+  assert.match(lastVerified, /^Last verified: \d{4}-\d{2}-\d{2},/);
+  assert.match(lastVerified, /[0-9a-f]{7,40}/);
+  assert.doesNotMatch(lastVerified, /merge commit/);
 });

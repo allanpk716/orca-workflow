@@ -28,12 +28,12 @@ ADR 0001 规定 v1 只支持 macOS，并把"范围外扩到 Windows"列为前身
 ### 2026-12-20（Flow #77）
 
 NUC10 与 train3060 各自在 Ubuntu 24.04 WSL2 里先完成完整功能 Flow 实测；#81
-修复后，两台机器在 Flow #77 merge commit（source branch `67592f6`）上重测受影响步骤，结论均为「通过」。
+修复后，两台机器在 Flow #77 分支 `67592f6` 上重测受影响步骤（该提交随 Flow #77 squash 合并进 main），结论均为「通过」。
 
 | 机器 | Windows | WSL | Orca for Windows | codex | node | gh | orca-workflow | 用时 | 结论 |
 |---|---|---|---|---|---|---|---|---|---|
-| NUC10 | Windows 11 Pro 10.0.22621 | Ubuntu 24.04.1 LTS | 1.4.316 | 0.164.0 | v22.22.1 | 2.108.0 | Flow #77 merge commit (source branch `67592f6`) | 沿用首测 | 通过 |
-| train3060 | Windows 10 Pro 22H2 (build 19045) | Ubuntu 24.04.5 LTS (WSL2) | 1.4.316 | 0.164.0 | v22.24.0 | 2.108.0 | Flow #77 merge commit (source branch `67592f6`) | 沿用首测 | 通过 |
+| NUC10 | Windows 11 Pro 10.0.22621 | Ubuntu 24.04.1 LTS | 1.4.316 | 0.164.0 | v22.22.1 | 2.108.0 | `67592f6`（Flow #77 分支，随 Flow #77 合并） | 沿用首测 | 通过 |
+| train3060 | Windows 10 Pro 22H2 (build 19045) | Ubuntu 24.04.5 LTS (WSL2) | 1.4.316 | 0.164.0 | v22.24.0 | 2.108.0 | `67592f6`（Flow #77 分支，随 Flow #77 合并） | 沿用首测 | 通过 |
 
 用时沿用首测（首测在 `947fcdd` 上完成）：NUC10 start→merge 11m12s（从第一次 `/flow` 尝试算起 14m25s）；
 train3060 start→merge 18m47s。

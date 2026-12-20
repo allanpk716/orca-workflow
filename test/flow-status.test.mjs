@@ -84,17 +84,17 @@ test("flow status lines cover every user-visible state", () => {
   const flow = { id: 7, kind: "fix", status: "active", stage: "diagnose", title: "Fix greeting output" };
   assert.equal(flowStatusLine(flow, { tickets: { completed: 4, total: 14 }, coordinatorOnline: true }), "#7  fix  Fix greeting output  stage:diagnose  票 4/14  Coordinator 在线");
   assert.equal(flowStatusLine(flow, { tickets: { total: 0 }, coordinatorOnline: false }), "#7  fix  Fix greeting output  stage:diagnose  票 -  已中断 → /flow resume 7");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 待合并 https://example.test/pull/9");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 待合并，CI 绿 → /flow merge 7");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { ok: true } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "CLOSED" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 已关闭未合并 → 可 /flow resume 7");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: null }), "#7  fix  Fix greeting output  stage:pr  票 4/14  未找到 PR");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch → /flow");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "CLOSED" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 已关闭未合并 → /flow resume 7");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: null }), "#7  fix  Fix greeting output  stage:pr  票 4/14  未找到 PR → /flow resume 7");
 });
 
 test("classifyFlow reports the internal state behind each line", () => {
   assert.deepEqual(classifyFlow({ id: 7, status: "active" }, { coordinatorOnline: true }), { status: "active", description: "Coordinator 在线" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u" } }), { status: "pr_open", description: "PR 待合并 u" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR" });
+  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
+  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR → /flow resume 7" });
 });
 
 test("Coordinator is online only for a live terminal handle from this worktree", async () => {
@@ -114,6 +114,47 @@ test("Coordinator is online only for a live terminal handle from this worktree",
   }
   const matching = makeIo();
   assert.deepEqual(await statusFlows([flowIssue()], matching), ["#7  fix  Fix greeting output  stage:implement  票 4/14  Coordinator 在线"]);
+});
+
+test("statusFlows derives its descriptions from Next steps", async () => {
+  const io = makeIo();
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }],
+    });
+    return originalGh(args);
+  };
+  const ready = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  assert.deepEqual(await statusFlows([ready], io), [
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  PR CI 失败 → https://ci.test/failed",
+  ]);
+
+  const gateIo = makeIo();
+  gateIo.orca = async (command, args) => {
+    if (command === "orchestration" && args[0] === "gate-list") {
+      return { gates: [{ id: "gate_1", question: "合并前确认" }] };
+    }
+    return io.orca(command, args);
+  };
+  assert.deepEqual(await statusFlows([flowIssue()], gateIo), [
+    "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+  ]);
+
+  const humanIo = makeIo(), humanIssue = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const originalHumanGh = humanIo.gh;
+  humanIo.gh = async (args) => {
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify({ ...humanIssue, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] });
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number="))) {
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{ number: 12, state: "OPEN", url: "https://example.test/issues/12" }] } } } } });
+    }
+    return originalHumanGh(args);
+  };
+  assert.deepEqual(await statusFlows([humanIssue], humanIo), [
+    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12 → https://example.test/issues/12，做完关票即可",
+  ]);
 });
 
 test("collectStatus summarizes active Flows without ever calling orchestration check", async () => {
@@ -144,7 +185,7 @@ test("cleanup stops at a failed step and does not change labels or close the iss
   const error = new Error("protected branch\nsecond line");
   const io = makeIo({ pushError: error });
   const issue = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
-  assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch"]);
+  assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch → /flow"]);
   assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && (call.args[1] === "edit" || call.args[1] === "close")), false);
   assert.equal(io.calls.at(-1).tool, "git");
 });
@@ -192,11 +233,24 @@ test("stop without an ID handles zero, one, and many active Flows", async () => 
   const many = makeIo();
   many.gh = async (args) => {
     if (args[0] === "issue" && args[1] === "list") return JSON.stringify([flowIssue(), flowIssue({ number: 8, title: "Second Flow" })]);
+    if (args[0] === "issue" && args[1] === "view") {
+      return JSON.stringify(Number(args[2]) === 7 ? flowIssue() : flowIssue({ number: 8, title: "Second Flow" }));
+    }
     if (args[0] === "api") return JSON.stringify({ completed: 0, total: 0 });
     return "";
   };
+  const originalManyOrca = many.orca;
+  many.orca = async (command, args) => {
+    many.calls.push({ tool: "orca", command, args });
+    if (command === "orchestration" && args[0] === "gate-list") return { gates: [{ id: "gate_1", question: "合并前确认" }] };
+    return originalManyOrca(command, args);
+  };
   const lines = await stopFlows(null, many);
-  assert.equal(lines.length, 3);
+  assert.deepEqual(lines, [
+    "#7  fix  Fix greeting output  stage:implement  票 -  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "#8  fix  Second Flow  stage:implement  票 -  已中断 → /flow resume 8",
+    "有多个进行中的 Flow，请用 /flow stop <ID> 指定",
+  ]);
   assert.equal(lines.at(-1), "有多个进行中的 Flow，请用 /flow stop <ID> 指定");
   assert.equal(many.calls.some((call) => (call.tool === "orca" && call.args[0] === "worker-stop") || (call.tool === "gh" && call.args[1] === "edit")), false);
 });

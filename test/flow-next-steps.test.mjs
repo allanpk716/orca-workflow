@@ -90,6 +90,12 @@ test("nextSteps covers every user-visible next-step state", () => {
   assert.deepEqual(nextSteps(flow, { pr: pr({ statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" }] }) }), [
     { text: "#7 PR CI 进行中 → https://ci.test/running", link: "https://ci.test/running" },
   ]);
+  assert.deepEqual(nextSteps(flow, { pr: pr({ statusCheckRollup: [
+    { status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" },
+    { status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" },
+  ] }) }), [
+    { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
+  ]);
   assert.deepEqual(nextSteps(flow, { pr: pr({ isDraft: true }) }), [
     { text: "#7 PR 是 draft → 先标记 ready：https://example.test/pull/9", link: "https://example.test/pull/9" },
   ]);
@@ -115,7 +121,11 @@ test("nextSteps covers every user-visible next-step state", () => {
     { text: "#7 讨论中 → 到 Design session 标签页参与（/flow switch term_design）", command: "/flow switch term_design" },
   ]);
   assert.deepEqual(nextSteps(design, { coordinatorOnline: true }), [
-    { text: "#7 讨论中断 → /flow resume 7", command: "/flow resume 7" },
+  ]);
+  assert.deepEqual(nextSteps(design, {
+    coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
+  }), [
+    { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
 
   assert.deepEqual(nextSteps(flow, { pr: { state: "CLOSED" } }), [
@@ -206,6 +216,33 @@ test("collectStatus finds pending Gates outside the current Run", async () => {
   assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_7"]);
 });
 
+test("collectStatus ignores pending Gates from Runs without a live Coordinator", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const io = makeStatusIo({ active: [activeFlow] });
+  const original = io.orca;
+  io.orca = async (command, args) => {
+    io.calls.push({ tool: "orca", command, args });
+    if (command === "orchestration" && args[0] === "run-list") {
+      return { runs: [
+        { id: "run_old", objective: "flow-7: Old Run" },
+        { id: "run_new", objective: "flow-7: New Run" },
+      ] };
+    }
+    if (command === "orchestration" && args[0] === "run-show") {
+      return { run: { id: args[2], coordinator_handle: args[2] === "run_old" ? "term_old" : "term_new" } };
+    }
+    if (command === "terminal" && args[0] === "list") {
+      return { terminals: [{ handle: "term_new", verdict: "live" }] };
+    }
+    if (command === "orchestration" && args[0] === "gate-list") {
+      return { gates: args[2] === "run_old" ? [{ id: "gate_old", question: "旧 Gate" }] : [] };
+    }
+    return original(command, args);
+  };
+  assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_new"]);
+});
+
 test("collectStatus keeps human-ticket links only", async () => {
   const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
   const view = { ...activeFlow, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->", createdAt: "2026-12-20T00:00:00Z" }] };
@@ -238,6 +275,12 @@ test("collectStatus switches to a live Design session", async () => {
     "需要你处理：",
     "1. #7 讨论中 → 到 Design session 标签页参与（/flow switch term_design）",
   ]);
+});
+
+test("collectStatus treats a design gap with a live Coordinator as running", async () => {
+  const activeFlow = issue(7, { title: "Add feature", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:design" }] });
+  const io = makeStatusIo({ active: [activeFlow] });
+  assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:design 票 4/14"]);
 });
 
 test("collectStatus still cleans up a merged Flow and reports the result", async () => {

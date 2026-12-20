@@ -11,6 +11,7 @@ import {
   DEFAULT_ROUTES_TEXT,
   buildRoutesMenu,
   parseRoutes,
+  runWatchLoop,
   setRoutesText,
   startWatch,
   stopWatch,
@@ -110,8 +111,8 @@ test("Watch rendering is read-only and has no numbers", async () => {
     { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
   ] })];
   const io = makeStatusIo({ ready });
-  assert.deepEqual(await watchStatus({ ...io, now: () => Date.UTC(2026, 11, 20, 4, 5, 6) }), [
-    "Watch 2026-12-20 04:05:06",
+  assert.deepEqual(await watchStatus({ ...io, now: () => new Date(2026, 11, 20, 12, 5, 6).getTime() }), [
+    "Watch 2026-12-20 12:05:06",
     "需要你处理：",
     "#7 已合并，未清理 → /flow",
   ]);
@@ -126,6 +127,28 @@ test("startWatch reuses the existing fixed-title tab and switches to it", async 
     ["terminal", "list", "--worktree", "path:/repo-main", "--json"],
     ["terminal", "switch", "--terminal", "term_watch", "--json"],
   ]);
+});
+
+test("startWatch starts a new tab when the old Watch tab has exited", async () => {
+  const io = makeTerminalIo([{ handle: "term_watch", title: "Flow Watch", verdict: "exited" }]);
+  assert.deepEqual(await startWatch(io), ["已开启 Watch 标签页"]);
+  assert.deepEqual(io.calls.map(({ command, args }) => [command, ...args]).filter(([command]) => command === "terminal"), [
+    ["terminal", "list", "--worktree", "path:/repo-main", "--json"],
+    ["terminal", "create", "--worktree", "path:/repo-main", "--title", "Flow Watch", "--command", watchCommand, "--keep-open", "--json"],
+  ]);
+});
+
+test("runWatchLoop keeps retrying after a query failure", async () => {
+  const printed = [];
+  let queries = 0, sleeps = 0;
+  await assert.rejects(() => runWatchLoop({
+    readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+    status: async () => { queries += 1; throw new Error("gh unavailable"); },
+    sleep: async () => { if (sleeps++ === 1) throw new Error("stop test"); },
+    print: (line) => printed.push(line),
+  }), /stop test/);
+  assert.equal(queries, 2);
+  assert.match(printed.at(0), /查询失败：gh unavailable/);
 });
 
 test("startWatch creates one tab in the main checkout when none exists", async () => {

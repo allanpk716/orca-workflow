@@ -139,8 +139,16 @@ hook runs the L0 tests and budget check.
 ## Recommended workflow
 
 1. Keep one Watch tab open per repository with `/flow watch`; it redraws the
-   numbered Next steps list every `watch_interval`, using the same numbers as
-   `/flow`. It is read-only and uses no model.
+   grouped Next steps view every `watch_interval`, using the same numbers as
+   `/flow`. It is read-only and uses no model. The Watch layout is
+   narrow-screen first: groups are `【需要你处理】`, `【运行中】`, `【未接手】`,
+   and `【等待中】` with counts, actions sit on their own `→ command` line, and
+   every running Flow shows its stage bar (feature starts at 设计, fix at
+   诊断), elapsed stage time, ticket progress, and Coordinator state. Every
+   non-link line is capped at `min(terminal columns, 40)` display columns
+   (CJK counts as 2), so nothing wraps on a phone; link lines stay clickable.
+   Colors appear only on a TTY without `NO_COLOR`, and an empty list shows
+   `无需操作`.
 2. Start work with `/flow <description>`, `/flow fix <symptom>`, or
    `/flow #<issue>` for an issue listed as unclaimed. To hold an issue until a
    dependency closes, add `依赖: #N` to its body or a comment; unresolved

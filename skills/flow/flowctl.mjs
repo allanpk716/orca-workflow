@@ -1550,8 +1550,174 @@ const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE"
 
 const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
 
-export async function watchStatus({ now = Date.now, ...io } = {}) {
-  return [`Watch ${localTime(now())}`, ...await collectStatus({ ...io, cleanup: false, numbered: true })];
+const WATCH_WIDTH_LIMIT = 40;
+const WIDE_CHARACTER_RE = /[\u1100-\u115F\u2329\u232A\u2E80-\u303E\u3041-\u33FF\u3400-\u9FFF\uA960-\uA97F\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
+const WATCH_STAGE_NAMES = { design: "设计", diagnose: "诊断", implement: "实现", review: "审查", pr: "PR" };
+const FEATURE_STAGE_KEYS = ["design", "implement", "review", "pr"];
+const FIX_STAGE_KEYS = ["diagnose", "implement", "review", "pr"];
+const COORDINATOR_LABELS = { online: "在线", interrupted: "已中断", design: "讨论中" };
+const ANSI_COLORS = { red: 31, green: 32, yellow: 33, cyan: 36, grey: 90 };
+
+export function displayWidth(text) {
+  let width = 0;
+  for (const character of String(text ?? "")) width += WIDE_CHARACTER_RE.test(character) ? 2 : 1;
+  return width;
+}
+
+export function truncateDisplay(text, width) {
+  const value = String(text ?? "");
+  if (width <= 0) return "";
+  if (displayWidth(value) <= width) return value;
+  let kept = "", used = 0;
+  for (const character of value) {
+    const characterWidth = WIDE_CHARACTER_RE.test(character) ? 2 : 1;
+    if (used + characterWidth > width - 1) break;
+    kept += character;
+    used += characterWidth;
+  }
+  return `${kept}…`;
+}
+
+const paint = (text, code, color) => color === true && code != null && text !== "" ? `\x1b[${code}m${text}\x1b[0m` : text;
+const watchClock = (value) => new Date(value).toLocaleTimeString("sv-SE", { hour12: false });
+const numberedLabel = (item) => item.index !== null ? `${item.index}. ${item.label}` : item.label;
+
+function renderSegments(segments, width, color) {
+  let remaining = width;
+  const parts = [];
+  for (const segment of segments) {
+    if (remaining <= 0) break;
+    const visible = truncateDisplay(segment.text, remaining);
+    remaining -= displayWidth(visible);
+    if (visible !== "") parts.push(paint(visible, segment.code, color));
+  }
+  return parts.join("");
+}
+
+function actionColor(action) {
+  if (action.tier === 0 || ["pr_conflict", "pr_ci_failed", "cleanup_failed", "active"].includes(action.status)) return ANSI_COLORS.red;
+  if ([1, 3, 4].includes(action.tier)) return ANSI_COLORS.yellow;
+  if (action.tier === 5) return ANSI_COLORS.grey;
+  return null;
+}
+
+function actionLines(item, width, color) {
+  const code = actionColor(item);
+  const lines = [paint(truncateDisplay(numberedLabel(item), width), code, color)];
+  const target = item.command ?? item.link ?? item.action ?? null;
+  if (target !== null) {
+    const arrow = `   → ${target}`;
+    const truncatable = item.command !== null || item.link === null;
+    lines.push(paint(truncatable ? truncateDisplay(arrow, width) : arrow, code, color));
+  }
+  return lines;
+}
+
+function stageSegments(flow) {
+  const keys = flow.kind === "fix" ? FIX_STAGE_KEYS : FEATURE_STAGE_KEYS;
+  const current = keys.indexOf(flow.stage);
+  const segments = [];
+  keys.forEach((key, index) => {
+    const state = index < current ? { text: "✓", code: ANSI_COLORS.green }
+      : index === current ? { text: "●", code: ANSI_COLORS.cyan }
+        : { text: "○", code: ANSI_COLORS.grey };
+    if (index > 0) segments.push({ text: " ", code: null });
+    segments.push(state, { text: WATCH_STAGE_NAMES[key] ?? key, code: null });
+  });
+  return segments;
+}
+
+function runningLines(flow, now, width, color) {
+  const lines = [truncateDisplay(`#${flow.flowId} ${flow.title}`, width)];
+  const indent = " ".repeat(Math.min(2, width));
+  lines.push(`${indent}${renderSegments(stageSegments(flow), width - indent.length, color)}`);
+  const parts = [];
+  if (flow.stage != null && Number.isFinite(flow.stageStartedAt)) {
+    parts.push([{ text: `${WATCH_STAGE_NAMES[flow.stage] ?? flow.stage} ${formatElapsed(now - flow.stageStartedAt)}`, code: null }]);
+  }
+  const tickets = flow.tickets ?? {};
+  const completed = Math.max(0, Number(tickets.completed ?? 0));
+  const total = Math.max(0, Number(tickets.total ?? 0));
+  if (flow.kind !== "fix" && total > 0) {
+    if (total > 10) {
+      parts.push([{ text: `票 ${completed}/${total}`, code: null }]);
+    } else {
+      parts.push([
+        { text: "票 ", code: null },
+        { text: "■".repeat(Math.min(completed, total)), code: ANSI_COLORS.green },
+        { text: "□".repeat(Math.max(0, total - Math.min(completed, total))), code: ANSI_COLORS.grey },
+        { text: ` ${completed}/${total}`, code: null },
+      ]);
+    }
+  }
+  parts.push([{
+    text: COORDINATOR_LABELS[flow.coordinator] ?? String(flow.coordinator ?? ""),
+    code: flow.coordinator === "interrupted" ? ANSI_COLORS.red : null,
+  }]);
+  const segments = parts.flatMap((part, index) => index > 0 ? [{ text: " · ", code: null }, ...part] : part);
+  lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
+  return lines;
+}
+
+export function renderWatch(model, { now = Date.now(), interval = "30s", color = false, columns } = {}) {
+  const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
+  const lines = [paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color)];
+  const groups = [];
+  if (model.actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) {
+    groups.push(["无需操作"]);
+  }
+  if (model.actions.length > 0) {
+    const count = model.actions.filter((action) => action.status !== "query_failed").length;
+    const group = [paint(truncateDisplay(`【需要你处理 ${count}】`, width), ANSI_COLORS.yellow, color)];
+    for (const action of model.actions) group.push(...actionLines(action, width, color));
+    groups.push(group);
+  }
+  if (model.running.length > 0) {
+    const group = [paint(truncateDisplay(`【运行中 ${model.running.length}】`, width), ANSI_COLORS.cyan, color)];
+    for (const flow of model.running) group.push(...runningLines(flow, now, width, color));
+    groups.push(group);
+  }
+  if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
+    const group = [paint(truncateDisplay(`【未接手 ${model.unclaimed.items.length}】`, width), null, color)];
+    if (model.unclaimed.mergeFirst.length > 0) {
+      group.push(paint(truncateDisplay(`  先 /flow merge ${model.unclaimed.mergeFirst.join("、")} 再开`, width), ANSI_COLORS.grey, color));
+    }
+    if (model.unclaimed.error !== null) {
+      group.push(paint(truncateDisplay(`查询失败：${model.unclaimed.error}`, width), ANSI_COLORS.red, color));
+    }
+    for (const item of model.unclaimed.items) {
+      group.push(paint(truncateDisplay(numberedLabel(item), width), null, color));
+      if (item.command !== null) group.push(paint(truncateDisplay(`   → ${item.command}`, width), null, color));
+    }
+    if (model.unclaimed.more > 0) group.push(paint(truncateDisplay(`另有 ${model.unclaimed.more} 个`, width), ANSI_COLORS.grey, color));
+    groups.push(group);
+  }
+  if (model.waiting.items.length > 0 || model.waiting.error !== null) {
+    const group = [paint(truncateDisplay(`【等待中 ${model.waiting.items.length}】`, width), ANSI_COLORS.grey, color)];
+    if (model.waiting.error !== null) {
+      group.push(paint(truncateDisplay(`查询失败：${model.waiting.error}`, width), ANSI_COLORS.grey, color));
+    }
+    for (const item of model.waiting.items) {
+      const label = `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""}`;
+      group.push(paint(truncateDisplay(label, width), ANSI_COLORS.grey, color));
+      const waitingOn = item.waitingOn.map((number) => `#${number}`).join("、");
+      group.push(paint(truncateDisplay(`  等 ${waitingOn} 合并`, width), ANSI_COLORS.grey, color));
+    }
+    if (model.waiting.more > 0) group.push(paint(truncateDisplay(`另有 ${model.waiting.more} 个`, width), ANSI_COLORS.grey, color));
+    groups.push(group);
+  }
+  for (const group of groups) lines.push("", ...group);
+  return lines;
+}
+
+export async function watchStatus({ now = Date.now, readRoutes = readAndParseRoutes, stdout = process.stdout, ...io } = {}) {
+  const { routes } = await readRoutes();
+  return renderWatch(await statusModel({ ...io, cleanup: false }), {
+    now: now(),
+    interval: routes.watchInterval,
+    color: stdout.isTTY === true && !process.env.NO_COLOR,
+    columns: stdout.columns,
+  });
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {

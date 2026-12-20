@@ -3181,6 +3181,9 @@ async function symlinkTarget(target) {
   return stats.isSymbolicLink() ? await fs.readlink(target) : false;
 }
 
+const isDirectory = (target) => fs.stat(target).then((stats) => stats.isDirectory());
+const directoryExists = (target) => isDirectory(target).catch(() => false);
+
 async function upstreamWarning() {
   try {
     const upstream = Object.fromEntries(
@@ -3224,12 +3227,7 @@ async function mattpocockSource({ includeSha = true } = {}) {
   const plugin = await mattpocockPlugin();
   if (plugin) return plugin;
   const checkout = path.join(process.env.HOME ?? "", ".agents", "mattpocock-skills");
-  if (
-    await fs
-      .stat(checkout)
-      .then((stats) => stats.isDirectory())
-      .catch(() => false)
-  ) {
+  if (await directoryExists(checkout)) {
     let gitCommitSha = "unknown";
     if (includeSha) {
       try {
@@ -3268,15 +3266,9 @@ async function installSymlink(source, target) {
 async function runInstall(args = []) {
   if (args.length > 0) throw new Error("usage: flowctl install");
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
-  if (!(await fs.stat(flowSource).then((stats) => stats.isDirectory())))
-    throw new Error(`missing skill directory: ${flowSource}`);
+  if (!(await isDirectory(flowSource))) throw new Error(`missing skill directory: ${flowSource}`);
   const source = await mattpocockSource({ includeSha: false });
-  if (
-    !(await fs
-      .stat(source.installPath)
-      .then((stats) => stats.isDirectory())
-      .catch(() => false))
-  ) {
+  if (!(await directoryExists(source.installPath))) {
     throw new Error(`mattpocock-skills source directory does not exist: ${source.installPath}`);
   }
   const home = process.env.HOME ?? "";
@@ -3287,14 +3279,7 @@ async function runInstall(args = []) {
     const candidates = (await fs.readdir(root, { withFileTypes: true })).map((category) =>
       path.join(root, category.name, name),
     );
-    const exists = await Promise.all(
-      candidates.map((candidate) =>
-        fs
-          .stat(candidate)
-          .then((stats) => stats.isDirectory())
-          .catch(() => false),
-      ),
-    );
+    const exists = await Promise.all(candidates.map(directoryExists));
     const skill = candidates[exists.indexOf(true)] ?? null;
     if (skill === null) throw new Error(`missing mattpocock skill: ${name} under ${root}/*`);
     await installSymlink(skill, path.join(home, ".agents", "skills", name));

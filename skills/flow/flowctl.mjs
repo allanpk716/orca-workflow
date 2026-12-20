@@ -297,7 +297,6 @@ export function ticketsFromGraphql(json) {
     state: String(node.state).toLowerCase() === "closed" ? "closed" : "open",
     ...(node.url ? { url: node.url } : {}),
     ...(node.title ? { title: node.title } : {}),
-    ...(node.body ? { body: node.body } : {}),
     skipped: (node.labels?.nodes ?? []).some((label) => label?.name === "flow:skipped"),
     human: (node.labels?.nodes ?? []).some((label) => label?.name === "ready-for-human"),
     blockedBy: (node.blockedBy?.nodes ?? []).map((entry) => entry.number),
@@ -516,13 +515,12 @@ export function flowState(flow, info = {}) {
     const humans = (info.humanTickets ?? []).filter((ticket) => String(ticket.state).toLowerCase() !== "closed");
     const humanSteps = humans.map((ticket) => {
       const reason = humanReason(ticket);
-      const deps = logNumbers(reason ?? "", /#(\d+)/g).filter((id) => info.flowIds?.has(id) && id !== flow.id);
-      const order =
-        deps.length === 0 ? "" : `（先合并 ${deps.map((id) => `#${id}：/flow merge ${id}`).join("、")}，再关 #${ticket.number}）`;
+      const deps = logNumbers(reason ?? "", /#(\d+)/g).filter((id) => info.flowStates?.has(id) && id !== flow.id);
+      const order = deps.map((id) => dependencyHint(id, info.flowStates.get(id))).filter(Boolean);
       return {
         text:
-          `#${flow.id} 等人工票 #${ticket.number}${reason ? `：${reason}` : ""}` +
-          ` → ${ticket.url ?? `#${ticket.number}`}${order}，做完关票即可`,
+          `#${flow.id} 等人工票 #${ticket.number}${reason ? `：${reason}` : "，做完关票即可"}` +
+          `${order.length > 0 ? ` → ${order.join("、")}` : ""} → ${ticket.url ?? `#${ticket.number}`}`,
         ...(ticket.url ? { link: ticket.url } : {}),
       };
     });
@@ -577,14 +575,16 @@ export function flowStatusLine(flow, info = {}) {
 }
 const ticketProgress = (info) =>
   Number(info.tickets?.total ?? 0) > 0 ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}` : "-";
+const dependencyHint = (id, state) =>
+  state?.status === "pr_open"
+    ? `先 /flow merge ${id}`
+    : ["done", "merged", "cleanup_failed"].includes(state?.status)
+      ? ""
+      : `等 #${id} 完成（当前 ${state?.description ?? "状态未知"}）`;
 const humanReason = (ticket) =>
   String(ticket?.title ?? "")
     .trim()
-    .replace(/^人工[：:]\s*/, "") ||
-  String(ticket?.body ?? "")
-    .split(/^## What to do$/m)[1]
-    ?.trim()
-    .split(/[。\n]/)[0] || null;
+    .replace(/^人工[：:]\s*/, "") || null;
 const prMergeState = (pr) => String(pr?.mergeable ?? "").toUpperCase() || "UNKNOWN";
 function prPrecheck(pr) {
   return {
@@ -926,9 +926,16 @@ const taskUnit = (task) =>
 const outputAge = (task, now) =>
   typeof task.lastOutputAt === "number" ? `${formatElapsed(now - task.lastOutputAt)} 前` : "无输出记录";
 const summarizeQuestion = (question) => {
-  const text = String(question ?? "").replace(/\r?\n/g, " ");
-  const characters = [...text];
-  return characters.length > 80 ? `${characters.slice(0, 80).join("")}…` : text;
+  const lines = String(question ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const advice = lines.find((line) => line.startsWith("系统建议："))?.slice("系统建议：".length);
+  const clip = (value, limit) => {
+    const characters = [...String(value)];
+    return characters.length > limit ? `${characters.slice(0, limit).join("")}…` : String(value);
+  };
+  return `${clip(lines[0] ?? "需要你决定", 45)}；建议选：${clip(advice ?? "查看选项后决定", 25)}`;
 };
 
 export function progressReport(snapshot, previous = null, { done = false } = {}) {
@@ -1833,7 +1840,7 @@ async function fetchFlowTickets(flowId, gh = callGh) {
   const query =
     "query($owner:String!,$name:String!,$number:Int!){" +
     "repository(owner:$owner,name:$name){issue(number:$number){" +
-    "subIssues(first:100){nodes{number state url title body " +
+    "subIssues(first:100){nodes{number state url title " +
     "labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
   return ticketsFromGraphql(await ghGraphql(query, { number: flowId }, gh));
 }
@@ -1992,17 +1999,19 @@ async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
   return { ok: true };
 }
 
-async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
+async function collectFlowRows(
+  flows,
+  { orca = callOrca, gh = callGh, git = callGit, cleanup = true, cleanupIds = null } = {},
+) {
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
-  const flowIds = new Set(flows.map((flow) => flow.id));
   const rows = [];
   // One Flow's query failure must not hide the others (or a cleanup already done).
   for (const flow of flows)
     try {
       const [tickets, worktree] = await Promise.all([ticketSummary(flow.id, gh), flowWorktree(flow.id, git)]);
-      const info = { tickets, flowIds };
+      const info = { tickets };
       if (flow.status === "active") {
         const issue = await viewIssue(flow.id, gh),
           state = designState(issue.comments);
@@ -2022,26 +2031,55 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
           state.designSessions.filter((session) => runState.live.has(session.handle)).at(-1)?.handle ?? null;
       } else {
         info.pr = await openPrDetail(await flowPullRequest(flow.id, gh), gh);
-        if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
+        const mayCleanup = cleanupIds === null || cleanupIds.has(flow.id);
+        if (cleanup && mayCleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
           info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
       }
-      const { steps, status } = flowState(flow, info);
-      rows.push({ flow, info, steps, status });
+      const state = flowState(flow, info);
+      rows.push({ flow, info, steps: state.steps, status: state.status, state });
     } catch (error) {
       rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
     }
+  const flowStates = new Map(
+    rows.map(({ flow, status, state }) => [flow.id, {
+      status,
+      description: status === "active"
+        ? `stage:${flow.stage ?? "?"}`
+        : `${state?.description ?? "状态未知"}`.split(" → ")[0],
+    }]),
+  );
+  for (const row of rows) {
+    if (row.info === undefined) continue;
+    row.info.flowStates = flowStates;
+    row.state = flowState(row.flow, row.info);
+    row.steps = row.state.steps;
+    row.status = row.state.status;
+  }
   return rows;
 }
 
 export async function statusFlows(issues, io = {}) {
-  return (
-    await collectFlowRows(
-      issues.map((issue) => flowFromIssue(issue.number, issue)),
-      io,
-    )
-  ).map(({ flow, info, error }) =>
-    error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
-  );
+  const requested = issues.map((issue) => flowFromIssue(issue.number, issue));
+  const requestedIds = new Set(requested.map((flow) => flow.id));
+  const listed =
+    issues.length === 0
+      ? []
+      : (await Promise.all(
+          ["flow:active", "flow:ready"].map((label) => listFlowIssues(label, io.gh ?? callGh).catch(() => [])),
+        )).flat();
+  const flows = new Map(requested.map((flow) => [flow.id, flow]));
+  for (const issue of listed) {
+    if (!flows.has(issue.number)) flows.set(issue.number, flowFromIssue(issue.number, issue));
+  }
+  const rows = await collectFlowRows([...flows.values()], {
+    ...io,
+    cleanupIds: requestedIds,
+  });
+  return rows
+    .filter(({ flow }) => requestedIds.has(flow.id))
+    .map(({ flow, info, error }) =>
+      error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
+    );
 }
 
 export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {

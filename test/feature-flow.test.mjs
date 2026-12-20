@@ -71,7 +71,7 @@ test("ticketsFromGraphql：子 issue 转为票快照，ready-for-human 是人工
   }), [
     { number: 1, state: "open", skipped: true, human: false, blockedBy: [2] },
     { number: 2, state: "closed", skipped: false, human: false, blockedBy: [] },
-    { number: 3, state: "open", title: "人工：验收结果", body: "## What to do\n\n真机验收。", skipped: false, human: true, blockedBy: [] },
+    { number: 3, state: "open", title: "人工：验收结果", skipped: false, human: true, blockedBy: [] },
   ]);
 });
 

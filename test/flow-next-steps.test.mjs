@@ -130,21 +130,21 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(active, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
   }).steps, [
-    { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
+    { text: "#7 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
   assert.deepEqual(flowState(active, { pendingGate: { question: "合并前确认" } }).steps, [
     { text: "#7 已中断 → /flow resume 7", command: "/flow resume 7" },
   ]);
   assert.deepEqual(flowState(active, { coordinatorOnline: true, humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12" }] }).steps, [
-    { text: "#7 等人工票 #12 → https://example.test/issues/12，做完关票即可", link: "https://example.test/issues/12" },
+    { text: "#7 等人工票 #12，做完关票即可 → https://example.test/issues/12", link: "https://example.test/issues/12" },
   ]);
   assert.deepEqual(flowState(active, {
     coordinatorOnline: true,
-    humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12", body: "## What to do\n\n等 #13。第二句不用。" }],
-    flowIds: new Set([13]),
+    humanTickets: [{ number: 12, state: "open", url: "https://example.test/issues/12", title: "人工：等 #13" }],
+    flowStates: new Map([[13, { status: "pr_open", description: "已完成 · 只差合并" }]]),
   }).steps, [
     {
-      text: "#7 等人工票 #12：等 #13 → https://example.test/issues/12（先合并 #13：/flow merge 13，再关 #12），做完关票即可",
+      text: "#7 等人工票 #12：等 #13 → 先 /flow merge 13 → https://example.test/issues/12",
       link: "https://example.test/issues/12",
     },
   ]);
@@ -157,7 +157,7 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(design, {
     coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question: "合并前确认" },
   }).steps, [
-    { text: "#7 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
+    { text: "#7 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）", command: "/flow switch term_coord" },
   ]);
 
   assert.deepEqual(flowState(flow, { pr: { state: "CLOSED" } }).steps, [
@@ -186,6 +186,47 @@ test("switchTerminal asks Orca to switch to the exact handle", async () => {
   assert.equal(await switchTerminal("term_coord", { orca }), "已切换到标签页 term_coord");
   assert.deepEqual(calls, [["terminal", "switch", "--terminal", "term_coord", "--json"]]);
   await assert.rejects(() => switchTerminal("", { orca }), /usage: flowctl switch <handle>/);
+});
+
+test("human ticket order follows the dependency Flow state", () => {
+  const active = { ...flow, status: "active", stage: "implement" };
+  const info = (dependency) => ({
+    coordinatorOnline: true,
+    humanTickets: [{
+      number: 12, state: "open", url: "https://example.test/issues/12",
+      title: "人工：#8 合并到 main 后关闭本票",
+    }],
+    flowStates: new Map([[8, dependency]]),
+  });
+  assert.deepEqual(flowState(active, info({ status: "pr_open", description: "已完成 · 只差合并" })).steps, [{
+    text: "#7 等人工票 #12：#8 合并到 main 后关闭本票 → 先 /flow merge 8 → https://example.test/issues/12",
+    link: "https://example.test/issues/12",
+  }]);
+  assert.deepEqual(flowState(active, info({ status: "active", description: "stage:implement" })).steps, [{
+    text: "#7 等人工票 #12：#8 合并到 main 后关闭本票 → 等 #8 完成（当前 stage:implement） → https://example.test/issues/12",
+    link: "https://example.test/issues/12",
+  }]);
+  assert.deepEqual(flowState(active, info({ status: "done", description: "已合并，已清理" })).steps, [{
+    text: "#7 等人工票 #12：#8 合并到 main 后关闭本票 → https://example.test/issues/12",
+    link: "https://example.test/issues/12",
+  }]);
+});
+
+test("Gate next-step line summarizes the event and recommendation", () => {
+  const active = { ...flow, status: "active", stage: "review" };
+  const question = [
+    "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings",
+    "1. [重要] API 错误码未收敛（修复：小）",
+    "各轮 findings：3 → 2 → 1 → 1 → 1",
+    "系统建议：再修一轮（还有重要问题）",
+    "详情：https://example.test/comments/8",
+  ].join("\n");
+  assert.deepEqual(flowState(active, {
+    coordinatorOnline: true, coordinatorHandle: "term_coord", pendingGate: { question },
+  }).steps, [{
+    text: "#7 待决 Gate：已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings；建议选：再修一轮（还有重要问题） → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    command: "/flow switch term_coord",
+  }]);
 });
 
 test("unclaimedIssues excludes Flow and child issues, marks triage, and caps at ten", () => {
@@ -593,7 +634,7 @@ test("collectStatus finds pending Gates outside the current Run", async () => {
   const io = makeStatusIo({ active: [activeFlow], gates: { run_7: [{ id: "gate_1", question: "合并前确认" }] } });
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
   assert.equal(io.calls.some((call) => call.tool === "orca" && call.args.includes("run-current")), false);
   assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_7"]);
@@ -632,6 +673,7 @@ test("collectStatus keeps human-ticket links only", async () => {
   const io = makeStatusIo({ active: [activeFlow], views: { 7: view } });
   const originalGh = io.gh;
   io.gh = async (args) => {
+    io.calls.push({ tool: "gh", command: args[0], args });
     if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number="))) {
       return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{ number: 12, state: "OPEN", url: "https://example.test/issues/12" }] } } } } });
     }
@@ -639,8 +681,12 @@ test("collectStatus keeps human-ticket links only", async () => {
   };
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
-    "1. #7 stage:implement 票 4/14 · 等人工票 #12 → https://example.test/issues/12，做完关票即可",
+    "1. #7 stage:implement 票 4/14 · 等人工票 #12，做完关票即可 → https://example.test/issues/12",
   ]);
+  const query = io.calls
+    .find((call) => call.tool === "gh" && call.args[1] === "graphql" && call.args.some((arg) => arg.startsWith("number=7")))
+    ?.args.find((arg) => arg.startsWith("query="));
+  assert.equal(query?.includes(" body "), false);
 });
 
 test("collectStatus shows progress, reasons, order, and ready completion", async () => {
@@ -672,8 +718,30 @@ test("collectStatus shows progress, reasons, order, and ready completion", async
   assert.deepEqual(await collectStatus(io), [
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8（Second Flow）合并到 main 后关闭本票 " +
-      "→ https://example.test/issues/12（先合并 #8：/flow merge 8，再关 #12），做完关票即可",
+      "→ 先 /flow merge 8 → https://example.test/issues/12",
     "2. #8 stage:pr 票 3/3 · 已完成 · 只差合并 → /flow merge 8",
+  ]);
+});
+
+test("collectStatus does not tell the user to merge an unfinished dependency", async () => {
+  const activeFlow = issue(7, { title: "Fix greeting output", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const dependency = issue(8, { title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const view = { ...activeFlow, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] };
+  const io = makeStatusIo({ active: [activeFlow, dependency], views: { 7: view }, summaries: { 7: { completed: 1, total: 3 }, 8: { completed: 2, total: 3 } } });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number=")) && args.some((arg) => arg.startsWith("number=7"))) {
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{
+        number: 12, state: "OPEN", url: "https://example.test/issues/12", title: "人工：#8 合并到 main 后关闭本票",
+      }] } } } } });
+    }
+    return originalGh(args);
+  };
+  assert.deepEqual(await collectStatus(io), [
+    "需要你处理：",
+    "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
+      "→ 等 #8 完成（当前 stage:implement） → https://example.test/issues/12",
+    "运行中：#8 stage:implement 票 2/3",
   ]);
 });
 

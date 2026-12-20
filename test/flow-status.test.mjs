@@ -168,7 +168,7 @@ test("statusFlows derives its descriptions from Next steps", async () => {
     return io.orca(command, args);
   };
   assert.deepEqual(await statusFlows([flowIssue()], gateIo), [
-    "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
 
   const humanIo = makeIo(), humanIssue = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
@@ -181,7 +181,33 @@ test("statusFlows derives its descriptions from Next steps", async () => {
     return originalHumanGh(args);
   };
   assert.deepEqual(await statusFlows([humanIssue], humanIo), [
-    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12 → https://example.test/issues/12，做完关票即可",
+    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12，做完关票即可 → https://example.test/issues/12",
+  ]);
+});
+
+test("statusFlows uses unrequested dependency Flows for order context", async () => {
+  const human = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
+  const dependency = flowIssue({
+    number: 8, title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:ready" }, { name: "stage:pr" }],
+  });
+  const io = makeIo({ activeIssues: [human], readyIssues: [dependency] });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify({ ...human, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] });
+    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number=7"))) {
+      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{
+        number: 12, state: "OPEN", url: "https://example.test/issues/12", title: "人工：#8 合并到 main 后关闭本票",
+      }] } } } } });
+    }
+    if (args[0] === "pr" && args[1] === "list" && args[3] === "flow-8") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+    });
+    return originalGh(args);
+  };
+  assert.deepEqual(await statusFlows([human], io), [
+    "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12：#8 合并到 main 后关闭本票 → 先 /flow merge 8 → https://example.test/issues/12",
   ]);
 });
 
@@ -214,6 +240,8 @@ test("merged Flow cleanup calls the steps in order and reports success", async (
   const issue = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
   assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）"]);
   assert.deepEqual(io.calls.map(commandText), [
+    "gh issue list --state open --label flow:active --json number,title,labels,url",
+    "gh issue list --state open --label flow:ready --json number,title,labels,url",
     "gh api repos/{owner}/{repo}/issues/7 --jq .sub_issues_summary",
     "git worktree list --porcelain",
     "gh pr list --head flow-7 --state all --json number,url,state --limit 1",
@@ -292,7 +320,7 @@ test("stop without an ID handles zero, one, and many active Flows", async () => 
   };
   const lines = await stopFlows(null, many);
   assert.deepEqual(lines, [
-    "#7  fix  Fix greeting output  stage:implement  票 -  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
+    "#7  fix  Fix greeting output  stage:implement  票 -  待决 Gate：合并前确认；建议选：查看选项后决定 → 到 Coordinator 标签页回答（/flow switch term_coord）",
     "#8  fix  Second Flow  stage:implement  票 -  已中断 → /flow resume 8",
     "有多个进行中的 Flow，请用 /flow stop <ID> 指定",
   ]);

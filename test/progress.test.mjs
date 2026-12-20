@@ -123,7 +123,23 @@ test("progressReport：待决 Gate 等待行按创建时间显示时长", () => 
     reviews: [{ round: 2, findings: 3, tradeoff: false }],
     pendingGate: { id: "gate_1", question: "审查第 2 轮后仍有 3 条 findings", createdAt: now - 8 * 60 * 60_000 },
   }));
-  assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings（已等 8h）/);
+  assert.match(report.text, /等待你：Gate——审查第 2 轮后仍有 3 条 findings；建议选：查看选项后决定（已等 8h）/);
+});
+
+test("progressReport：Gate 等待行写明发生了什么和建议选哪个", () => {
+  const report = progressReport(snapshot({
+    flow: { ...snapshot().flow, stage: "review" },
+    pendingGate: {
+      id: "gate_1", createdAt: now - 60_000,
+      question: [
+        "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings",
+        "1. [重要] API 错误码未收敛（修复：小）",
+        "系统建议：再修一轮（还有重要问题）",
+      ].join("\n"),
+    },
+  }));
+  const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
+  assert.equal(gateLine, "等待你：Gate——已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings；建议选：再修一轮（还有重要问题）（已等 1m）");
 });
 
 test("progressReport：多行审查 Gate question 压成一行可读的话", () => {
@@ -142,19 +158,19 @@ test("progressReport：多行审查 Gate question 压成一行可读的话", () 
     },
   }));
   const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
-  assert.equal(gateLine, "等待你：Gate——审查第 2 轮后仍有 1 条 findings 1. [次要] 示例问题（修复：小） 各轮 findings：1 → 1，旧问题均已修复 系统建议：带遗留 fi…（已等 1m）");
+  assert.equal(gateLine, "等待你：Gate——审查第 2 轮后仍有 1 条 findings；建议选：带遗留 findings 开 PR（只剩次要问题）（已等 1m）");
   assert.equal(report.text.split("\n").filter((line) => line.startsWith("等待你：Gate")).length, 1);
 });
 
 test("progressReport：Gate 与人工票等待可以同时出现，长问题截断", () => {
-  const question = "长".repeat(100);
+  const question = `${"长".repeat(100)}\n系统建议：再修一轮`;
   const report = progressReport(snapshot({
     tickets: [ticket(60, { human: true }), ticket(63, { blockedBy: [60] })],
     awaitHumans: [{ tickets: [60], createdAt: now - 8 * 60 * 60_000 }],
     pendingGate: { id: "gate_1", question, createdAt: now - 8 * 60 * 60_000 },
   }));
   const gateLine = report.text.split("\n").find((line) => line.startsWith("等待你：Gate——"));
-  assert.equal(gateLine, `等待你：Gate——${"长".repeat(80)}…（已等 8h）`);
+  assert.equal(gateLine, `等待你：Gate——${"长".repeat(45)}…；建议选：再修一轮（已等 8h）`);
   assert.match(report.text, /等待你：完成人工票 #60（挡住 #63）（已等 8h）/);
 });
 

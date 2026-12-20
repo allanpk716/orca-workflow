@@ -63,6 +63,17 @@ test("detectDefaultBranch：两种方式都取不到时回退 main", async () =>
   assert.equal(await detectDefaultBranch(git), DEFAULT_BASE_BRANCH);
 });
 
+test("flowFromIssue：多条 base-branch 标记取最新一条", () => {
+  const issue = {
+    body: "<!-- flow:base-branch=main -->",
+    comments: [
+      { body: "开始时记录的基准：<!-- flow:base-branch=main -->" },
+      { body: "用户改了基准：<!-- flow:base-branch=release -->" },
+    ],
+  };
+  assert.equal(flowFromIssue(58, issue).baseBranch, "release");
+});
+
 test("finishStart：master 仓库识别、持久化并以 origin/master 建 worktree", async () => {
   const { target } = await fixtureRepository("master");
   const calls = { gh: [], orca: [], git: [], launch: [] };

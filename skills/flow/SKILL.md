@@ -5,9 +5,10 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow routes`, `/flow version`, `/flow <description>`,
-`/flow #<issue>`, `/flow fix`, `/flow merge`, `/flow resume`, `/flow stop`,
-`/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
+Only `/flow`, `/flow help`, `/flow routes`, `/flow version`,
+`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow merge`,
+`/flow resume`, `/flow stop`, `/flow stop watch`, `/flow switch <handle>`,
+and `/flow watch` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -35,6 +36,8 @@ Every other command below must answer: "not implemented yet".
     `/flow switch <handle>`, run
     `node <this skill directory>/flowctl.mjs switch <handle>`. Do not ask for
     merge confirmation again.
+- `/flow help`: show user-facing help.
+  - Read `help.md` in this skill directory and relay its content verbatim.
 - `/flow watch`: open or switch to the repository's one read-only Watch tab.
   - Run `node <this skill directory>/flowctl.mjs watch start`.
   - Relay its output verbatim. Watch redraws the unnumbered Next steps list

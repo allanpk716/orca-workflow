@@ -17,7 +17,25 @@ comment`. The first line must be exactly:
 `<!-- flow:review round={{ROUND}} findings=<K> tradeoff=<yes|no> -->`
 
 K is the number of findings; use tradeoff=yes when a human must weigh
-something. Write the findings below that line.
+something.
+
+Right below the marker line, write exactly one summary line per finding,
+consecutively, in this format:
+
+`- [重要|次要][回归|未修好]? 一句话摘要（修复：小|中|大）`
+
+- 重要: wrong results, hangs, or data problems. 次要: wording, style, or
+  missing tests.
+- No source tag means newly found this round. 回归 means introduced by the
+  previous round's review-fix. 未修好 means reported last round and still
+  present. For round 2 or later, read the previous round's review comment
+  before tagging either.
+- 修复：小 is a local change with no interface change; 中 spans a few
+  functions or changes an interface; 大 means the area needs redesign.
+- The summary is Chinese, about 40 characters at most, readable by the user,
+  without piling up identifiers.
+- The summary count must equal K. Write the free-form findings below the
+  summary lines as before.
 
 For round 2 or later, the previous round's findings already have review-fix
 commits; review the complete diff again.

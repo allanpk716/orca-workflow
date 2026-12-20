@@ -1593,7 +1593,7 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
     pendingGate: run === null ? null : pendingGateFrom(pendingGate),
     commits: countFlowCommits(log, flowId),
     commitRefs: logNumbers(log, /#(\d+)/g),
-    fixRounds: logNumbers(log, /review-fix round=(\d+)/g),
+    fixRounds: logNumbers(log, /review-fix round=(\d+)/gi),
     pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state,

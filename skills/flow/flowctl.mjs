@@ -511,7 +511,7 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
       lines.push(`等待你：Gate——${summarizeQuestion(snapshot.pendingGate.question)}（已等 ${formatWaitElapsed(snapshot.now - snapshot.pendingGate.createdAt)}）`);
     }
     for (const human of readyTickets(snapshot.tickets ?? []).filter((entry) => entry.human)) {
-      const marker = (snapshot.awaitHumans ?? []).filter((entry) => entry.tickets.includes(human.number)).at(-1);
+      const marker = (snapshot.awaitHumans ?? []).find((entry) => entry.tickets.includes(human.number));
       if (marker?.createdAt === null || marker?.createdAt === undefined) continue;
       const blocked = blockedByHumans(snapshot.tickets ?? [], [human]).map((number) => `#${number}`).join("、");
       lines.push(`等待你：完成人工票 #${human.number}（挡住 ${blocked || "无"}）（已等 ${formatWaitElapsed(snapshot.now - marker.createdAt)}）`);
@@ -671,7 +671,11 @@ export function decideNext(snapshot) {
 }
 
 export function resolveGatePlan(snapshot, choice) {
-  const gate = decideNext(snapshot);
+  const readyHumans = readyTickets(snapshot.tickets ?? []).filter((entry) => entry.human);
+  const gate = decideNext({
+    ...snapshot,
+    awaitHumans: [{ tickets: readyHumans.map((entry) => entry.number) }],
+  });
   if (gate.type !== "await_gate") {
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined) {
       return { stale: true, gateId: snapshot.pendingGate.id, resolution: "stale", say: "Gate 已过时（情况已变化），已继续" };

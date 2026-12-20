@@ -86,6 +86,18 @@ test("progressReport：人工票等待显示待你完成、挡住的票和已等
   assert.match(report.text, /等待你：完成人工票 #60（挡住 #63、#64）（已等 8h）/);
 });
 
+test("progressReport：人工票等待时长取最早通知，集合变化后不清零", () => {
+  const report = progressReport(snapshot({
+    tickets: [ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    awaitHumans: [
+      { tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 },
+      { tickets: [65], createdAt: now - 60_000 },
+    ],
+  }));
+
+  assert.match(report.text, /等待你：完成人工票 #65（挡住 无）（已等 2h）/);
+});
+
 test("progressReport：待决 Gate 等待行按创建时间显示时长", () => {
   const report = progressReport(snapshot({
     flow: { ...snapshot().flow, stage: "review" },

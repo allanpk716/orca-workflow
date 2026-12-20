@@ -221,3 +221,18 @@ test("resolve_gate：过时 Gate 直接 resolve，真没有待决 Gate 仍报错
   });
   assert.deepEqual(resolveGatePlan(movedOn, "retry"), { error: "当前没有待决的 Gate" });
 });
+
+test("resolve_gate：人工票通知集合变化时不误判待决 Gate 过时", () => {
+  const plan = resolveGatePlan(snapshot({
+    tickets: [ticket(61), ticket(60, { human: true, state: "closed" }), ticket(65, { human: true })],
+    tasks: [task({ ticket: 61, attempt: 2 })],
+    awaitHumans: [{ tickets: [60, 65], createdAt: now - 2 * 60 * 60_000 }],
+    pendingGate: { id: "gate_9", createdAt: now - 2 * 60 * 60_000 },
+  }), "retry");
+
+  assert.equal(plan.error, undefined);
+  assert.equal(plan.stale, undefined);
+  assert.equal(plan.choice, "retry");
+  assert.equal(plan.gate.type, "await_gate");
+  assert.equal(plan.gate.gateId, "gate_9");
+});

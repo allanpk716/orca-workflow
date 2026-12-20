@@ -68,6 +68,14 @@ _Avoid_: External worker, 子代理
 **Design session**:
 讨论 Stage 的 Worker：一个交互式会话，用户在其中实时参与 grill。
 
+**Change request**（改需求）:
+实现中途，用户在 Coordinator 标签页提出的需求增删或修改（要做什么、验收标准）。Coordinator 不判断内容，原话转交，Flow 退回讨论，由 Design session 修订规格和票。
+_Avoid_: 需求变更单, CR
+
+**操作指令**（Operation instruction）:
+用户在 Coordinator 标签页说的、只要求推进 Flow 的话，例如"继续""重跑""接着派票""#60 已人工关闭，继续"。Coordinator 只重新开始循环，不当成 Change request，也不改 Stage。分不清是操作指令还是 Change request 时，问用户一次。
+_Avoid_: 命令, command
+
 **Gate**:
 Coordinator 停下来等用户决定的点，例如合并前确认、Worker 重试后仍失败、合并冲突解决不了。
 _Avoid_: 停车, park, 拍板

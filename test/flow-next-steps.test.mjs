@@ -79,6 +79,7 @@ const flow = { id: 7, kind: "fix", status: "ready", stage: "pr", title: "Fix gre
 test("nextSteps covers every user-visible next-step state", () => {
   const pr = (overrides = {}) => ({
     state: "OPEN", url: "https://example.test/pull/9", isDraft: false,
+    mergeable: "MERGEABLE",
     statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
     ...overrides,
   });
@@ -99,6 +100,18 @@ test("nextSteps covers every user-visible next-step state", () => {
   ]);
   assert.deepEqual(nextSteps(flow, { pr: pr({ isDraft: true }) }), [
     { text: "#7 PR 是 draft → 先标记 ready：https://example.test/pull/9", link: "https://example.test/pull/9" },
+  ]);
+  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: "CONFLICTING" }) }), [
+    { text: "#7 PR 与 main 冲突 → /flow resume 7", command: "/flow resume 7" },
+  ]);
+  assert.deepEqual(nextSteps({ ...flow, baseBranch: "master" }, { pr: pr({ mergeable: "CONFLICTING" }) }), [
+    { text: "#7 PR 与 master 冲突 → /flow resume 7", command: "/flow resume 7" },
+  ]);
+  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: "UNKNOWN" }) }), [
+    { text: "#7 PR 合并状态检查中，稍后再看" },
+  ]);
+  assert.deepEqual(nextSteps(flow, { pr: pr({ mergeable: undefined }) }), [
+    { text: "#7 PR 合并状态检查中，稍后再看" },
   ]);
 
   const active = { ...flow, status: "active", stage: "implement" };

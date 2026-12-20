@@ -371,5 +371,5 @@ test("feature 的 review 与 pr 复用 fix 路径", () => {
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 0, tradeoff: false }],
   })), { type: "set_stage", stage: "pr" });
-  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN" } })), { type: "finish" });
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN", mergeable: "MERGEABLE" } })), { type: "finish" });
 });

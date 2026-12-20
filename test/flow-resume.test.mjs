@@ -55,13 +55,48 @@ test("resumePlan：ready 且 PR 已关闭 → 去掉 flow:ready", () => {
 });
 
 test("resumePlan：ready 且 PR 待合并或已合并 → 拒绝恢复", () => {
-  for (const state of ["OPEN", "MERGED"]) {
+  for (const [state, mergeable] of [["OPEN", "MERGEABLE"], ["MERGED", "MERGEABLE"]]) {
     const plan = resumePlan(planInput({
       flow: flow({ status: "ready", stage: "pr" }),
-      pr: { url: "https://example.test/pull/9", state },
+      pr: { url: "https://example.test/pull/9", state, mergeable },
     }));
     assert.equal(plan.refuse, "Flow #7 PR 待合并/已合并，不需要恢复：https://example.test/pull/9");
   }
+});
+
+test("resumePlan：ready 且 PR OPEN 冲突 → 去掉 flow:ready 恢复", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：ready 且 PR mergeable 缺失或为空 → 等合并状态检查完", () => {
+  for (const mergeable of [undefined, ""]) {
+    const plan = resumePlan(planInput({
+      flow: flow({ status: "ready", stage: "pr" }),
+      pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable },
+    }));
+    assert.equal(plan.refuse, "Flow #7 PR 合并状态检查中，稍后再试");
+  }
+});
+
+test("resumePlan：mergeable 归一大小写，小写 conflicting 也按冲突恢复", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "conflicting" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：ready 且 PR 合并状态检查中 → 稍后再试", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "UNKNOWN" },
+  })), { refuse: "Flow #7 PR 合并状态检查中，稍后再试" });
 });
 
 test("resumePlan：ready 但未找到 PR → 拒绝恢复", () => {
@@ -153,8 +188,19 @@ test("resume 到 stage:pr：PR 已关闭时重新派发 PR Worker", () => {
   });
 });
 
-test("resume 到 stage:pr：PR OPEN 时 finish", () => {
-  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN" } })), { type: "finish" });
+test("resume 到 stage:pr：PR OPEN 且可合并时 finish", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN", mergeable: "MERGEABLE" } })), { type: "finish" });
+});
+
+test("resume 到 stage:pr：PR OPEN 冲突时派 rebase Worker", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN", mergeable: "CONFLICTING" } })), {
+    type: "dispatch", stage: "pr", rebase: true, attempt: 1,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("resume 到 stage:pr：PR 合并状态检查中时等待", () => {
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN", mergeable: "UNKNOWN" } })), { type: "wait" });
 });
 
 test("resume 快照：旧 Run 的任务不出现在新 Run 任务里", () => {
@@ -202,6 +248,7 @@ function makeIo({
       record("gh", args[0], args);
       if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
       if (args[0] === "pr" && args[1] === "list") return JSON.stringify(pr === null ? [] : [pr]);
+      if (args[0] === "pr" && args[1] === "view") return JSON.stringify(pr);
       return "";
     },
     git: async (args) => {
@@ -242,6 +289,25 @@ test("resumeFlow：先停遗留 Worker，再改标签，最后启动 Coordinator
   assert.equal(lines.includes("Worktree: /worktrees/flow-7（保留）"), true);
   assert.equal(lines.includes("Stage: implement"), true);
   assert.equal(lines.includes("Workers stopped: 1"), true);
+});
+
+test("resumeFlow：ready 且 PR 冲突时补查 mergeable 并去掉 flow:ready", async () => {
+  const issue = {
+    number: 7, title: "Fix greeting output", url: "https://example.test/issues/7", body: "",
+    labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }], comments: [],
+  };
+  const io = makeIo({
+    issue, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+  });
+  const lines = await resumeFlow(7, io);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.args[1] === "view").map(commandText), [
+    "gh issue view 7 --json labels,state,body,title,url,comments",
+    "gh pr view 9 --json number,url,state,isDraft,mergeable,statusCheckRollup",
+  ]);
+  assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.args[1] === "edit").map(commandText), [
+    "gh issue edit 7 --add-label flow:active --remove-label flow:ready",
+  ]);
+  assert.equal(lines.includes("Stage: pr"), true);
 });
 
 test("resumeFlow：Coordinator 在线时拒绝且不做任何写操作", async () => {

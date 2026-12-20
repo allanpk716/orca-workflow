@@ -63,6 +63,13 @@ test("gh pr list by Flow branch returns the fields flowctl reads", async () => {
   assert.equal(typeof toy[0].number, "number");
   assert.match(toy[0].url, /^https:\/\/github\.com\/allanpk716\/orca-workflow-toy\/pull\/\d+$/);
   assert.ok(["OPEN", "CLOSED", "MERGED"].includes(toy[0].state));
+
+  const detail = JSON.parse(
+    await callGh(["-R", "allanpk716/orca-workflow-toy", "pr", "view", String(toy[0].number), "--json", "number,url,state,isDraft,mergeable,statusCheckRollup"]),
+  );
+  assert.equal(typeof detail.isDraft, "boolean");
+  assert.ok(["MERGEABLE", "CONFLICTING", "UNKNOWN"].includes(detail.mergeable));
+  assert.ok(Array.isArray(detail.statusCheckRollup));
 });
 
 test("gh label list and issue list by label keep the Flow fields", async () => {

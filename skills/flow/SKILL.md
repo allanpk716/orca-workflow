@@ -33,8 +33,9 @@ Every other command below must answer: "not implemented yet".
   - The list follows the 建议顺序: query failures first, then gates/human/design
     work, interrupted or broken PRs, merge, cleanup, and checks; the same tier
     is ordered by Flow ID. Lines without a command or link are not numbered.
-    A Flow that this `/flow` call has just cleaned up keeps its Watch number so
-    later numbers do not shift, but that line has no command.
+    A Flow that this `/flow` call has just cleaned up reserves its old number
+    so later numbers do not shift, but its completed line is unnumbered and
+    has no command.
   - When a mergeable PR exists, unclaimed issues say `先 /flow merge … 再开`.
     Do not offer their `/flow #N` commands first: a new worktree should be
     based on 最新 main.

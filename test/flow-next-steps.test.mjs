@@ -234,6 +234,7 @@ test("statusModel exposes running Flow metadata and stage start time", async () 
     }],
     unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
     waiting: { items: [], more: 0, error: null },
+    completed: [],
   });
 });
 
@@ -387,10 +388,10 @@ test("statusModel keeps Watch numbers stable when /flow cleanup succeeds", async
   ]);
   assert.deepEqual(renderStatusText(afterCleanup), [
     "需要你处理：",
-    "1. #7 已合并，已清理（flow:done，issue 已关闭）",
     "2. #8 PR CI 进行中 → https://ci.test/10",
     "未接手 issue：",
     "3. #20 Issue 20 → /flow #20",
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
   ]);
 });
 
@@ -661,8 +662,8 @@ test("collectStatus still cleans up a merged Flow and reports the result", async
     return originalGit(args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "需要你处理：",
-    "1. #7 已合并，已清理（flow:done，issue 已关闭）",
+    "无需操作",
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
   ]);
   const commands = io.calls.map(({ tool, command, args }) => {
     const rest = tool === "gh" || tool === "git" ? args.slice(1) : args;

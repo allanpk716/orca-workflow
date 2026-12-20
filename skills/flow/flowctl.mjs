@@ -552,6 +552,8 @@ function actionModel(flow, step, status) {
   };
 }
 
+const keepsCleanupNumber = (item) => item.status === "merged" && item.command === null && item.link === null;
+
 function stageStartTime(flow, info) {
   const stages = (info?.progress?.stages ?? []).filter((entry) => entry.stage === flow.stage);
   const at = stages.length > 0 ? stages.at(-1).at : null;
@@ -1398,7 +1400,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     .sort((left, right) => left.number - right.number);
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
   const rows = await collectFlowRows(flows, { orca, gh, git, cleanup });
-  const actions = [], running = [];
+  const actions = [], running = [], completed = [];
   for (const row of rows) {
     const { flow, info, steps, error } = row;
     if (error !== undefined) {
@@ -1426,6 +1428,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     }
     const status = row.status;
     actions.push(...steps.map((step) => actionModel(flow, step, status)));
+    if (info.cleanup?.ok) completed.push(flowStatusLine(flow, info));
     if (flow.status === "active") running.push({
       flowId: flow.id,
       title: flow.title,
@@ -1483,8 +1486,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
   }));
   let index = 1;
   for (const item of actions) {
-    const keepsCleanupNumber = item.status === "merged" && item.command === null && item.link === null;
-    if (item.command !== null || item.link !== null || keepsCleanupNumber) item.index = index++;
+    if (item.command !== null || item.link !== null || keepsCleanupNumber(item)) item.index = index++;
   }
   for (const item of unclaimedItems) if (item.command !== null) item.index = index++;
   return {
@@ -1501,14 +1503,16 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
       more: Math.max(0, waitingItems.length - 10),
       error: waitingError,
     },
+    completed,
   };
 }
 
 export function renderStatusText(model, { numbered = true } = {}) {
   const lines = [];
   const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
-  if (model.actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
-  if (model.actions.length > 0) lines.push("需要你处理：", ...model.actions.map(itemLine));
+  const actions = model.actions.filter((item) => keepsCleanupNumber(item) === false);
+  if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
+  if (actions.length > 0) lines.push("需要你处理：", ...actions.map(itemLine));
   const running = model.running.filter((flow) => flow.hasAction === false)
     .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
@@ -1527,6 +1531,7 @@ export function renderStatusText(model, { numbered = true } = {}) {
       `#${item.number} ${item.title}${item.triage ? "（待分诊）" : ""} → 等 ${item.waitingOn.map((number) => `#${number}`).join("、")} 合并`));
     if (model.waiting.more > 0) lines.push(`另有 ${model.waiting.more} 个`);
   }
+  lines.push(...(model.completed ?? []));
   return lines;
 }
 

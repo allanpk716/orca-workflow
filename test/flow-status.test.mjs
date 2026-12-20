@@ -84,7 +84,9 @@ test("flow status lines cover every user-visible state", () => {
   const flow = { id: 7, kind: "fix", status: "active", stage: "diagnose", title: "Fix greeting output" };
   assert.equal(flowStatusLine(flow, { tickets: { completed: 4, total: 14 }, coordinatorOnline: true }), "#7  fix  Fix greeting output  stage:diagnose  票 4/14  Coordinator 在线");
   assert.equal(flowStatusLine(flow, { tickets: { total: 0 }, coordinatorOnline: false }), "#7  fix  Fix greeting output  stage:diagnose  票 -  已中断 → /flow resume 7");
-  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 待合并，CI 绿 → /flow merge 7");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "MERGEABLE" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 待合并，CI 绿 → /flow merge 7");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "CONFLICTING" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 与 main 冲突 → /flow resume 7");
+  assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "OPEN", url: "https://example.test/pull/9", mergeable: "UNKNOWN" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 合并状态检查中，稍后再看");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { ok: true } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch → /flow");
   assert.equal(flowStatusLine({ ...flow, status: "ready", stage: "pr" }, { tickets: { completed: 4, total: 14 }, pr: { state: "CLOSED" } }), "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 已关闭未合并 → /flow resume 7");
@@ -93,7 +95,9 @@ test("flow status lines cover every user-visible state", () => {
 
 test("classifyFlow reports the internal state behind each line", () => {
   assert.deepEqual(classifyFlow({ id: 7, status: "active" }, { coordinatorOnline: true }), { status: "active", description: "Coordinator 在线" });
-  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
+  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", url: "u", mergeable: "MERGEABLE" } }), { status: "pr_open", description: "PR 待合并，CI 绿 → /flow merge 7" });
+  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "CONFLICTING" } }), { status: "pr_conflict", description: "PR 与 main 冲突 → /flow resume 7" });
+  assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: { state: "OPEN", mergeable: "UNKNOWN" } }), { status: "pr_mergeable_unknown", description: "PR 合并状态检查中，稍后再看" });
   assert.deepEqual(classifyFlow({ id: 7, status: "ready" }, { pr: null }), { status: "no_pr", description: "未找到 PR → /flow resume 7" });
 });
 
@@ -132,6 +136,20 @@ test("statusFlows derives its descriptions from Next steps", async () => {
     "#7  fix  Fix greeting output  stage:pr  票 4/14  PR CI 失败 → https://ci.test/failed",
   ]);
 
+  const conflictIo = makeIo();
+  const originalConflictGh = conflictIo.gh;
+  conflictIo.gh = async (args) => {
+    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+    });
+    return originalConflictGh(args);
+  };
+  assert.deepEqual(await statusFlows([ready], conflictIo), [
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 与 main 冲突 → /flow resume 7",
+  ]);
+
   const gateIo = makeIo();
   gateIo.orca = async (command, args) => {
     if (command === "orchestration" && args[0] === "gate-list") {
@@ -154,6 +172,23 @@ test("statusFlows derives its descriptions from Next steps", async () => {
   };
   assert.deepEqual(await statusFlows([humanIssue], humanIo), [
     "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12 → https://example.test/issues/12，做完关票即可",
+  ]);
+});
+
+test("collectStatus reports a conflicting ready Flow as a resume command", async () => {
+  const io = makeIo({ readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })] });
+  const originalGh = io.gh;
+  io.gh = async (args) => {
+    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+    });
+    return originalGh(args);
+  };
+  assert.deepEqual(await collectStatus(io), [
+    "需要你处理：",
+    "1. #7 PR 与 main 冲突 → /flow resume 7",
   ]);
 });
 

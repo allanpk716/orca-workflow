@@ -6,6 +6,8 @@ import {
   DEFAULT_ROUTES_TEXT,
   DIAGNOSIS_MARKER,
   decideNext,
+  dispatchTemplate,
+  dispatchTitle,
   flowFromIssue,
   flowTasks,
   parseCheckOutput,
@@ -169,10 +171,42 @@ test("stage:pr with an active pr task and no PR → wait", () => {
 test("open or merged PR → finish", () => {
   for (const state of ["OPEN", "MERGED"]) {
     const action = decideNext(snapshot({
-      flow: { stage: "pr" }, pr: { number: 9, url: "https://github.com/allanpk716/orca-workflow/pull/9", state },
+      flow: { stage: "pr" }, pr: { number: 9, url: "https://github.com/allanpk716/orca-workflow/pull/9", state, mergeable: "MERGEABLE" },
     }));
     assert.deepEqual(action, { type: "finish" });
   }
+});
+
+test("PR mergeable=UNKNOWN → wait instead of finish", () => {
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "pr" }, pr: { number: 9, url: "https://github.com/allanpk716/orca-workflow/pull/9", state: "OPEN", mergeable: "UNKNOWN" },
+  })), { type: "wait" });
+});
+
+test("PR conflicting → dispatch a rebase Worker separate from the PR Worker", () => {
+  const pr = { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" };
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr })), {
+    type: "dispatch", stage: "pr", rebase: true, attempt: 1,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+  });
+  assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr, tasks: [task("pr", "done")] })), {
+    type: "dispatch", stage: "pr", rebase: true, attempt: 1,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+  });
+  assert.deepEqual(decideNext(snapshot({
+    flow: { stage: "pr" }, pr, tasks: [{ id: "task_1", stage: "pr", attempt: 1, rebase: true, status: "active", result: null }],
+  })), { type: "wait" });
+});
+
+test("rebase Worker done while the PR is still conflicting → retry attempt 2", () => {
+  const action = decideNext(snapshot({
+    flow: { stage: "pr" }, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+    tasks: [{ id: "task_1", stage: "pr", attempt: 1, rebase: true, status: "done", result: null }],
+  }));
+  assert.deepEqual(action, {
+    type: "dispatch", stage: "pr", rebase: true, attempt: 2,
+    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "rebase Worker 已结束，但 PR 仍与 base 冲突",
+  });
 });
 
 test("pr done without a PR → retry attempt 2", () => {
@@ -281,6 +315,28 @@ test("task-list --full rows → diagnose tasks with normalized status", () => {
     { id: "task_c", stage: "diagnose", attempt: 2, status: "done", result: "{\"outcome\":\"succeeded\"}" },
     { id: "task_d", stage: "diagnose", attempt: 3, status: "failed", result: "{\"outcome\":\"failed\"}" },
   ]);
+});
+
+test("task-list title with the rebase marker → rebase task", () => {
+  assert.deepEqual(flowTasks(7, {
+    tasks: [
+      { id: "task_pr", task_title: "flow-7 pr attempt=1", status: "completed", result: null },
+      { id: "task_rebase", task_title: "flow-7 pr attempt=1 rebase", status: "completed", result: null },
+    ],
+  }), [
+    { id: "task_pr", stage: "pr", attempt: 1, status: "done", result: null },
+    { id: "task_rebase", stage: "pr", attempt: 1, rebase: true, status: "done", result: null },
+  ]);
+});
+
+test("rebase dispatch uses the rebase template and a marked task title", () => {
+  assert.equal(dispatchTemplate({ stage: "pr", rebase: true }), "rebase.md");
+  assert.equal(dispatchTemplate({ stage: "pr" }), "pr.md");
+  assert.equal(dispatchTemplate({ stage: "implement", findingsRound: 1 }), "review-fix.md");
+  assert.equal(dispatchTemplate({ stage: "implement", ticket: 5 }), "ticket.md");
+  assert.equal(dispatchTitle(7, { stage: "pr", rebase: true, attempt: 2 }), "flow-7 pr attempt=2 rebase");
+  assert.equal(dispatchTitle(7, { stage: "pr", attempt: 1 }), "flow-7 pr attempt=1");
+  assert.equal(dispatchTitle(7, { stage: "review", round: 3, attempt: 1 }), "flow-7 review attempt=1 round=3");
 });
 
 test("run-create receipt parses result.runId and rejects result.id", () => {

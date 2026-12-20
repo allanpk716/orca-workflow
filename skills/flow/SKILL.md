@@ -63,6 +63,8 @@ Every other command below must answer: "not implemented yet".
     every 15 minutes" becomes the same single `routes set` command.
 - `/flow resume <ID>`: resume a Flow.
   - Run `node <this skill directory>/flowctl.mjs resume <ID>`.
+  - When the Flow PR conflicts with the base branch, this resumes the Flow so
+    the Coordinator dispatches a rebase Worker for that conflict.
   - Relay its output verbatim, then end this conversation turn. Do not wait
     for orchestration messages and do not check any mailbox.
 - `/flow stop [ID]`: stop a Flow.
@@ -74,6 +76,8 @@ Every other command below must answer: "not implemented yet".
   - Relay its output verbatim, including the message when no Watch tab exists.
 - `/flow merge <ID>`: preflight-check, squash-merge, and clean up a ready Flow.
   - Run `node <this skill directory>/flowctl.mjs merge <ID>`.
+  - If the PR conflicts with the base branch, the error tells the user to run
+    `/flow resume <ID>` instead.
   - Relay its output verbatim, then end this conversation turn. Do not ask for
     confirmation; entering the command is the confirmation.
 

@@ -158,7 +158,7 @@ hook runs the L0 tests and budget check.
 | `/flow fix <symptom>` | Start a fix Flow. |
 | `/flow #<issue>` | Adopt an open, unclaimed issue as a Flow. |
 | `/flow merge <ID>` | Preflight-check, squash-merge, and clean up a ready Flow. |
-| `/flow resume <ID>` | Resume an interrupted or closed-PR Flow. |
+| `/flow resume <ID>` | Resume an interrupted, closed-PR, or conflicting-PR Flow. |
 | `/flow stop <ID>` | Stop a Flow (`watch` is reserved for the Watch tab). |
 | `/flow switch <handle>` | Switch to the Coordinator or Design session tab named by Next steps. |
 | `/flow watch`, `/flow stop watch` | Open and close the read-only Watch tab. |

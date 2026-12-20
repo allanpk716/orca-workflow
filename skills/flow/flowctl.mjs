@@ -15,6 +15,7 @@ review = claude / opus / high
 diagnose = claude / opus / high
 implement = codex / glm-5.3 / high
 report_interval = 30m
+watch_interval = 5m
 `;
 
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
@@ -22,7 +23,8 @@ export const MATTPCCOCK_SKILLS = [
   "grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets", "diagnosing-bugs",
   "implement", "tdd", "code-review", "pr",
 ];
-const ROUTE_KEYS = new Set([...ROUTE_STAGES, "report_interval"]);
+const INTERVALS = { report_interval: "reportInterval", watch_interval: "watchInterval" };
+const ROUTE_KEYS = new Set([...ROUTE_STAGES, ...Object.keys(INTERVALS)]);
 const REPORT_INTERVAL = /^[1-9][0-9]*(?:s|m|h)$/;
 function routeEntries(text) {
   if (typeof text !== "string") throw new TypeError("parseRoutes expects route table text");
@@ -42,13 +44,14 @@ function routeEntries(text) {
   return entries;
 }
 export function parseRoutes(text, { complete = true } = {}) {
-  const parsed = { routes: {}, reportInterval: null };
+  const parsed = { routes: {}, reportInterval: null, watchInterval: null };
   for (const { index, key, value } of routeEntries(text)) {
     const line = index + 1;
-    if (key === "report_interval") {
-      if (parsed.reportInterval !== null) throw new Error(`duplicate report_interval on line ${line}`);
-      if (!REPORT_INTERVAL.test(value)) throw new Error(`invalid report_interval on line ${line}: ${value} (expected <positive-number>s, m, or h)`);
-      parsed.reportInterval = value;
+    if (INTERVALS[key]) {
+      const field = INTERVALS[key];
+      if (parsed[field] !== null) throw new Error(`duplicate ${key} on line ${line}`);
+      if (!REPORT_INTERVAL.test(value)) throw new Error(`invalid ${key} on line ${line}: ${value} (expected <positive-number>s, m, or h)`);
+      parsed[field] = value;
       continue;
     }
     const parts = value.split("/").map((part) => part.trim());
@@ -62,6 +65,7 @@ export function parseRoutes(text, { complete = true } = {}) {
     if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
     if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
   }
+  parsed.watchInterval ??= "5m";
   return parsed;
 }
 export function isReportInterval(value) { return typeof value === "string" && REPORT_INTERVAL.test(value); }
@@ -82,9 +86,9 @@ function formatRoute(route) {
 
 export function setRoutesText(text, key, value) {
   parseRoutes(text, { complete: false });
-  if (key === "report_interval") {
-    if (!isReportInterval(value)) throw new Error(`invalid report_interval: ${value} (expected <positive-number>s, m, or h)`);
-    return replaceRouteLine(text, key, `report_interval = ${value}`);
+  if (INTERVALS[key]) {
+    if (!isReportInterval(value)) throw new Error(`invalid ${key}: ${value} (expected <positive-number>s, m, or h)`);
+    return replaceRouteLine(text, key, `${key} = ${value}`);
   }
   if (!ROUTE_STAGES.includes(key)) throw new Error(`unknown route key: ${key}`);
   if (value === null || typeof value !== "object") throw new TypeError("setRoutesText expects a route object");
@@ -135,6 +139,7 @@ export function buildRoutesMenu(routes, catalog) {
     })),
     agents: catalog.agents,
     reportInterval: routes.reportInterval,
+    watchInterval: routes.watchInterval,
   };
 }
 
@@ -464,6 +469,34 @@ export async function switchTerminal(handle, { orca = callOrca } = {}) {
   if (typeof handle !== "string" || handle === "") throw new Error("usage: flowctl switch <handle>");
   await orca("terminal", ["switch", "--terminal", handle, "--json"]);
   return `已切换到标签页 ${handle}`;
+}
+
+const WATCH_TITLE = "Flow Watch";
+async function mainCheckout(git = callGit) {
+  const first = String(await git(["worktree", "list", "--porcelain"])).split("\n")
+    .find((line) => line.startsWith("worktree "));
+  return first ? first.slice("worktree ".length) : REPO_ROOT;
+}
+const watchTerminal = (terminalList) => (terminalList?.terminals ?? []).find((terminal) => terminal?.title === WATCH_TITLE);
+
+export async function startWatch({ orca = callOrca, git = callGit } = {}) {
+  const worktree = await mainCheckout(git);
+  const existing = watchTerminal(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  if (existing) {
+    await switchTerminal(existing.handle, { orca });
+    return ["已有 Watch 标签页", `已切换到标签页 ${existing.handle}`];
+  }
+  await orca("terminal", ["create", "--worktree", `path:${worktree}`, "--title", WATCH_TITLE,
+    "--command", `node ${JSON.stringify(path.join(SKILL_DIR, "flowctl.mjs"))} watch`, "--keep-open", "--json"]);
+  return ["已开启 Watch 标签页"];
+}
+
+export async function stopWatch({ orca = callOrca, git = callGit } = {}) {
+  const worktree = await mainCheckout(git);
+  const terminal = watchTerminal(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  if (terminal === undefined) return ["没有 Watch 标签页"];
+  await orca("terminal", ["close", "--terminal", terminal.handle, "--tab", "--json"]);
+  return [`已关闭 Watch 标签页 ${terminal.handle}`];
 }
 
 export function unclaimedIssues(issues) {
@@ -1220,7 +1253,7 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
   ];
 }
 
-export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit } = {}) {
+export async function collectStatus({ orca = callOrca, gh = callGh, git = callGit, cleanup = true, numbered = true } = {}) {
   const [active, ready, open] = await Promise.all([
     ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)), openIssues(gh),
   ]);
@@ -1250,7 +1283,7 @@ export async function collectStatus({ orca = callOrca, gh = callGh, git = callGi
       info.pr = listed && String(listed.state).toUpperCase() === "OPEN" ? JSON.parse(await gh([
         "pr", "view", String(listed.number), "--json", "number,url,state,isDraft,mergeable,statusCheckRollup",
       ])) : listed;
-      if (flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED") info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
+      if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED") info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
     }
     const items = nextSteps(flow, info);
     if (items.length > 0) actions.push(...items);
@@ -1263,18 +1296,23 @@ export async function collectStatus({ orca = callOrca, gh = callGh, git = callGi
   const unclaimed = unclaimedIssues(open), lines = [];
   if (actions.length === 0 && unclaimed.items.length === 0) lines.push("无需操作");
   let number = 1;
+  const label = (text) => (numbered ? `${number++}. ${text}` : text);
   if (actions.length > 0) {
     lines.push("需要你处理：");
-    for (const item of actions) lines.push(`${number++}. ${item.text}`);
+    for (const item of actions) lines.push(label(item.text));
   }
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
   if (unclaimed.items.length > 0) {
     lines.push("未接手 issue：");
-    for (const item of unclaimed.items) lines.push(`${number++}. ${item.text}`);
+    for (const item of unclaimed.items) lines.push(label(item.text));
   }
   if (unclaimed.more > 0) lines.push(`另有 ${unclaimed.more} 个`);
   lines.push(...completed);
   return lines;
+}
+
+export async function watchStatus({ now = Date.now, ...io } = {}) {
+  return [`Watch ${new Date(now()).toISOString().replace("T", " ").slice(0, 19)}`, ...await collectStatus({ ...io, cleanup: false, numbered: false })];
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
@@ -1630,6 +1668,14 @@ async function runWait(flowId) {
   console.log(JSON.stringify({ type: "timeout" }));
 }
 
+async function runWatchLoop() {
+  const intervalMs = parseDurationMs((await readAndParseRoutes()).watchInterval);
+  for (;;) {
+    console.log(`\x1b[2J\x1b[H${(await watchStatus()).join("\n")}`);
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
 async function runVerify(base = "HEAD") {
   const git = async (...args) => (await callGit(args, { cwd: REPO_ROOT })).split("\n").filter(Boolean);
   const paths = [...await git("diff", "--name-only", base), ...await git("ls-files", "--others", "--exclude-standard")];
@@ -1878,10 +1924,10 @@ async function runRoutes(command, args = []) {
   if (command === "set") {
     const { text } = await readAndParseRoutes(routesFilePath(), { complete: false });
     const [key, ...values] = args;
-    if (key === "report_interval") {
-      if (values.length !== 1) throw new Error("usage: routes set report_interval <duration>");
+    if (INTERVALS[key]) {
+      if (values.length !== 1) throw new Error(`usage: routes set ${key} <duration>`);
       await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
-      console.log(`report_interval = ${values[0]}`);
+      console.log(`${key} = ${values[0]}`);
       return;
     }
     if (!ROUTE_STAGES.includes(key)) throw new Error(`unknown route key: ${key ?? "(missing)"}`);
@@ -1910,7 +1956,8 @@ async function runCli() {
     start: () => runStart(first, rest),
     next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
     status: () => printLines(collectStatus()),
-    stop: () => printLines(stopFlows(first === undefined ? null : flowIdArgument(first))),
+    stop: () => printLines(first === "watch" ? stopWatch() : stopFlows(first === undefined ? null : flowIdArgument(first))),
+    watch: () => (first === "start" ? printLines(startWatch()) : runWatchLoop()),
     merge: () => runMerge(first === undefined ? rest : [first, ...rest]),
     resume: () => printLines(resumeFlow(flowIdArgument(first))),
     switch: async () => {

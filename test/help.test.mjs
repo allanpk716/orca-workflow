@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
+const usage = "usage: flowctl <routes|preflight|install|uninstall|start|next|status|stop|watch|merge|resume|switch|exec|wait|verify|version> [args]\n";
 
 function runFlowctl(args) {
   return spawnSync(process.execPath, [flowctl, ...args], { encoding: "utf8" });
@@ -13,9 +14,7 @@ function assertHelpOutput(run) {
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stderr, "");
   assert.match(run.stdout, /^usage: flowctl </);
-  for (const command of ["routes", "preflight", "install", "uninstall", "start", "next", "status", "stop", "merge", "resume", "switch", "exec", "wait", "report", "verify", "version"]) {
-    assert.match(run.stdout, new RegExp(`\\b${command}\\b`));
-  }
+  assert.equal(run.stdout, usage);
 }
 
 for (const arg of ["--help", "-h", "help"]) {
@@ -37,4 +36,11 @@ test("flowctl with an unknown command keeps the error and appends usage", () => 
   assert.equal(run.status, 2);
   assert.match(run.stderr, /not implemented: definitely-not-a-command/);
   assert.match(run.stderr, /usage: flowctl /);
+});
+
+test("flowctl report is no longer advertised after the debug command was removed", () => {
+  const run = runFlowctl(["report"]);
+
+  assert.equal(run.status, 2);
+  assert.equal(run.stderr, `not implemented: report\n${usage}`);
 });

@@ -2877,11 +2877,9 @@ async function runCli() {
     verify: () => runVerify(first),
     version: async () => console.log(await versionLabel()),
   };
-  const usageCommands = [...Object.keys(commands)];
-  usageCommands.splice(usageCommands.indexOf("verify"), 0, "report");
   if (!Object.hasOwn(commands, command)) {
     const help = ["--help", "-h", "help"].includes(command),
-      usage = `usage: flowctl <${usageCommands.join("|")}> [args]`;
+      usage = `usage: flowctl <${Object.keys(commands).join("|")}> [args]`;
     if (help) return console.log(usage);
     console.error(command === undefined ? usage : `not implemented: ${command}\n${usage}`);
     return void (process.exitCode = 2);

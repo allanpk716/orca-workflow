@@ -387,3 +387,19 @@ test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆�
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
   assert.match(spec, /The summary is Chinese, about 40 characters at most, readable by the user,\s*without piling up identifiers\./);
 });
+
+test("review.md：一行一语句约定只约束本仓库的预算代码文件", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  const convention = spec.split("\n\n").find((paragraph) => paragraph.startsWith("Only when reviewing orca-workflow itself:"));
+
+  assert.equal(
+    convention,
+    [
+      "Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,",
+      "`install.sh`, `uninstall.sh`, report any line within 120 characters that",
+      "contains multiple statements, except short guards such as `if (...) return x;`,",
+      "as a Finding (ADR 0007).",
+    ].join("\n"),
+  );
+  assert.doesNotMatch(spec, /^Report any line within 120 characters that contains multiple statements[^\n]*/m);
+});

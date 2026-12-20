@@ -80,10 +80,9 @@ function replaceRouteLine(text, key, replacement) {
   if (lines.length === 1 && lines[0] === "") lines.pop();
   return `${lines.join("\n")}\n${replacement}\n`;
 }
-function formatRoute(route) {
-  return [route.agent, route.model, route.effort].filter((part) => part !== undefined).join(" / ");
-}
-const routeArgs = (route) => ["--agent", route.agent, "--model", route.model, ...(route.effort !== undefined ? ["--effort", route.effort] : [])];
+const routeParts = (route) => [route?.agent, route?.model, route?.effort].filter((part) => part !== undefined);
+function formatRoute(route) { return routeParts(route).join(" / "); }
+const routeArgs = (route) => { const [agent, model, effort] = routeParts(route); return ["--agent", agent, "--model", model, ...(effort !== undefined ? ["--effort", effort] : [])]; };
 
 export function setRoutesText(text, key, value) {
   parseRoutes(text, { complete: false });
@@ -124,10 +123,6 @@ export function validateRoute(route, catalog) {
   if (!efforts.includes(route.effort)) {
     throw new Error(`${route.agent}/${route.model} does not support effort "${route.effort}" (supported: ${efforts.join(", ")})`);
   }
-}
-
-export function validateRoutes(routes, catalog) {
-  for (const stage of ROUTE_STAGES) validateRoute(routes.routes[stage], catalog);
 }
 
 export function buildRoutesMenu(routes, catalog) {
@@ -354,7 +349,7 @@ export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch, bas
   if (flow?.kind === null) return { refuse: `Flow #${flow.id} 不是 Flow issue` };
   if (flow?.status === "done") return { refuse: `Flow #${flow.id} 已完成，不能恢复` };
   if (flow?.status === "ready") {
-    const state = String(pr?.state ?? "").toUpperCase(), mergeable = prMergeState(pr);
+    const { state, mergeable } = prPrecheck(pr);
     if (state === "OPEN" && mergeable === "UNKNOWN") return { refuse: `Flow #${flow.id} PR 合并状态检查中，稍后再试` };
     if (state !== "CLOSED" && !(state === "OPEN" && mergeable === "CONFLICTING")) {
       return { refuse: pr === null
@@ -375,7 +370,7 @@ export function resumePlan({ flow, pr, coordinatorHandles, worktree, branch, bas
   return plan;
 }
 
-function flowState(flow, info = {}) {
+export function flowState(flow, info = {}) {
   const state = (text, status, action = {}) => ({ status, description: text.replace(/^#\d+ /, ""), steps: [{ text, ...action }] });
   const switchState = (text, status, handle) => state(`${text}（/flow switch ${handle}）`, status, { command: `/flow switch ${handle}` });
   const resumeState = (text, status) => state(`${text} → /flow resume ${flow.id}`, status, { command: `/flow resume ${flow.id}` });
@@ -394,13 +389,11 @@ function flowState(flow, info = {}) {
     return { status: "active", description: "Coordinator 在线", steps: [] };
   }
   if (flow.status !== "ready") return { status: "unknown", description: "未知状态", steps: [] };
-  const pr = info.pr ?? null, prState = String(pr?.state ?? "").toUpperCase();
+  const pr = info.pr ?? null, { state: prState, mergeable, draft, ci } = prPrecheck(pr);
   if (prState === "OPEN") {
-    if (pr.isDraft === true) return state(`#${flow.id} PR 是 draft → 先标记 ready：${pr.url}`, "pr_draft", { link: pr.url });
-    const mergeable = prMergeState(pr);
+    if (draft) return state(`#${flow.id} PR 是 draft → 先标记 ready：${pr.url}`, "pr_draft", { link: pr.url });
     if (mergeable === "CONFLICTING") return state(`#${flow.id} PR 与 ${flow.baseBranch ?? DEFAULT_BASE_BRANCH} 冲突 → /flow resume ${flow.id}`, "pr_conflict", { command: `/flow resume ${flow.id}` });
     if (mergeable !== "MERGEABLE") return state(`#${flow.id} PR 合并状态检查中，稍后再看`, "pr_mergeable_unknown");
-    const ci = ciState(pr);
     if (ci.status !== "green") return state(
       `#${flow.id} PR CI ${ci.status === "failed" ? "失败" : "进行中"} → ${ci.url}`,
       ci.status === "failed" ? "pr_ci_failed" : "pr_ci_running", { link: ci.url },
@@ -416,17 +409,13 @@ function flowState(flow, info = {}) {
     `#${flow.id} ${prState === "CLOSED" ? "PR 已关闭未合并" : "未找到 PR"}`, prState === "CLOSED" ? "pr_closed" : "no_pr");
 }
 
-export function classifyFlow(flow, info = {}) {
-  const { status, description } = flowState(flow, info);
-  return { status, description };
-}
-
 export function flowStatusLine(flow, info = {}) {
   const tickets = ticketProgress(info);
-  return `#${flow.id}  ${flow.kind ?? "?"}  ${flow.title}  stage:${flow.stage ?? "?"}  票 ${tickets}  ${classifyFlow(flow, info).description}`;
+  return `#${flow.id}  ${flow.kind ?? "?"}  ${flow.title}  stage:${flow.stage ?? "?"}  票 ${tickets}  ${flowState(flow, info).description}`;
 }
 const ticketProgress = (info) => Number(info.tickets?.total ?? 0) > 0 ? `${Number(info.tickets?.completed ?? 0)}/${Number(info.tickets.total)}` : "-";
 const prMergeState = (pr) => String(pr?.mergeable ?? "").toUpperCase() || "UNKNOWN";
+function prPrecheck(pr) { return { state: String(pr?.state ?? "").toUpperCase(), mergeable: prMergeState(pr), draft: pr?.isDraft === true, ci: ciState(pr) }; }
 export function ciState(pr) {
   let running = null;
   for (const check of pr?.statusCheckRollup ?? []) {
@@ -439,10 +428,6 @@ export function ciState(pr) {
   return running ?? { status: "green" };
 }
 
-export function nextSteps(flow, info = {}) {
-  return flowState(flow, info).steps;
-}
-
 export async function switchTerminal(handle, { orca = callOrca } = {}) {
   if (typeof handle !== "string" || handle === "") throw new Error("usage: flowctl switch <handle>");
   await orca("terminal", ["switch", "--terminal", handle, "--json"]);
@@ -451,15 +436,14 @@ export async function switchTerminal(handle, { orca = callOrca } = {}) {
 
 const WATCH_TITLE = "Flow Watch";
 async function mainCheckout(git = callGit) {
-  const first = String(await git(["worktree", "list", "--porcelain"])).split("\n")
-    .find((line) => line.startsWith("worktree "));
-  return first ? first.slice("worktree ".length) : REPO_ROOT;
+  return (await worktreeEntries(git))[0]?.[0] ?? REPO_ROOT;
 }
 const watchTerminals = (terminalList) => (terminalList?.terminals ?? []).filter((terminal) => terminal?.title === WATCH_TITLE);
+async function watchState({ orca = callOrca, git = callGit } = {}) { const worktree = await mainCheckout(git); return { worktree, terminals: watchTerminals(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"])) }; }
 
 export async function startWatch({ orca = callOrca, git = callGit } = {}) {
-  const worktree = await mainCheckout(git);
-  const existing = watchTerminals(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"])).find((terminal) => terminal.verdict === "live");
+  const { worktree, terminals } = await watchState({ orca, git });
+  const existing = terminals.find((terminal) => terminal.verdict === "live");
   if (existing) {
     await switchTerminal(existing.handle, { orca });
     return ["已有 Watch 标签页", `已切换到标签页 ${existing.handle}`];
@@ -470,8 +454,7 @@ export async function startWatch({ orca = callOrca, git = callGit } = {}) {
 }
 
 export async function stopWatch({ orca = callOrca, git = callGit } = {}) {
-  const worktree = await mainCheckout(git);
-  const terminals = watchTerminals(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  const { terminals } = await watchState({ orca, git });
   if (terminals.length === 0) return ["没有 Watch 标签页"];
   const lines = [];
   for (const terminal of terminals) {
@@ -491,10 +474,6 @@ export function unclaimedIssues(issues) {
     })),
     more: Math.max(0, rows.length - 10),
   };
-}
-
-export function renderReviewMarker({ round, findings, tradeoff }) {
-  return `<!-- flow:review round=${round} findings=${findings} tradeoff=${tradeoff ? "yes" : "no"} -->`;
 }
 
 export function renderAwaitHumanComment({ tickets, blockedBy }) {
@@ -564,7 +543,7 @@ export function parseProgress(comments) {
   return null;
 }
 
-const progressRoute = (route) => typeof route === "string" ? route.replaceAll(" ", "") : [route?.agent, route?.model, route?.effort].filter(Boolean).join("/");
+const progressRoute = (route) => typeof route === "string" ? route.replaceAll(" ", "") : routeParts(route).filter(Boolean).join("/");
 function formatElapsed(ms) {
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
   if (minutes < 60) return minutes === 0 ? "<1m" : `${minutes}m`;
@@ -865,15 +844,9 @@ export async function retryTransient(attempt, delaysMs = [1_000, 2_000, 4_000, 8
   }
 }
 
-function checkMessage(message) {
-  const type = typeof message?.type === "string" ? message.type : "other";
-  const kind = type === "question" || type === "worker_done" ? type : "other";
-  return { id: message?.id ?? null, kind, type, from: message?.from_handle ?? message?.from ?? null, text: message?.body ?? message?.subject ?? "" };
-}
-
 export function normalizeCheckResult(result) {
   if (result?.timedOut === true) return { type: "report_due" };
-  return { type: "messages", messages: (result?.messages ?? []).map(checkMessage) };
+  return { type: "messages", messages: (result?.messages ?? []).map((message) => { const type = typeof message?.type === "string" ? message.type : "other"; return { id: message?.id ?? null, kind: type === "question" || type === "worker_done" ? type : "other", type, from: message?.from_handle ?? message?.from ?? null, text: message?.body ?? message?.subject ?? "" }; }) };
 }
 
 export function parseCheckOutput(text) {
@@ -1050,14 +1023,16 @@ function issueEditArgs(id, add, remove = []) {
   return ["issue", "edit", String(id), "--add-label", ...labels, ...(remove.length > 0 ? ["--remove-label", remove.join(",")] : [])];
 }
 
-async function flowWorktree(flowId, git = callGit) {
-  const wanted = `branch refs/heads/flow-${flowId}`;
+async function worktreeEntries(git = callGit) {
   let worktree = null;
-  for (const line of String(await git(["worktree", "list", "--porcelain"])).split("\n")) {
-    if (line.startsWith("worktree ")) worktree = line.slice("worktree ".length);
-    if (line === wanted && worktree) return worktree;
-  }
-  return null;
+  return String(await git(["worktree", "list", "--porcelain"])).split("\n").flatMap((line) => {
+    if (line.startsWith("worktree ")) { worktree = line.slice("worktree ".length); return [[worktree, null]]; }
+    if (line.startsWith("branch ")) return [[worktree, line.slice("branch ".length)]];
+    return [];
+  });
+}
+async function flowWorktree(flowId, git = callGit) {
+  return (await worktreeEntries(git)).find(([, branch]) => branch === `refs/heads/flow-${flowId}`)?.[0] ?? null;
 }
 
 async function boundRunId() {
@@ -1103,11 +1078,10 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
     worktree === null ? null : orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
-  const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
   return {
     flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments),
     awaitHumans: parseAwaitHumanMarkers(issue.comments),
-    pendingGate: run === null ? null : gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null,
+    pendingGate: run === null ? null : pendingGateFrom(pendingGate),
     commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, baseBranch, now: Date.now(),
@@ -1176,14 +1150,17 @@ async function flowRunState(flowId, runList, worktree, orca) {
   return { handles, live, liveRunIds: runIds.filter((runId, index) => live.has(shows[index]?.run?.coordinator_handle)) };
 }
 
+async function flowRunContext(flowId, worktree, orca) { const runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]); return { runList, state: await flowRunState(flowId, runList, worktree, orca) }; }
+
 async function pendingGate(runIds, orca) {
   for (const runId of runIds) {
-    const result = await orca("orchestration", ["gate-list", "--run", runId, "--status", "pending", "--full", "--json"]);
-    const gate = (result?.gates ?? result ?? [])[0];
-    if (gate?.id) return { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) };
+    const gate = pendingGateFrom(await orca("orchestration", ["gate-list", "--run", runId, "--status", "pending", "--full", "--json"]));
+    if (gate !== null) return gate;
   }
   return null;
 }
+
+function pendingGateFrom(result) { const gate = (result?.gates ?? result ?? [])[0]; return gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null; }
 
 async function createWorktree(flowId, root, { fromMain = false, baseBranch = DEFAULT_BASE_BRANCH, orca = callOrca, git = callGit } = {}) {
   if (fromMain) await git(["fetch", "origin", baseBranch], { timeout: 120_000 });
@@ -1238,7 +1215,7 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
       info.pr = await openPrDetail(await flowPullRequest(flow.id, gh), gh);
       if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED") info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
     }
-    rows.push({ flow, info, steps: nextSteps(flow, info) });
+    rows.push({ flow, info, steps: flowState(flow, info).steps });
   } catch (error) {
     rows.push({ flow, error: String(error.message).split("\n")[0] });
   }
@@ -1259,16 +1236,14 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
   const listed = await flowPullRequest(flowId, gh);
   if (listed === null) throw new Error(`Flow #${flowId} 未找到 PR，不能合并`);
   const pr = await openPrDetail(listed, gh);
-  const state = String(pr?.state ?? "").toUpperCase();
+  const { state, draft, mergeable, ci } = prPrecheck(pr);
   if (state !== "OPEN") throw new Error(state === "MERGED" ? `PR #${pr.number} 已合并；下一步：运行 /flow 完成清理：${pr.url}` :
     state === "CLOSED" ? `PR #${pr.number} 已关闭未合并；下一步：/flow resume ${flowId}：${pr.url}` :
     `PR #${pr?.number ?? listed.number} 不是 OPEN（${state || "未知"}）；下一步：查看 ${pr?.url ?? listed.url}`);
-  if (pr?.isDraft === true) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
-  const mergeable = prMergeState(pr);
+  if (draft) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
   if (mergeable !== "MERGEABLE") throw new Error(mergeable === "CONFLICTING"
     ? `PR #${pr.number} 与 ${flow.baseBranch ?? DEFAULT_BASE_BRANCH} 冲突；下一步：/flow resume ${flowId}：${pr.url}`
     : `PR #${pr.number} mergeable=${mergeable}；下一步：稍后重试 /flow merge ${flowId}：${pr.url}`);
-  const ci = ciState(pr);
   if (ci.status !== "green") throw new Error(ci.status === "failed"
     ? `CI 失败；下一步：查看 ${ci.url}` : `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`);
   await gh(["pr", "merge", String(pr.number), "--squash"]);
@@ -1315,15 +1290,8 @@ export async function collectStatus({ orca = callOrca, gh = callGh, git = callGi
 }
 
 async function openIssues(gh = callGh) {
-  const query = `query($owner:String!,$name:String!,$after:String){
-    repository(owner:$owner,name:$name){issues(first:100,states:OPEN,after:$after){pageInfo{hasNextPage endCursor}nodes{number title url labels(first:20){nodes{name}} parent{number}}}}}`;
-  let cursor = null, nodes = [];
-  do {
-    const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;
-    nodes.push(...(page?.nodes ?? []));
-    cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
-  } while (cursor !== null);
-  return nodes;
+  const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issues(first:100,states:OPEN){nodes{number title url labels(first:20){nodes{name}} parent{number}}}}}`;
+  return (await ghGraphql(query, {}, gh))?.data?.repository?.issues?.nodes ?? [];
 }
 
 const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE", { hour12: false });
@@ -1339,9 +1307,9 @@ async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } 
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
   if (flow.status !== "active" && flow.status !== "ready") throw new Error(`Flow #${flowId} 是 ${flow.status ?? "未知状态"}，不能 stop`);
   const worktree = await flowWorktree(flowId, git);
-  const runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
+  const { runList, state } = await flowRunContext(flowId, worktree, orca);
   // Close the Coordinator first so it cannot react to its Workers being stopped.
-  const handles = (await flowRunState(flowId, runList, worktree, orca)).handles;
+  const handles = state.handles;
   for (const handle of handles) await orca("terminal", ["close", "--terminal", handle, "--tab", "--json"]);
   const workers = await stopFlowWorkers(flowId, runList, worktree, orca);
   const remove = ["flow:active", "flow:ready"].filter((label) => (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label));
@@ -1381,8 +1349,8 @@ export async function resumeFlow(flowId, {
   const worktree = await flowWorktree(flowId, git);
   const branch = await flowBranchLocation(flowId, git);
   const pr = await openPrDetail(flow.status === "ready" ? await flowPullRequest(flowId, gh) : null, gh);
-  const runList = await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
-  const handles = (await flowRunState(flowId, runList, worktree, orca)).handles;
+  const { runList, state } = await flowRunContext(flowId, worktree, orca);
+  const handles = state.handles;
   const refused = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch: flow.baseBranch });
   if (refused.refuse) throw new Error(refused.refuse);
   const baseBranch = await resolveBaseBranch(flow, issue, { root, git, gh });
@@ -1965,12 +1933,13 @@ async function runCli() {
     },
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first),
-    report: async () => console.log(await writeProgress(flowIdArgument(first))),
     verify: () => runVerify(first),
     version: async () => console.log(await versionLabel()),
   };
+  const usageCommands = [...Object.keys(commands)];
+  usageCommands.splice(usageCommands.indexOf("verify"), 0, "report");
   if (!Object.hasOwn(commands, command)) {
-    const help = ["--help", "-h", "help"].includes(command), usage = `usage: flowctl <${Object.keys(commands).join("|")}> [args]`;
+    const help = ["--help", "-h", "help"].includes(command), usage = `usage: flowctl <${usageCommands.join("|")}> [args]`;
     if (help) return console.log(usage);
     console.error(command === undefined ? usage : `not implemented: ${command}\n${usage}`);
     return void (process.exitCode = 2);

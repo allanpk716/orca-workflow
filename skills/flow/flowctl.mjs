@@ -185,6 +185,7 @@ export const FLOW_LABELS = [
 ];
 
 export const WAIT_LIMIT_MS = 1_440_000;
+export const HUMAN_TICKET_POLL_MS = 60_000;
 export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DIAGNOSIS_MARKER_RE = /<!--\s*flow\s*:\s*diagnosis\s*-->/i;
@@ -519,6 +520,7 @@ export function flowState(flow, info = {}) {
       return { status: "human_ticket", steps: humanSteps, description: humanSteps[0].text.replace(/^#\d+ /, "") };
     return { status: "active", description: "Coordinator 在线", steps: [] };
   }
+  if (flow.status === "stopped") return resumeState(`#${flow.id} 已停止`, "stopped");
   if (flow.status !== "ready") return { status: "unknown", description: "未知状态", steps: [] };
   const pr = info.pr ?? null,
     { state: prState, mergeable, draft, ci } = prPrecheck(pr);
@@ -778,7 +780,7 @@ export function renderAwaitHumanComment({ tickets, blockedBy }) {
     `<!-- flow:await-human tickets=${(tickets ?? []).join(",")} -->`,
     "等待你完成人工票：",
     ...rows,
-    "关票后在 Coordinator 标签页随便说一句可以立即继续。",
+    "关票后约 1 分钟内自动继续，不用在 Coordinator 标签页说话。",
   ].join("\n");
 }
 
@@ -1340,6 +1342,31 @@ export async function retryTransient(
     if (run.code === 0 || delay === null || !TRANSIENT_ORCA_RE.test(`${run.stderr}\n${run.stdout}`)) return run;
     await sleep(delay);
   }
+}
+
+export async function waitWithHumanTickets({
+  humanTickets,
+  timeoutMs,
+  check,
+  checkTickets,
+  sleep = async () => {},
+  now = Date.now,
+}) {
+  if ((humanTickets ?? []).length === 0) return check(timeoutMs);
+  const startedAt = now();
+  while (now() - startedAt < timeoutMs) {
+    const elapsedBefore = now() - startedAt;
+    const segmentMs = Math.min(HUMAN_TICKET_POLL_MS, timeoutMs - elapsedBefore);
+    const result = await check(segmentMs);
+    if (result.type !== "timeout") return result;
+    const tickets = await checkTickets(humanTickets).catch(() => []);
+    if (tickets.some((ticket) => String(ticket?.state ?? "").toLowerCase() === "closed")) {
+      return { type: "timeout", reason: "human_ticket_closed" };
+    }
+    const consumed = now() - startedAt - elapsedBefore;
+    await sleep(Math.max(0, segmentMs - consumed));
+  }
+  return { type: "timeout" };
 }
 
 export function normalizeCheckResult(result) {
@@ -2941,29 +2968,56 @@ async function runExec(flowId, actionJson) {
 
 async function runWait(flowId) {
   flowIdArgument(flowId);
-  const previous = parseProgress((await viewIssue(flowId)).comments);
+  const issue = await viewIssue(flowId);
+  const previous = parseProgress(issue.comments);
   const { routes } = await readAndParseRoutes();
   const intervalMs = parseDurationMs(routes.reportInterval);
   const reportDue = async () =>
     console.log(JSON.stringify({ type: "report_due", report: await writeProgress(flowId) }));
   const remaining = reportWaitMs(previous?.reportedAt, intervalMs, Date.now());
   if (remaining <= 0) return reportDue();
+  const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
+  const watchTickets = marker === undefined ? [] : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(timeoutMs), "--json"];
-  const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: timeoutMs + 60_000 }));
-  if (run.signal === "SIGINT" || run.code === 130) return console.log(JSON.stringify({ type: "interrupted" }));
-  if (run.code !== 0)
-    throw new Error(
-      [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
-    );
-  const result = parseCheckOutput(run.stdout);
+  const check = async (segmentMs) => {
+    const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
+    const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
+    if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
+    if (run.code !== 0)
+      throw new Error(
+        [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
+      );
+    const result = parseCheckOutput(run.stdout);
+    return result.type === "messages" ? result : { type: "timeout" };
+  };
+  const result = await waitWithHumanTickets({
+    humanTickets: watchTickets,
+    timeoutMs,
+    check,
+    checkTickets: async (tickets) => (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+  });
   if (result.type === "messages") {
     return console.log(
       JSON.stringify({ type: "messages", messages: result.messages, report: await writeProgress(flowId) }),
     );
   }
+  if (result.type === "interrupted" || result.reason === "human_ticket_closed") {
+    return console.log(JSON.stringify(result));
+  }
   if (reportWaitMs(previous?.reportedAt, intervalMs, Date.now()) <= 0) return reportDue();
   console.log(JSON.stringify({ type: "timeout" }));
+}
+
+async function awaitedHumanTickets(flowId, tickets) {
+  try {
+    const states = await fetchFlowTickets(flowId);
+    const hasOpen = tickets.some((number) =>
+      states.some((ticket) => ticket.number === number && String(ticket.state).toLowerCase() !== "closed"),
+    );
+    return hasOpen ? tickets : [];
+  } catch {
+    return tickets;
+  }
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

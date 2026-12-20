@@ -156,6 +156,8 @@ test("design 派发说明：人工决定前置，模板占位符不变", async (
   assert.match(compact, /合并后才能做的事.*后续人工事项/);
   assert.match(compact, /design-done.*重新读.*全部评论/);
   assert.match(compact, /两张及以上票.*「共享约定」.*没有共用的写「无」.*只有一张票时省略/);
+  assert.match(compact, /拆出两张及以上票而规格还没有\s*「共享约定」一节时.*先补进规格再建票/);
+  assert.match(compact, /规格有「共享约定」一节时.*票正文只引用它.*不复制内容/);
   assert.match(compact, /「预计改动」.*同一函数或区块.*合成一张.*--blocked-by.*写一行原因.*同一文件、不同区块不算冲突/);
   assert.match(compact, /拆票清单.*确认.*每张票.*列出预计改动/);
   assert.equal(rendered.includes("{{"), false);

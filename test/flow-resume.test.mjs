@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -214,7 +216,7 @@ test("resume 快照：旧 Run 的任务不出现在新 Run 任务里", () => {
 });
 
 function makeIo({
-  worktree = WORKTREE, issue = {
+  worktree = WORKTREE, rebase = false, issue = {
     number: 7, title: "Fix greeting output", url: "https://example.test/issues/7", body: "",
     labels: [{ name: "flow:fix" }, { name: "flow:stopped" }, { name: "stage:implement" }], comments: [],
   }, local = true, remote = false, coordinatorLive = false, pr = null,
@@ -223,8 +225,19 @@ function makeIo({
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
   let created = false;
+  let rebasePath = null;
+  let headNameFile = null;
+  if (rebase) {
+    rebasePath = mkdtempSync(join(tmpdir(), "flow-resume-rebase-"));
+    headNameFile = join(rebasePath, "head-name");
+    writeFileSync(headNameFile, "refs/heads/flow-7\n");
+  }
   const offlineTerminals = { terminals: [{ ...json("orca-terminal-list-flow.json").terminals[0], verdict: "exited" }] };
   return {
+    rebasePath,
+    cleanup: () => {
+      if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
+    },
     calls,
     preflight: async () => {
       record("preflight", "preflight", []);
@@ -254,8 +267,10 @@ function makeIo({
     git: async (args) => {
       record("git", args[0], args);
       if (args[0] === "worktree" && args[1] === "list") {
+        if (rebase) return `worktree ${WORKTREE}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`;
         return worktree !== null || created ? `worktree ${WORKTREE}\nbranch refs/heads/flow-7\n` : "";
       }
+      if (args[0] === "-C" && args[2] === "rev-parse") return `${headNameFile}\n`;
       if (args[0] === "show-ref") {
         if (local) return "refs/heads/flow-7";
         throw new Error("unknown reference");
@@ -316,6 +331,19 @@ test("resumeFlow：Coordinator 在线时拒绝且不做任何写操作", async (
   assert.equal(io.calls.some((call) =>
     (call.tool === "orca" && (call.args[0] === "worker-stop" || call.command === "worktree")) ||
     (call.tool === "gh" && call.args[1] === "edit") || call.tool === "launch"), false);
+});
+
+test("resumeFlow：rebase 中的 Coordinator 在线时拒绝且不做任何写操作", async () => {
+  const io = makeIo({ rebase: true, coordinatorLive: true });
+  try {
+    await assert.rejects(() => resumeFlow(7, io), /Coordinator 仍在线/);
+    assert.equal(io.calls.some((call) =>
+      (call.tool === "orca" && (call.args[0] === "worker-stop" || call.command === "worktree")) ||
+      (call.tool === "gh" && call.args[1] === "edit") || call.tool === "launch"), false);
+  } finally {
+    io.cleanup();
+  }
+  assert.equal(existsSync(io.rebasePath), false);
 });
 
 test("resumeFlow：本地分支在时用已有分支重建 worktree", async () => {

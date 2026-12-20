@@ -260,6 +260,21 @@ test("preflight accepts an ssh origin without a credential helper", async () => 
   }
 });
 
+test("preflight accepts an https origin with embedded credentials", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    const install = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(install.code, 0);
+    const repo = await targetRepository(env.root, "https://user:secret@github.com/example/x.git");
+    const preflight = await preflightInRepository(env, repo);
+    assert.equal(preflight.code, 0);
+    assert.match(preflight.stdout, /preflight: ok/);
+    assert.doesNotMatch(preflight.stderr, /secret/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
 test("preflight's gh auth fix includes git credential setup", async () => {
   const env = await checkoutEnvironment();
   try {

@@ -3370,9 +3370,14 @@ async function preflight() {
         "run: git config --global user.name <name> && git config --global user.email <email>",
       );
   const origin = (await callGit(["remote", "get-url", "origin"]).catch(() => "")).trim();
-  if (origin.startsWith("https://")) {
+  let originUrl;
+  try {
+    originUrl = new URL(origin);
+  } catch {}
+  if (origin.startsWith("https://") && !originUrl?.username && !originUrl?.password) {
     const helper = (await callGit(["config", "--get-urlmatch", "credential.helper", origin]).catch(() => "")).trim();
-    if (!helper) throw preflightFailure(`git has no credential helper for ${origin}`, "run: gh auth setup-git");
+    const safeOrigin = origin.replace(/^https:\/\/[^/@]+@/, "");
+    if (!helper) throw preflightFailure(`git has no credential helper for ${safeOrigin}`, "run: gh auth setup-git");
   }
   try {
     await callOrca("repo", ["show", "--repo", `path:${root}`, "--json"]);

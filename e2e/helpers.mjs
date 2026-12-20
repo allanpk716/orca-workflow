@@ -117,8 +117,20 @@ export async function createIssue({ title, body, labels }) {
   return id;
 }
 
-export async function createSubIssue(flowId, { title, body }) {
-  const url = (await gh(["issue", "create", "--parent", String(flowId), "--title", title, "--body", body])).trim();
+async function ensureReadyForHumanLabel() {
+  const labels = await ghJson(["label", "list", "--json", "name", "--limit", "100"]);
+  if (labels.some((label) => label.name === "ready-for-human")) return;
+  await gh(["label", "create", "ready-for-human", "--color", "0E8A16", "--description", "必须由负责人完成"]);
+}
+
+export async function createSubIssue(flowId, { title, body, labels = [], blockedBy = [] }) {
+  if (labels.includes("ready-for-human")) await ensureReadyForHumanLabel();
+  const args = [
+    "issue", "create", "--parent", String(flowId), "--title", title, "--body", body,
+    ...(labels.length > 0 ? ["--label", labels.join(",")] : []),
+    ...(blockedBy.length > 0 ? ["--blocked-by", blockedBy.map(String).join(",")] : []),
+  ];
+  const url = (await gh(args)).trim();
   const id = Number(url.split("/").at(-1));
   assert.ok(Number.isInteger(id) && id > 0, `unexpected sub-issue URL: ${url}`);
   return id;
@@ -203,6 +215,11 @@ export async function runListFor(flowId) {
   return (list.runs ?? []).filter((entry) => String(entry.objective ?? "").startsWith(`flow-${flowId}: `));
 }
 
+export async function tasksFor(runId) {
+  const result = await orca(["orchestration", "task-list", "--run", String(runId), "--full", "--json"], { timeout: 60_000 });
+  return result?.tasks ?? [];
+}
+
 export async function pendingGates(runId) {
   const result = await orca(["orchestration", "gate-list", "--run", runId, "--status", "pending", "--json"]);
   return result?.gates ?? result ?? [];
@@ -242,7 +259,7 @@ async function flowctlExec(context, action) {
 }
 
 export async function drive(context, {
-  complete, interact, deadlineMs = 480_000, answerQuestion,
+  complete, interact, deadlineMs = 480_000, answerQuestion, onAwaitHuman, onDispatch,
 } = {}) {
   const deadline = Date.now() + deadlineMs;
   const checkComplete = async (action = null) => complete !== undefined && await complete(action, context);
@@ -267,6 +284,12 @@ export async function drive(context, {
         const receipt = await flowctlExec(context, action);
         if (receipt.rejected || receipt.error) throw new Error(`dispatch rejected: ${receipt.say ?? receipt.error}`);
         log(`dispatched task ${receipt.taskId} (dispatch ${receipt.dispatchId})`);
+        if (onDispatch) await onDispatch(action, context, receipt);
+        break;
+      }
+      case "notify_human": {
+        const receipt = await flowctlExec(context, action);
+        log(`notify_human → ${receipt.say ?? JSON.stringify(receipt)}`);
         break;
       }
       case "set_stage":
@@ -280,7 +303,9 @@ export async function drive(context, {
         const receipt = await flowctlExec(context, action);
         return { finished: true, receipt };
       }
+      case "await_human":
       case "wait": {
+        if (action.type === "await_human" && onAwaitHuman && await onAwaitHuman(action, context)) break;
         if (interact) await interact(context);
         const output = await flowctl(context, ["wait", String(context.flowId)], { timeout: Math.min(deadline - Date.now() + 10_000, 90_000) });
         const result = parseJsonOutput(output);
@@ -500,10 +525,42 @@ export async function cleanup(context) {
   return errors;
 }
 
-export async function assertFlowClean() {
-  assert.deepEqual(await ghJson(["issue", "list", "--state", "open", "--json", "number", "--limit", "100"]), [], "open issue remains");
-  assert.deepEqual(await ghJson(["pr", "list", "--state", "open", "--json", "number", "--limit", "100"]), [], "open PR remains");
-  assert.equal((await git(["branch", "-a", "--list", "*flow-*"])).trim(), "", "flow branch remains");
-  const worktrees = await git(["worktree", "list", "--porcelain"]);
-  assert.equal((worktrees.match(/^worktree /gm) ?? []).length, 1, "flow worktree remains");
+async function flowCleanState() {
+  const [issues, prs, branches, worktrees] = await Promise.all([
+    ghJson(["issue", "list", "--state", "open", "--json", "number", "--limit", "100"]),
+    ghJson(["pr", "list", "--state", "open", "--json", "number", "--limit", "100"]),
+    git(["branch", "-a", "--list", "*flow-*"]),
+    git(["worktree", "list", "--porcelain"]),
+  ]);
+  return {
+    issues: issues.map((issue) => issue.number).sort((left, right) => left - right),
+    prs: prs.map((pr) => pr.number).sort((left, right) => left - right),
+    branches: branches.split("\n").map((line) => line.trim()).filter((line) => line.includes("flow-")).sort(),
+    worktrees: worktrees.split("\n").filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length)).sort(),
+  };
+}
+
+export async function collectFlowCleanBaseline() {
+  return flowCleanState();
+}
+
+export async function assertFlowClean(baseline = null) {
+  const current = await flowCleanState();
+  if (baseline === null) {
+    assert.deepEqual(current.issues, [], "open issue remains");
+    assert.deepEqual(current.prs, [], "open PR remains");
+    assert.deepEqual(current.branches, [], "flow branch remains");
+    assert.equal(current.worktrees.length, 1, "flow worktree remains");
+    return;
+  }
+  const unexpected = {
+    issues: current.issues.filter((number) => !baseline.issues.includes(number)),
+    prs: current.prs.filter((number) => !baseline.prs.includes(number)),
+    branches: current.branches.filter((branch) => !baseline.branches.includes(branch)),
+    worktrees: current.worktrees.filter((worktree) => !baseline.worktrees.includes(worktree)),
+  };
+  assert.deepEqual(unexpected.issues, [], "open issue remains");
+  assert.deepEqual(unexpected.prs, [], "open PR remains");
+  assert.deepEqual(unexpected.branches, [], "flow branch remains");
+  assert.deepEqual(unexpected.worktrees, [], "flow worktree remains");
 }

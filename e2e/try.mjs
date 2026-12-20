@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-const stages = ["design", "diagnose", "implement", "ticket", "review", "review-fix", "pr"];
+const stages = ["design", "diagnose", "implement", "ticket", "human-ticket", "review", "review-fix", "pr"];
 const [stage] = process.argv.slice(2);
 
 if (stage !== undefined && !stages.includes(stage)) {

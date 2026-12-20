@@ -5,6 +5,7 @@ import { parseReviewMarkers } from "../skills/flow/flowctl.mjs";
 import {
   assertFlowClean,
   cleanup,
+  collectFlowCleanBaseline,
   commitBodies,
   createFlowWorktree,
   createIssue,
@@ -14,14 +15,19 @@ import {
   dumpFailureTerminals,
   drive,
   flowPRs,
+  flowctl,
   formatDuration,
+  gh,
   issueComment,
   issueView,
   log,
   makeDesignInteractor,
+  pendingGates,
   run,
+  runListFor,
   seedCommit,
   subIssues,
+  tasksFor,
 } from "./helpers.mjs";
 
 const stageTimeout = Number(process.env.E2E_STAGE_TIMEOUT_MS ?? 480_000);
@@ -93,6 +99,7 @@ async function seedExclaim(worktree, flowId, { withTests }) {
 
 async function setupTry(spec) {
   const routes = await createRoutesFile();
+  const baseline = await collectFlowCleanBaseline();
   const context = {
     cwd: "/Volumes/Datas/orca/orca-workflow-toy",
     routes,
@@ -101,6 +108,7 @@ async function setupTry(spec) {
     flowId: null,
     worktree: null,
     startedAt: Date.now(),
+    baseline,
   };
   try {
     context.flowId = await createIssue({
@@ -110,9 +118,25 @@ async function setupTry(spec) {
     });
     context.worktree = await createFlowWorktree(context.flowId);
     if (spec.seed) await spec.seed(context.worktree, context.flowId);
+    const ticketIds = [];
+    const ticketIdsByKey = new Map();
     for (const ticket of spec.tickets ?? []) {
-      await createSubIssue(context.flowId, ticket);
+      const blockedBy = (ticket.blockedBy ?? []).map((reference) => {
+        const blocker = ticketIdsByKey.get(reference);
+        if (blocker === undefined) throw new Error(`unknown ticket reference: ${reference}`);
+        return blocker;
+      });
+      const id = await createSubIssue(context.flowId, {
+        title: ticket.title,
+        body: ticket.body,
+        ...(ticket.labels ? { labels: ticket.labels } : {}),
+        blockedBy,
+      });
+      ticketIds.push(id);
+      if (ticket.key) ticketIdsByKey.set(ticket.key, id);
     }
+    context.ticketIds = ticketIds;
+    context.ticketIdsByKey = Object.fromEntries(ticketIdsByKey);
     for (const comment of spec.comments ?? []) {
       await issueComment(context.flowId, comment);
     }
@@ -139,8 +163,8 @@ async function runTryStage({ name, spec, driveOptions, verify }) {
     if (cleanupErrors.length > 0 && failure === null) failure = new Error(`cleanup failed:\n- ${cleanupErrors.join("\n- ")}`);
     else if (cleanupErrors.length > 0) log(`cleanup warnings: ${cleanupErrors.join(" | ")}`);
   }
-  if (failure === null) await assertFlowClean();
-  else await assertFlowClean().catch((error) => log(`clean assertion failed: ${error.message}`));
+  if (failure === null) await assertFlowClean(context.baseline);
+  else await assertFlowClean(context.baseline).catch((error) => log(`clean assertion failed: ${error.message}`));
   if (failure) throw failure;
   log(`stage ${name}: passed in ${formatDuration(Date.now() - context.startedAt)}`);
 }
@@ -233,6 +257,98 @@ test("stage: ticket", { timeout: stageTimeout }, async () => {
         assert.equal(String(tickets[0].state).toUpperCase(), "CLOSED", "ticket was not closed");
         const output = await run(process.execPath, ["greet.mjs", "bob", "--upper"], { cwd: context.worktree, timeout: 15_000 });
         assert.equal(output.trim(), "hello, BOB", "ticket feature was not implemented");
+        return true;
+      },
+    },
+  });
+});
+
+const humanTicketBody = [
+  "给 greet.mjs 增加两个小改动：",
+  "- `--upper`：把名字转成大写后输出。",
+  "- `--exclaim`：在问候行末尾追加感叹号。",
+  "两个 flag 都可与 `--times` 组合，每行都生效，并带 CLI 测试。",
+  "`--upper` 的行为由负责人在人工票中确认；人工票不派 Worker。",
+].join("\n");
+
+async function assertNoHumanTicketWorkerOrGate(context) {
+  const human = context.ticketIdsByKey.human;
+  const runs = await runListFor(context.flowId);
+  assert.ok(runs.length > 0, "no Run found for human-ticket Stage");
+  for (const run of runs) {
+    const titles = (await tasksFor(run.id)).map((task) => task.task_title ?? task.title ?? "");
+    assert.ok(
+      !titles.some((title) => new RegExp(`^flow-${context.flowId} implement attempt=\\d+ ticket=${human}$`).test(title)),
+      `a Worker task was created for human ticket #${human}`,
+    );
+    assert.deepEqual(await pendingGates(run.id), [], "a Gate was created during the human-ticket Stage");
+  }
+}
+
+test("stage: human-ticket", { timeout: stageTimeout }, async () => {
+  await runTryStage({
+    name: "human-ticket",
+    spec: {
+      kind: "feature",
+      stage: "implement",
+      title: "greet.mjs 增加 --upper 与 --exclaim",
+      body: humanTicketBody,
+      tickets: [
+        {
+          key: "agent",
+          title: "实现 --upper",
+          body: "在 `greet.mjs` 实现无值 flag `--upper`：名字转大写后输出。提交信息包含本票号和 `Refs #<Flow>`。",
+        },
+        {
+          key: "human",
+          title: "负责人确认 --upper",
+          body: "本票由负责人完成，不派 Worker。负责人确认 `node greet.mjs bob --upper` 输出 `hello, BOB` 后关闭本票。",
+          labels: ["ready-for-human"],
+        },
+        {
+          key: "blocked",
+          title: "实现 --exclaim",
+          body: "在 `greet.mjs` 实现无值 flag `--exclaim`：在问候行末尾追加感叹号。与 `--times`、`--upper` 组合时每行都生效。提交信息包含本票号和 `Refs #<Flow>`。",
+          blockedBy: ["human"],
+        },
+      ],
+    },
+    driveOptions: {
+      deadlineMs: stageTimeout - 30_000,
+      onAwaitHuman: async (action, context) => {
+        const { agent, human, blocked } = context.ticketIdsByKey;
+        assert.deepEqual(action, { type: "await_human", tickets: [human], blocked: [blocked] });
+        await assertNoHumanTicketWorkerOrGate(context);
+        const report = await flowctl(context, ["report", String(context.flowId)]);
+        assert.match(report, new RegExp(`#${human} 待你完成`));
+        assert.match(report, new RegExp(`等待你：完成人工票 #${human}（挡住 #${blocked}）`));
+        await gh(["issue", "close", String(human), "--comment", "e2e: 负责人已完成人工票"]);
+        context.humanClosedAt = Date.now();
+        return true;
+      },
+      onDispatch: async (action, context) => {
+        context.dispatchedTickets ??= [];
+        context.dispatchedTickets.push(action.ticket);
+        if (action.ticket !== context.ticketIdsByKey.blocked) return;
+        assert.ok(context.humanClosedAt, "blocked ticket was dispatched before the human ticket was closed");
+        context.humanToBlockedDispatchMs = Date.now() - context.humanClosedAt;
+      },
+      complete: async (action, context) => {
+        if (action?.type !== "set_stage" || action.stage !== "review") return false;
+        const { agent, human, blocked } = context.ticketIdsByKey;
+        assert.deepEqual(context.dispatchedTickets, [agent, blocked]);
+        assert.ok(Number.isFinite(context.humanToBlockedDispatchMs), "blocked ticket dispatch was not measured");
+        await assertNoHumanTicketWorkerOrGate(context);
+        const tickets = await subIssues(context.flowId);
+        assert.equal(tickets.length, 3, "expected exactly three tickets");
+        assert.ok(tickets.every((ticket) => String(ticket.state).toUpperCase() === "CLOSED"), "not every ticket was closed");
+        const upper = await run(process.execPath, ["greet.mjs", "bob", "--upper"], { cwd: context.worktree, timeout: 15_000 });
+        assert.equal(upper.trim(), "hello, BOB", "agent ticket feature was not implemented");
+        const exclaim = await run(process.execPath, ["greet.mjs", "bob", "--exclaim"], { cwd: context.worktree, timeout: 15_000 });
+        assert.equal(exclaim.trim(), "hello, bob!", "blocked ticket feature was not implemented");
+        const combined = await run(process.execPath, ["greet.mjs", "bob", "--upper", "--exclaim"], { cwd: context.worktree, timeout: 15_000 });
+        assert.equal(combined.trim(), "hello, BOB!", "blocked ticket did not compose with the agent ticket feature");
+        log(`human ticket #${human} closed → ticket #${blocked} dispatched after ${context.humanToBlockedDispatchMs}ms`);
         return true;
       },
     },

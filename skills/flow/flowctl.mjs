@@ -183,14 +183,17 @@ const labelNames = (issue) => (Array.isArray(issue?.labels) ? issue.labels : iss
 
 function issueBaseBranch(issue) {
   const texts = [issue?.body, ...(issue?.comments ?? [])].map((entry) => String(entry?.body ?? entry ?? ""));
-  return texts.reverse().reduce((branch, text) => BASE_BRANCH_MARKER_RE.exec(text)?.[1] ?? branch, null);
+  return texts.reverse().reduce((branch, text) => branch ?? BASE_BRANCH_MARKER_RE.exec(text)?.[1] ?? null, null);
 }
 
 function baseBranchMarker(baseBranch) {
   return `<!-- flow:base-branch=${baseBranch} -->`;
 }
 
-async function rememberBase(id, branch, gh = callGh) { await gh(["issue", "comment", String(id), "--body", baseBranchMarker(branch)]); return branch; }
+async function rememberBase(id, branch, gh = callGh) {
+  await gh(["issue", "comment", String(id), "--body", baseBranchMarker(branch)]);
+  return branch;
+}
 
 export function flowFromIssue(id, issue) {
   const names = labelNames(issue);
@@ -513,7 +516,10 @@ export function parseReviewMarkers(comments) {
       if (match === null) return [];
       const marker = { round: Number(match[1]), findings: Number(match[2]), tradeoff: match[3] === "yes", url: comment?.url ?? null };
       const summaries = [];
-      for (let next = index + 1; REVIEW_SUMMARY_RE.test(lines[next] ?? ""); next += 1) summaries.push(lines[next].slice(2));
+      for (let next = index + 1; REVIEW_SUMMARY_RE.test(lines[next] ?? ""); next += 1) {
+        const summary = REVIEW_SUMMARY_RE.exec(lines[next]);
+        summaries.push({ text: lines[next].slice(2), severity: summary[1], source: summary[2] ?? null, size: summary[3] });
+      }
       if (summaries.length > 0 && summaries.length === marker.findings) marker.summaries = summaries;
       return [marker];
     });
@@ -617,6 +623,25 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
 
 const unitDispatch = (snapshot, unit, attempt, previous) => ({ type: "dispatch", ...unit.dispatch, attempt, route: snapshot.routes.routes[unit.routeKey], ...(attempt > 1 ? { previous } : {}) });
 
+function failureGateOptions(tickets, ticket) {
+  if (ticket === undefined) return FAILURE_OPTIONS_STAGE;
+  const cascaded = skipCascade(tickets, ticket).filter((number) => number !== ticket);
+  const downstream = cascaded.map((number) => `#${number}`).join("、");
+  return failureOptions("skip", downstream
+    ? `放下 #${ticket}（连带放下 ${downstream}），其他票继续`
+    : `放下 #${ticket}，其他票继续`);
+}
+
+function failureGate(snapshot, unit, last, reason, quota) {
+  const ticket = unit.dispatch.ticket, pending = snapshot.pendingGate;
+  return {
+    type: pending ? "await_gate" : "open_gate", ...(pending ? { gateId: pending.id } : {}), kind: "failure",
+    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}`,
+    options: failureGateOptions(snapshot.tickets, ticket), routeKey: unit.routeKey,
+    ...(ticket !== undefined ? { ticket } : {}), retry: unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason),
+  };
+}
+
 function settleUnit(snapshot, tasks, unit) {
   const active = tasks.filter((task) => task.status === "active").reduce((left, right) => (Number(right.attempt) > Number(left?.attempt ?? 0) ? right : left), null);
   if (active) {
@@ -630,19 +655,7 @@ function settleUnit(snapshot, tasks, unit) {
   const reason = last.status === "failed" ? last.result ?? `${unit.label} Worker 任务失败` : unit.failure;
   const quota = QUOTA_RE.test(reason);
   if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason);
-
-  const ticket = unit.dispatch.ticket, pending = snapshot.pendingGate;
-  const downstream = ticket === undefined ? "" : skipCascade(snapshot.tickets, ticket)
-    .filter((number) => number !== ticket).map((number) => `#${number}`).join("、");
-  const options = ticket === undefined ? FAILURE_OPTIONS_STAGE : failureOptions("skip", downstream
-    ? `放下 #${ticket}（连带放下 ${downstream}），其他票继续`
-    : `放下 #${ticket}，其他票继续`);
-  return {
-    type: pending ? "await_gate" : "open_gate", ...(pending ? { gateId: pending.id } : {}), kind: "failure",
-    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}`,
-    options, routeKey: unit.routeKey, ...(ticket !== undefined ? { ticket } : {}),
-    retry: unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason),
-  };
+  return failureGate(snapshot, unit, last, reason, quota);
 }
 
 const staleGatePlan = (snapshot) => ({
@@ -663,16 +676,16 @@ function reviewTrendLine(reviews, latest) {
     return map;
   }, new Map());
   const trend = [...counts.entries()].sort(([left], [right]) => left - right).map(([, count]) => count);
-  const stale = latest.summaries.filter((summary) => summary.includes("[未修好]")).length;
+  const stale = latest.summaries.filter((summary) => summary.source === "未修好").length;
   return `各轮 findings：${trend.join(" → ")}${stale === 0 ? "，旧问题均已修复" : `，有 ${stale} 条旧问题未修好`}`;
 }
 
 function reviewAdvice(reviews, latest) {
   if (latest.tradeoff) return "需要你取舍，详见评论";
-  const tagged = (review) => (review?.summaries ?? []).some((summary) => summary.includes("[回归]") || summary.includes("[未修好]"));
+  const tagged = (review) => (review?.summaries ?? []).some((summary) => summary.source === "回归" || summary.source === "未修好");
   const previous = reviews.find((review) => review.round === latest.round - 1);
-  if (latest.summaries.some((summary) => summary.includes("（修复：大）")) || (tagged(latest) && tagged(previous))) return "停止（这一块需要重新设计）";
-  if (latest.summaries.some((summary) => summary.includes("[重要]"))) return "再修一轮（还有重要问题）";
+  if (latest.summaries.some((summary) => summary.size === "大") || (tagged(latest) && tagged(previous))) return "停止（这一块需要重新设计）";
+  if (latest.summaries.some((summary) => summary.severity === "重要")) return "再修一轮（还有重要问题）";
   return "带遗留 findings 开 PR（只剩次要问题）";
 }
 
@@ -681,7 +694,7 @@ function reviewGateQuestion(reviews, latest) {
     ? `审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings`
     : latest.tradeoff ? `审查第 ${latest.round} 轮标记需要人取舍` : `审查第 ${latest.round} 轮需要人决定`;
   if (!Array.isArray(latest.summaries)) return latest.url ? `${lead}：${latest.url}` : lead;
-  const lines = [lead, ...latest.summaries.map((summary, index) => `${index + 1}. ${summary}`)];
+  const lines = [lead, ...latest.summaries.map((summary, index) => `${index + 1}. ${summary.text}`)];
   if (latest.round >= 2) lines.push(reviewTrendLine(reviews, latest));
   lines.push(`系统建议：${reviewAdvice(reviews, latest)}`);
   if (latest.url) lines.push(`详情：${latest.url}`);
@@ -842,13 +855,15 @@ export async function retryTransient(attempt, delaysMs = [1_000, 2_000, 4_000, 8
   }
 }
 
+function checkMessage(message) {
+  const type = typeof message?.type === "string" ? message.type : "other";
+  const kind = type === "question" || type === "worker_done" ? type : "other";
+  return { id: message?.id ?? null, kind, type, from: message?.from_handle ?? message?.from ?? null, text: message?.body ?? message?.subject ?? "" };
+}
+
 export function normalizeCheckResult(result) {
   if (result?.timedOut === true) return { type: "report_due" };
-  return { type: "messages", messages: (result?.messages ?? []).map((message) => {
-    const type = typeof message?.type === "string" ? message.type : "other";
-    const kind = type === "question" || type === "worker_done" ? type : "other";
-    return { id: message?.id ?? null, kind, type, from: message?.from_handle ?? message?.from ?? null, text: message?.body ?? message?.subject ?? "" };
-  }) };
+  return { type: "messages", messages: (result?.messages ?? []).map(checkMessage) };
 }
 
 export function parseCheckOutput(text) {
@@ -1008,7 +1023,10 @@ async function viewIssue(flowId, gh = callGh) {
   return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,state,body,title,url,comments"]));
 }
 
-async function loadFlow(flowId, gh = callGh) { const issue = await viewIssue(flowId, gh); return { issue, flow: flowFromIssue(flowId, issue) }; }
+async function loadFlow(flowId, gh = callGh) {
+  const issue = await viewIssue(flowId, gh);
+  return { issue, flow: flowFromIssue(flowId, issue) };
+}
 
 function issueEditArgs(id, add, remove = []) {
   const labels = Array.isArray(add) ? add : [add];
@@ -1037,46 +1055,61 @@ async function requiredFlowWorktree(flowId, git = callGit) {
   return worktree;
 }
 
-async function collectSnapshot(flowId) {
-  const { issue, flow } = await loadFlow(flowId);
-  const baseBranch = await resolveBaseBranch(flow, issue);
-  const worktree = await flowWorktree(flowId);
-  const log = callGit(["log", `origin/${baseBranch}..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
-    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
-    return "";
-  });
-  const state = designState(issue.comments);
-  let sessions = state.designSessions;
-  if (flow.kind === "feature" && flow.stage === "design" && sessions.length > 0) {
-    if (worktree !== null) {
-      const live = liveHandles(await callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
-      sessions = sessions.map((session) => ({ ...session, live: live.has(session.handle) }));
-    }
+async function flowBranchLocation(flowId, git = callGit) {
+  try {
+    await git(["show-ref", "--verify", "--quiet", `refs/heads/flow-${flowId}`]);
+    return "local";
+  } catch { /* A missing local branch is not an error; check the remote next. */
   }
-  const [{ routes }, current, tickets, pr] = await Promise.all([
+  const remote = await git(["ls-remote", "--heads", "origin", `flow-${flowId}`]);
+  return String(remote).trim() === "" ? null : "remote";
+}
+
+export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, git = callGit } = {}) {
+  const { issue, flow } = await loadFlow(flowId, gh);
+  const baseBranch = await resolveBaseBranch(flow, issue, { git, gh });
+  const state = designState(issue.comments);
+  const sessions = await liveDesignSessions(flow, state.designSessions, flowId, { orca, git });
+  const [{ routes }, current, tickets, log, pr] = await Promise.all([
     readAndParseRoutes(),
-    callOrca("orchestration", ["run-current", "--json"]),
-    flow.kind === "feature" ? fetchFlowTickets(flowId) : [],
-    flowPullRequest(flowId),
+    orca("orchestration", ["run-current", "--json"]),
+    flow.kind === "feature" ? fetchFlowTickets(flowId, gh) : [],
+    flowLog(flowId, baseBranch, git),
+    flowPullRequest(flowId, gh),
   ]);
   const run = current?.runId ? { id: current.runId } : null;
+  const worktree = await flowWorktree(flowId, git);
   const [pendingGate, taskResult, workerList, terminalList] = await Promise.all([
-    run === null ? null : callOrca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--full", "--json"]),
-    run === null ? null : callOrca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]),
-    run === null ? null : callOrca("orchestration", ["worker-list", "--run", run.id, "--json"]),
-    worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
+    run === null ? null : orca("orchestration", ["gate-list", "--run", run.id, "--status", "pending", "--full", "--json"]),
+    run === null ? null : orca("orchestration", ["task-list", "--run", run.id, "--full", "--json"]),
+    run === null ? null : orca("orchestration", ["worker-list", "--run", run.id, "--json"]),
+    worktree === null ? null : orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
   const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
   const gate = (pendingGate?.gates ?? pendingGate ?? [])[0];
-  const logText = await log;
   return {
     flow, tickets, reviews: parseReviewMarkers(issue.comments), progress: parseProgress(issue.comments),
     awaitHumans: parseAwaitHumanMarkers(issue.comments),
     pendingGate: run === null ? null : gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null,
-    commits: countFlowCommits(logText, flowId), commitRefs: logNumbers(logText, /#(\d+)/g), fixRounds: logNumbers(logText, /review-fix round=(\d+)/g), pr,
+    commits: countFlowCommits(log, flowId), commitRefs: logNumbers(log, /#(\d+)/g), fixRounds: logNumbers(log, /review-fix round=(\d+)/g), pr,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
     ...state, designSessions: sessions, lastEvent: null, routes, run, tasks, baseBranch, now: Date.now(),
   };
+}
+
+async function liveDesignSessions(flow, sessions, flowId, { orca = callOrca, git = callGit } = {}) {
+  if (flow.kind !== "feature" || flow.stage !== "design" || sessions.length === 0) return sessions;
+  const worktree = await flowWorktree(flowId, git);
+  if (worktree === null) return sessions;
+  const live = liveHandles(await orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]));
+  return sessions.map((session) => ({ ...session, live: live.has(session.handle) }));
+}
+
+async function flowLog(flowId, baseBranch, git = callGit) {
+  return git(["log", `origin/${baseBranch}..refs/heads/flow-${flowId}`, "--format=%B%x00"]).catch((error) => {
+    if (!/unknown revision or path not in the working tree/.test(error.message)) throw error;
+    return "";
+  });
 }
 
 async function ghGraphql(query, variables, gh = callGh) {
@@ -1198,6 +1231,13 @@ export async function statusFlows(issues, io = {}) {
   );
 }
 
+function ciRefusal(flowId, pr) {
+  const ci = ciState(pr);
+  if (ci.status === "failed") return `CI 失败；下一步：查看 ${ci.url}`;
+  if (ci.status === "running") return `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`;
+  return null;
+}
+
 export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
   const { issue, flow } = await loadFlow(flowId, gh);
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
@@ -1214,9 +1254,8 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
     throw new Error(message);
   }
   if (pr?.isDraft === true) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
-  const ci = ciState(pr);
-  if (ci.status === "failed") throw new Error(`CI 失败；下一步：查看 ${ci.url}`);
-  if (ci.status === "running") throw new Error(`CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`);
+  const ci = ciRefusal(flowId, pr);
+  if (ci !== null) throw new Error(ci);
   const mergeable = String(pr?.mergeable ?? "");
   if (mergeable !== "MERGEABLE") {
     throw new Error(mergeable === "CONFLICTING"
@@ -1331,13 +1370,7 @@ export async function resumeFlow(flowId, {
   const { routes, root, text } = await prepare();
   const { issue, flow } = await loadFlow(flowId, gh);
   const worktree = await flowWorktree(flowId, git);
-  let branch = null;
-  try {
-    await git(["show-ref", "--verify", "--quiet", `refs/heads/flow-${flowId}`]);
-    branch = "local";
-  } catch { /* A missing local branch is not an error; check the remote next. */
-  }
-  if (branch === null) branch = String(await git(["ls-remote", "--heads", "origin", `flow-${flowId}`])).trim() === "" ? null : "remote";
+  const branch = await flowBranchLocation(flowId, git);
   const pr = flow.status === "ready" ? await flowPullRequest(flowId, gh) : null;
   let runList = worktree === null ? null : await orca("orchestration", ["run-list", "--limit", "100", "--json"]);
   const handles = (await flowRunState(flowId, runList, worktree, orca)).handles;
@@ -1394,17 +1427,21 @@ async function execDispatch(flowId, action) {
     receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
   } catch (error) {
     if (/timed out/i.test(error.message)) throw error;
-    const existing = ((await callOrca("orchestration", ["task-list", "--run", runId, "--full", "--json"])).tasks ?? [])
-      .find((task) => (task.task_title ?? task.title) === title);
-    const taskId = existing && !["completed", "failed"].includes(existing.status) ? String(existing.id)
-      : pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", title, "--spec", "派发被 Orca 拒绝", "--json"]), "task");
-    await callOrca("orchestration", ["task-update", "--id", taskId, "--status", "failed", "--result", `派发被 Orca 拒绝：${error.message}`, "--json"]);
-    return { rejected: true, say: `派发被 Orca 拒绝（${formatRoute(route)}）：${error.message}` };
+    return rejectDispatch(runId, title, error, route);
   }
   return {
     runId: receipt.runId, taskId: receipt.taskId, dispatchId: receipt.dispatchId,
     say: action.findingsRound !== undefined ? `第 ${action.findingsRound} 轮审查 findings 修复使用 ${formatRoute(route)}` : action.ticket === undefined ? `本 Stage（${action.stage}）使用 ${formatRoute(route)}` : `票 #${action.ticket} 使用 ${formatRoute(route)}`,
   };
+}
+
+async function rejectDispatch(runId, title, error, route) {
+  const existing = ((await callOrca("orchestration", ["task-list", "--run", runId, "--full", "--json"])).tasks ?? [])
+    .find((task) => (task.task_title ?? task.title) === title);
+  const taskId = existing && !["completed", "failed"].includes(existing.status) ? String(existing.id)
+    : pickId(await callOrca("orchestration", ["task-create", "--run", runId, "--task-title", title, "--spec", "派发被 Orca 拒绝", "--json"]), "task");
+  await callOrca("orchestration", ["task-update", "--id", taskId, "--status", "failed", "--result", `派发被 Orca 拒绝：${error.message}`, "--json"]);
+  return { rejected: true, say: `派发被 Orca 拒绝（${formatRoute(route)}）：${error.message}` };
 }
 
 async function launchTerminal(route, worktree, prompt) {
@@ -1658,19 +1695,21 @@ function preflightFailure(message, fix) {
 }
 
 async function assertSymlink(link, label) {
-  if (await isSymlink(link)) {
-    try { await fs.stat(link); return; } catch { /* fall through */ }
-  }
+  try {
+    const stats = await fs.lstat(link);
+    if (stats.isSymbolicLink()) {
+      await fs.stat(link);
+      return;
+    }
+  } catch { /* fall through */ }
   throw preflightFailure(`${label} is not a valid symlink: ${link}`, "rerun install.sh from the orca-workflow repository");
-}
-
-async function isSymlink(link) {
-  try { return (await fs.lstat(link)).isSymbolicLink(); } catch { return false; }
 }
 
 async function symlinkTarget(target) {
   let stats;
-  try { stats = await fs.lstat(target); } catch { return null; }
+  try {
+    stats = await fs.lstat(target);
+  } catch { return null; }
   return stats.isSymbolicLink() ? await fs.readlink(target) : false;
 }
 
@@ -1916,11 +1955,7 @@ async function runCli() {
     status: () => printLines(collectStatus()),
     stop: () => printLines(first === "watch" ? stopWatch() : stopFlows(first === undefined ? null : flowIdArgument(first))),
     watch: () => (first === "start" ? printLines(startWatch()) : runWatchLoop()),
-    merge: async () => {
-      const args = first === undefined ? rest : [first, ...rest];
-      if (args.length !== 1) throw new Error("usage: flowctl merge <ID>");
-      await printLines(mergeFlow(flowIdArgument(args[0])));
-    },
+    merge: () => runMerge(first === undefined ? rest : [first, ...rest]),
     resume: () => printLines(resumeFlow(flowIdArgument(first))),
     switch: async () => {
       if (rest.length > 0) throw new Error("usage: flowctl switch <handle>");
@@ -1939,6 +1974,11 @@ async function runCli() {
     return void (process.exitCode = 2);
   }
   await commands[command]();
+}
+
+async function runMerge(args = []) {
+  if (args.length !== 1) throw new Error("usage: flowctl merge <ID>");
+  await printLines(mergeFlow(flowIdArgument(args[0])));
 }
 
 function invokedDirectly() {

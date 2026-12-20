@@ -28,7 +28,13 @@ function review(round, findings, tradeoff = false, url = null) {
 }
 
 function reviewed(round, summaries, tradeoff = false, url = "https://example.test/c/8") {
-  return { round, findings: summaries.length, tradeoff, url, summaries };
+  return { round, findings: summaries.length, tradeoff, url, summaries: summaries.map(summary) };
+}
+
+function summary(line) {
+  const match = /^\[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/.exec(line);
+  if (match === null) throw new Error(`bad fixture summary: ${line}`);
+  return { text: line, severity: match[1], source: match[2] ?? null, size: match[3] };
 }
 
 function task(stage, status, result = null, extra = {}) {
@@ -226,6 +232,20 @@ test("系统建议：全是次要 → 带遗留 findings 开 PR", () => {
   assert.match(action.question, /^系统建议：带遗留 findings 开 PR（只剩次要问题）$/m);
 });
 
+test("摘要正文提到标签字样时不误判来源和规模", () => {
+  const reviews = parseReviewMarkers([
+    { body: "<!-- flow:review round=1 findings=1 tradeoff=no -->\n- [次要] review.md 没写清 [回归] 标签的判定口径（修复：小）", url: "https://example.test/c/8" },
+    { body: "<!-- flow:review round=2 findings=1 tradeoff=no -->\n- [次要] 帮助里 [未修好] 的说明有错字（修复：小）", url: "https://example.test/c/9" },
+  ]);
+  assert.equal(decideNext(snapshot({ reviews, fixRounds: [1] })).question, [
+    "审查第 2 轮后仍有 1 条 findings",
+    "1. [次要] 帮助里 [未修好] 的说明有错字（修复：小）",
+    "各轮 findings：1 → 1，旧问题均已修复",
+    "系统建议：带遗留 findings 开 PR（只剩次要问题）",
+    "详情：https://example.test/c/9",
+  ].join("\n"));
+});
+
 test("旧格式与摘要行条数不符：question 与现状逐字一致", () => {
   const parse = (body) => parseReviewMarkers([{ body, url: "https://example.test/c/8" }]);
   const oldFormat = parse("<!-- flow:review round=2 findings=3 tradeoff=no -->\n1. 自由文本 findings");
@@ -281,7 +301,7 @@ test("parseReviewMarkers 解析标记行后连续的摘要行", () => {
     url: "https://example.test/c/12",
   }]), [{
     round: 3, findings: 1, tradeoff: false, url: "https://example.test/c/12",
-    summaries: ["[重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）"],
+    summaries: [{ text: "[重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）", severity: "重要", source: "回归", size: "小" }],
   }]);
 });
 

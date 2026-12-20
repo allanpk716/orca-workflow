@@ -162,7 +162,9 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(flow, { pr: { state: "MERGED" }, cleanup: { error: "删除远程分支：protected branch" } }).steps, [
     { text: "#7 已合并，清理失败：删除远程分支：protected branch → /flow", command: "/flow" },
   ]);
-  assert.deepEqual(flowState({ ...flow, status: "stopped" }, {}).steps, []);
+  assert.deepEqual(flowState({ ...flow, status: "stopped" }, {}).steps, [
+    { text: "#7 已停止 → /flow resume 7", command: "/flow resume 7" },
+  ]);
 });
 
 test("switchTerminal asks Orca to switch to the exact handle", async () => {

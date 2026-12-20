@@ -54,8 +54,18 @@ Loop:
 If Orca tells you that you have orchestration messages, do not run the `orca`
 command it suggests; run `flowctl wait <ID>` instead and handle its result.
 
-If the user says anything at any time: if it answers a pending question, pass
-it on as above; if it adds or changes a requirement, do not judge it: run
-`flowctl exec <ID> '{"type":"change_request","text":"<user's words verbatim>"}'`;
-on error show it verbatim and stop, otherwise restart the loop; if it asks for
-something else outside this script, run nothing for it and restart the loop.
+If the user says anything at any time, classify it before acting:
+
+- If it answers a pending question, pass it on as above.
+- **操作指令**：只要求继续、重跑、重试、接着派票，或者告知某张票、
+  某个 Gate 已经处理。什么都不 exec，直接重新开始循环；如果仍有
+  待决 Gate，照常展示它，不替用户选。Example: "#60 已人工关闭，继续"
+  不产生 change_request。
+- **Change request**：涉及要做什么、增删功能、改验收。Do not judge it;
+  照旧执行 `change_request`：run `flowctl exec <ID>
+  '{"type":"change_request","text":"<user's words verbatim>"}'`;
+  on error show it verbatim and stop, otherwise restart the loop。
+- If it 两边都沾，或者拿不准，ask the user once:
+  "这是改需求，还是只让我继续？" Then apply the answer with these rules.
+- If it asks for something else outside this script, run nothing for it and
+  restart the loop.

@@ -25,8 +25,10 @@ Loop:
    - `await_gate` → show `question` and numbered `options`, then END YOUR
      TURN and wait for the user's reply in this tab. A Gate is the user's
      decision: never pick an option, and never change a Route, on your own,
-     however obvious the fix looks. Map the reply to one option id; if
-     unclear, ask once. If the id is `reroute`, ask the user for the new Route
+     however obvious the fix looks. The `系统建议` line in the question is
+     advisory only — never pick an option because of it (不得据此代选).
+     Map the reply to one option id; if unclear, ask once. If the id is
+     `reroute`, ask the user for the new Route
      of `routeKey` (agent / model / effort), wait for it, and run `flowctl
      routes set <routeKey> <agent> <model> [effort]` with exactly what they
      said; on error show it verbatim and ask again. Then run

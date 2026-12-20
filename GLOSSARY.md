@@ -67,3 +67,11 @@ _Avoid_: External worker, 子代理
 **Gate**:
 Coordinator 停下来等用户决定的点，例如合并前确认、Worker 重试后仍失败、合并冲突解决不了。
 _Avoid_: 停车, park, 拍板
+
+**Finding**:
+审查 Worker 在一轮审查里报出的一条问题，带严重程度（重要/次要）、来源（新发现/回归/未修好）和修复规模（小/中/大）。
+_Avoid_: issue, 问题单, comment
+
+**回归**（Regression）:
+由本 Flow 上一轮 review-fix 引入的 Finding。第 1 轮审查不会有回归。
+_Avoid_: 退化

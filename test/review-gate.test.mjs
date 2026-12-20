@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -25,6 +26,16 @@ function snapshot({ flow, ...overrides } = {}) {
 
 function review(round, findings, tradeoff = false, url = null, details = "") {
   return { round, findings, tradeoff, url, details };
+}
+
+function reviewed(round, summaries, tradeoff = false, url = "https://example.test/c/8") {
+  return { round, findings: summaries.length, tradeoff, url, summaries: summaries.map(summary) };
+}
+
+function summary(line) {
+  const match = /^\[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/.exec(line);
+  if (match === null) throw new Error(`bad fixture summary: ${line}`);
+  return { text: line, severity: match[1], source: match[2] ?? null, size: match[3] };
 }
 
 function task(stage, status, result = null, extra = {}) {
@@ -176,6 +187,48 @@ test("第 6 轮仍有 findings（用户在第 5 轮 Gate 选过 fix）→ open_g
   });
 });
 
+test("#35 摘要样例：第 5 轮 Gate 列出摘要行、走势和系统建议", () => {
+  const reviews = parseReviewMarkers([
+    {
+      url: "https://github.com/allanpk716/orca-workflow/issues/35#issuecomment-7878427856",
+      body: [
+        "<!-- flow:review round=1 findings=3 tradeoff=no -->",
+        "- [重要] 有效失败 Gate 被误判过时，吞掉用户选择（修复：中）",
+        "- [次要] 人工票已等时长在通知集合变化时清零（修复：小）",
+        "- [次要] 契约测试依赖机器上恰好有待决 Gate（修复：小）",
+        "## Flow #35 审查 · 第 1 轮",
+      ].join("\n"),
+    },
+    {
+      url: "https://github.com/allanpk716/orca-workflow/issues/35#issuecomment-7878496404",
+      body: [
+        "<!-- flow:review round=2 findings=1 tradeoff=no -->",
+        "- [重要] 过时 Gate 挂在进度评论里，之后失败还复用旧 Gate（修复：中）",
+        "## Flow #35 审查 · 第 2 轮",
+      ].join("\n"),
+    },
+    {
+      url: "https://github.com/allanpk716/orca-workflow/issues/35#issuecomment-7878674162",
+      body: [
+        "<!-- flow:review round=5 findings=1 tradeoff=no -->",
+        "- [重要][回归] 外层过时判断没对齐人工票通知，Flow 会卡死（修复：小）",
+        "## Flow #35 审查 · 第 3 轮",
+      ].join("\n"),
+    },
+  ]);
+  assert.deepEqual(decideNext(snapshot({ reviews, fixRounds: [1, 2, 3, 4] })), {
+    type: "open_gate", kind: "review", round: 5,
+    question: [
+      "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings",
+      "1. [重要][回归] 外层过时判断没对齐人工票通知，Flow 会卡死（修复：小）",
+      "各轮 findings：3 → 1 → 1，旧问题均已修复",
+      "系统建议：再修一轮（还有重要问题）",
+      "详情：https://github.com/allanpk716/orca-workflow/issues/35#issuecomment-7878674162",
+    ].join("\n"),
+    options: GATE_OPTIONS,
+  });
+});
+
 test("Gate 选择 pr/fix/stop 的后续状态", () => {
   assert.deepEqual(decideNext(snapshot({
     reviews: [review(2, 1)], gateChoices: [{ round: 2, choice: "pr" }],
@@ -195,6 +248,72 @@ test("Gate 选择 pr/fix/stop 的后续状态", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { status: "stopped" } })), {
     type: "exit", reason: "Flow #7 is stopped",
   });
+});
+
+test("系统建议：tradeoff=yes 提示需要取舍", () => {
+  const action = decideNext(snapshot({ reviews: [
+    reviewed(1, ["[次要] 两个做法各有取舍（修复：小）"], true),
+  ] }));
+  assert.equal(action.question, [
+    "已自动修复 0 轮，审查第 1 轮后仍有 1 条 findings",
+    "1. [次要] 两个做法各有取舍（修复：小）",
+    "系统建议：需要你取舍，详见评论",
+    "详情：https://example.test/c/8",
+  ].join("\n"));
+});
+
+test("系统建议：修复规模大 → 停止", () => {
+  const action = decideNext(snapshot({ reviews: [
+    review(1, 1),
+    reviewed(5, ["[次要] 调度器要重新设计（修复：大）"]),
+  ], fixRounds: [1, 2, 3, 4] }));
+  assert.match(action.question, /^系统建议：停止（这一块需要重新设计）$/m);
+});
+
+test("系统建议：连续两轮回归/未修好 → 停止", () => {
+  const action = decideNext(snapshot({ reviews: [
+    reviewed(4, ["[重要][回归] 上一轮修复引入新问题（修复：中）"]),
+    reviewed(5, ["[重要][未修好] 上一轮的问题仍在（修复：小）"]),
+  ], fixRounds: [1, 2, 3, 4] }));
+  assert.match(action.question, /^各轮 findings：1 → 1，有 1 条旧问题未修好$/m);
+  assert.match(action.question, /^系统建议：停止（这一块需要重新设计）$/m);
+});
+
+test("系统建议：全是次要 → 带遗留 findings 开 PR", () => {
+  const action = decideNext(snapshot({ reviews: [
+    review(1, 2),
+    reviewed(5, ["[次要] 措辞可以更清楚（修复：小）", "[次要] 少一个示例测试（修复：小）"]),
+  ], fixRounds: [1, 2, 3, 4] }));
+  assert.match(action.question, /^系统建议：带遗留 findings 开 PR（只剩次要问题）$/m);
+});
+
+test("摘要正文提到标签字样时不误判来源和规模", () => {
+  const reviews = parseReviewMarkers([
+    { body: "<!-- flow:review round=1 findings=1 tradeoff=no -->\n- [次要] review.md 没写清 [回归] 标签的判定口径（修复：小）", url: "https://example.test/c/8" },
+    { body: "<!-- flow:review round=5 findings=1 tradeoff=no -->\n- [次要] 帮助里 [未修好] 的说明有错字（修复：小）", url: "https://example.test/c/9" },
+  ]);
+  assert.equal(decideNext(snapshot({ reviews, fixRounds: [1, 2, 3, 4] })).question, [
+    "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings",
+    "1. [次要] 帮助里 [未修好] 的说明有错字（修复：小）",
+    "各轮 findings：1 → 1，旧问题均已修复",
+    "系统建议：带遗留 findings 开 PR（只剩次要问题）",
+    "详情：https://example.test/c/9",
+  ].join("\n"));
+});
+
+test("旧格式与摘要行条数不符：按 raw details 生成 Gate question", () => {
+  const parse = (body) => parseReviewMarkers([{ body, url: "https://example.test/c/8" }]);
+  const cases = [
+    [parse("<!-- flow:review round=5 findings=3 tradeoff=no -->\n1. 自由文本 findings"), "1. 自由文本 findings"],
+    [parse("<!-- flow:review round=5 findings=3 tradeoff=no -->\n- [次要] 比标记行少两条（修复：小）"), "- [次要] 比标记行少两条（修复：小）"],
+  ];
+  for (const [reviews, detail] of cases) {
+    assert.equal(decideNext(snapshot({ reviews, fixRounds: [1, 2, 3, 4] })).question, [
+      "已自动修复 4 轮，审查第 5 轮后仍有 3 条 findings：https://example.test/c/8",
+      "各轮 findings：3",
+      `最新一轮 findings：${detail}`,
+    ].join("\n"));
+  }
 });
 
 test("旧轮次已完成审查任务不影响第 2 轮判断", () => {
@@ -229,4 +348,42 @@ test("审查标记与 Gate 决定标记都能解析（gate-open 旧标记被忽�
   ]), [
     { round: 2, choice: "fix", url: "https://example.test/c/10" },
   ]);
+});
+
+test("parseReviewMarkers 解析标记行后连续的摘要行", () => {
+  assert.deepEqual(parseReviewMarkers([{
+    body: [
+      "<!-- flow:review round=3 findings=1 tradeoff=no -->",
+      "- [重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）",
+      "",
+      "自由格式的审查正文。",
+    ].join("\n"),
+    url: "https://example.test/c/12",
+  }]), [{
+    round: 3, findings: 1, tradeoff: false, url: "https://example.test/c/12",
+    details: "- [重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）\n\n自由格式的审查正文。",
+    summaries: [{ text: "[重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）", severity: "重要", source: "回归", size: "小" }],
+  }]);
+});
+
+test("摘要行条数与 findings 不符、或不是紧跟标记行 → 按旧格式处理", () => {
+  const bodies = [
+    "<!-- flow:review round=2 findings=2 tradeoff=no -->\n- [次要] 只写了 1 条（修复：小）",
+    "<!-- flow:review round=3 findings=1 tradeoff=no -->\n审查正文\n- [次要] 中间隔了正文（修复：小）",
+  ];
+  assert.deepEqual(parseReviewMarkers(bodies.map((body) => ({ body }))), [
+    { round: 2, findings: 2, tradeoff: false, url: null, details: "- [次要] 只写了 1 条（修复：小）" },
+    { round: 3, findings: 1, tradeoff: false, url: null, details: "审查正文\n- [次要] 中间隔了正文（修复：小）" },
+  ]);
+});
+
+test("pr.md：带遗留 findings 开 PR 时正文列出摘要行", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/pr.md", import.meta.url), "utf8");
+  assert.ok(/findings>0/i.test(spec) && /summary line/i.test(spec), "pr.md 必须写明 findings>0 时列出摘要行");
+  assert.ok(/old-format/i.test(spec), "pr.md 必须写明旧格式评论照旧处理");
+});
+
+test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆标识符", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  assert.match(spec, /The summary is Chinese, about 40 characters at most, readable by the user,\s*without piling up identifiers\./);
 });

@@ -19,6 +19,13 @@ _Avoid_: 短名, run id
 to-tickets 从规格拆出的一张实现票，是 Flow issue 的子 issue，可以带阻塞关系。
 _Avoid_: task, 任务
 
+**Human ticket**（人工票）:
+必须由人在实现中途完成的票，例如拿凭证、对中间产物做真机验收；Coordinator 不会把它派给 Worker。等人完成人工票不属于 Gate，也不算失败。能在设计时拍板的事不开人工票；合并后才能做的事不建成票。
+_Avoid_: 手工票, manual ticket
+
+**Ready ticket**（就绪票）:
+开着、没被放下、并且 Flow 内的所有 blocker 都已关闭或放下的票。实现阶段每次只派一张就绪票，人工票除外。
+
 **Progress report**:
 Coordinator 对整个 Flow 进度的汇报：有事件时立即发出，没有事件时按固定间隔发出。
 _Avoid_: heartbeat, 心跳

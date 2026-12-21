@@ -197,7 +197,9 @@ const REVIEW_MARKER_RE =
   /<!--\s*flow\s*:\s*review\s+round\s*=\s*(\d+)\s+findings\s*=\s*(\d+)\s+tradeoff\s*=\s*(yes|no)\s*-->/i;
 const FIX_ROUND_RE = /\breview-fix\s+round\s*=\s*(\d+)/gi;
 const REVIEW_SUMMARY_RE = /^- \[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/;
-const GATE_MARKER_RE = /<!--\s*flow:gate round=(\d+) choice=(pr|fix|stop)\s*-->/g;
+const TRADEOFF_BLOCK_RE =
+  /<!--\s*flow\s*:\s*tradeoff\s*-->([\s\S]*?)<!--\s*\/\s*flow\s*:\s*tradeoff\s*-->/i;
+const GATE_MARKER_RE = /<!-- flow:gate round=(\d+) choice=(pr|fix|stop|rereview|t\d+) -->/g;
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
 const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+)| (rebase))?$/;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
@@ -814,6 +816,7 @@ export function parseReviewMarkers(comments) {
         tradeoff: match[3].toLowerCase() === "yes",
         url: comment?.url ?? null,
         details,
+        tradeoffBlock: match[3].toLowerCase() === "yes" ? parseTradeoffBlock(details) : null,
       };
       const summaries = [];
       for (let next = index + 1; REVIEW_SUMMARY_RE.test(lines[next] ?? ""); next += 1) {
@@ -829,6 +832,32 @@ export function parseReviewMarkers(comments) {
       return [marker];
     });
   });
+}
+
+function parseTradeoffBlock(details) {
+  const match = TRADEOFF_BLOCK_RE.exec(String(details ?? ""));
+  if (match === null) return null;
+  const lines = match[1].split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const background = /^背景\s*[:：]\s*(.+)$/.exec(lines.shift() ?? "");
+  if (background === null) return null;
+  const leanLine = lines.pop() ?? "";
+  const lean = /^倾向\s*[:：]\s*(\d+)\s*[,，]\s*(.+)$/.exec(leanLine);
+  if (lean === null) return null;
+  const options = [];
+  for (const line of lines) {
+    const option = /^(\d+)\s*[.、．]\s*【(改代码|不改|人工)】\s*(.+?)\s*[:：]\s*(.+)$/.exec(line);
+    if (option === null) return null;
+    const index = Number(option[1]);
+    if (index !== options.length + 1) return null;
+    options.push({ index, kind: option[2], name: option[3], text: option[4] });
+  }
+  const leanIndex = Number(lean[1]);
+  if (options.length < 2 || !options.some((entry) => entry.index === leanIndex)) return null;
+  return {
+    background: background[1].trim(),
+    options,
+    lean: { index: leanIndex, reason: lean[2].trim() },
+  };
 }
 
 export function parseGateMarkers(comments) {
@@ -1082,7 +1111,6 @@ function reviewTrendLine(reviews, latest) {
 }
 
 function reviewAdvice(reviews, latest) {
-  if (latest.tradeoff) return "需要你取舍，详见评论";
   const tagged = (review) =>
     (review?.summaries ?? []).some((summary) => summary.source === "回归" || summary.source === "未修好");
   const previous = reviews.find((review) => review.round === latest.round - 1);
@@ -1100,11 +1128,46 @@ export function openPrLabel(latest) {
   return minorOnly ? "开 PR（剩下的只是次要问题）" : `开 PR（还有 ${findings} 条没修）`;
 }
 
-function reviewGateOptions(latest) {
+function regularReviewGateOptions(latest) {
   return [option("pr", openPrLabel(latest)), option("fix", "再修一轮"), option("stop", "停止")];
 }
 
-function reviewGateQuestion(reviews, latest) {
+function findingsLines(latest) {
+  if (Number(latest?.findings ?? 0) === 0) return [];
+  if (!Array.isArray(latest?.summaries) || latest.summaries.length === 0)
+    return [`这一轮还有 ${latest.findings} 条问题，详见链接`];
+  return [
+    `这一轮还有 ${latest.findings} 条问题：`,
+    ...latest.summaries.map((summary, index) => `${index + 1}. ${summary.text}`),
+  ];
+}
+
+function tradeoffGateQuestion(flowId, latest) {
+  const block = latest.tradeoffBlock;
+  const optionCount = block.options.length;
+  const answer =
+    optionCount === 2 ? "输入 1 或 2" : `输入 1~${optionCount} 中的一个编号`;
+  return [
+    `flow-${flowId} 等你做一个决定`,
+    `发生了什么：${block.background}`,
+    ...findingsLines(latest),
+    "你要选一个：",
+    ...block.options.map((entry) => `${entry.index}. ${entry.name}：${entry.text}`),
+    `审查者倾向：选 ${block.lean.index}，${block.lean.reason}`,
+    `怎么回答：在这个标签页${answer}。也可以输入「停止」，放弃这个 Flow。`,
+    ...(latest.url ? [`详情：${latest.url}`] : []),
+  ].join("\n");
+}
+
+function downgradeGateQuestion(flowId, latest) {
+  return [
+    `flow-${flowId} 等你做一个决定`,
+    `审查第 ${latest.round} 轮说需要你取舍，但没写清是什么问题，详见：${latest.url ?? "（评论链接缺失）"}`,
+    ...findingsLines(latest),
+  ].join("\n");
+}
+
+function regularReviewGateQuestion(reviews, latest) {
   const summaries = Array.isArray(latest.summaries);
   const fixedRounds = Math.max(
     0,
@@ -1113,9 +1176,7 @@ function reviewGateQuestion(reviews, latest) {
   const lead =
     latest.findings > 0
       ? `已自动修复 ${fixedRounds} 轮，审查第 ${latest.round} 轮后仍有 ${latest.findings} 条 findings`
-      : latest.tradeoff
-        ? `审查第 ${latest.round} 轮标记需要人取舍`
-        : `审查第 ${latest.round} 轮需要人决定`;
+      : `审查第 ${latest.round} 轮需要人决定`;
   const detailLines = summaries
     ? latest.summaries.map((summary, index) => `${index + 1}. ${summary.text}`)
     : String(latest.details ?? "")
@@ -1268,8 +1329,8 @@ function decideNextCore(snapshot) {
     const latest = reviews.reduce((left, right) => (right.round > left.round ? right : left), reviews[0] ?? null);
     const roundTasks = (round) =>
       (snapshot.tasks ?? []).filter((task) => task.stage === "review" && (task.round ?? 1) === round);
-    const reviewUnit = (round) => ({
-      dispatch: { stage: "review", round },
+    const reviewUnit = (round, reminder = undefined) => ({
+      dispatch: { stage: "review", round, ...(reminder === undefined ? {} : { reminder }) },
       routeKey: "review",
       label: `审查第 ${round} 轮`,
       done: () => null,
@@ -1278,13 +1339,14 @@ function decideNextCore(snapshot) {
     });
     if (latest === null) return settleUnit(snapshot, roundTasks(1), reviewUnit(1));
     const round = latest.round;
-    const choice = (snapshot.gateChoices ?? []).filter((entry) => entry.round === round).at(-1)?.choice;
-    if (choice === "pr" || (latest.findings === 0 && !latest.tradeoff)) return { type: "set_stage", stage: "pr" };
-    if (choice === "fix" || (latest.findings > 0 && round < MAX_AUTO_FIX_ROUNDS && !latest.tradeoff)) {
-      if ((snapshot.fixRounds ?? []).includes(round)) {
-        const next = round + 1;
-        return settleUnit(snapshot, roundTasks(next), reviewUnit(next));
-      }
+    const roundChoices = (snapshot.gateChoices ?? []).filter((entry) => entry.round === round);
+    const tradeoffChoice = roundChoices.filter((entry) => /^t\d+$/.test(String(entry.choice))).at(-1)?.choice;
+    const conventionalChoice = roundChoices
+      .filter((entry) => !/^t\d+$/.test(String(entry.choice)))
+      .at(-1)?.choice;
+    const nextReview = (reminder) => settleUnit(snapshot, roundTasks(round + 1), reviewUnit(round + 1, reminder));
+    const fixRound = () => {
+      if ((snapshot.fixRounds ?? []).includes(round)) return nextReview();
       const fixTasks = (snapshot.tasks ?? []).filter(
         (task) => task.stage === "implement" && task.findingsRound === round,
       );
@@ -1299,19 +1361,40 @@ function decideNextCore(snapshot) {
         failure: `第 ${round} 轮修复 Worker 已结束，但 flow-${flow.id} 上没有 review-fix round=${round} 的提交` +
           `\n${commitEvidence(snapshot)}`,
       });
+    };
+    const openReviewGate = (question, options) =>
+      snapshot.pendingGate !== null && snapshot.pendingGate !== undefined
+        ? { type: "await_gate", gateId: snapshot.pendingGate.id, kind: "review", round, question, options }
+        : { type: "open_gate", kind: "review", round, question, options };
+    const rereviewReminder = "上一轮标了需要取舍，但取舍块缺失或格式不对，这次必须按格式写";
+    if (latest.tradeoff) {
+      if (tradeoffChoice === undefined) {
+        if (!latest.tradeoffBlock) {
+          if (conventionalChoice === "rereview") return nextReview(rereviewReminder);
+          if (conventionalChoice === "pr") return { type: "set_stage", stage: "pr" };
+          return openReviewGate(
+            downgradeGateQuestion(flow.id, latest),
+            [option("rereview", "重新审查一轮"), option("pr", openPrLabel(latest)), option("stop", "停止")],
+          );
+        }
+        return openReviewGate(
+          tradeoffGateQuestion(flow.id, latest),
+          [
+            ...latest.tradeoffBlock.options.map((entry) => option(`t${entry.index}`, entry.name)),
+            option("stop", "停止"),
+          ],
+        );
+      }
+      const selected =
+        latest.tradeoffBlock?.options.find((entry) => `t${entry.index}` === tradeoffChoice) ?? null;
+      if (selected?.kind === "改代码") return fixRound();
     }
-    const question = reviewGateQuestion(reviews, latest);
-    const options = reviewGateOptions(latest);
-    if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined)
-      return {
-        type: "await_gate",
-        gateId: snapshot.pendingGate.id,
-        kind: "review",
-        round,
-        question,
-        options,
-      };
-    return { type: "open_gate", kind: "review", round, question, options };
+    if (conventionalChoice === "pr" || latest.findings === 0) return { type: "set_stage", stage: "pr" };
+    if (conventionalChoice === "fix" || (latest.findings > 0 && round < MAX_AUTO_FIX_ROUNDS)) return fixRound();
+    return openReviewGate(
+      regularReviewGateQuestion(reviews, latest),
+      regularReviewGateOptions(latest),
+    );
   }
   const pr = snapshot.pr,
     prState = String(pr?.state ?? "").toUpperCase(),
@@ -1354,6 +1437,19 @@ export function resolveGatePlan(snapshot, choice) {
   }
   if (gate.kind !== "review") return { gate, choice };
   const label = (gate.options ?? []).find((option) => option.id === choice)?.label ?? choice;
+  if (/^t\d+$/.test(choice)) {
+    const latest = (snapshot.reviews ?? []).find((review) => review.round === gate.round);
+    const selected =
+      latest?.tradeoffBlock?.options.find((option) => `t${option.index}` === choice) ?? null;
+    if (selected !== null) {
+      const comment = [
+        `<!-- flow:gate round=${gate.round} choice=${choice} -->`,
+        `第 ${gate.round} 轮取舍：${latest.tradeoffBlock.background}；你选了：` +
+          `${selected.name}（${selected.kind}）——${selected.text}`,
+      ].join("\n");
+      return { gate, choice, comment, say: `用户选择：${label}` };
+    }
+  }
   return {
     gate,
     choice,
@@ -1468,11 +1564,28 @@ export function renderDispatchSpec(template, values) {
   );
 }
 
+function renderDecisions(reviews, gateChoices) {
+  const decisions = new Map();
+  for (const entry of gateChoices ?? []) {
+    const match = /^t(\d+)$/.exec(String(entry?.choice ?? ""));
+    if (match === null) continue;
+    const review = (reviews ?? []).find((item) => item.round === entry.round);
+    const selected = review?.tradeoffBlock?.options.find((option) => option.index === Number(match[1]));
+    if (selected === undefined) continue;
+    decisions.set(entry.round, [
+      `- 第 ${entry.round} 轮取舍：${review.tradeoffBlock.background}；用户选了：`,
+      `【${selected.kind}】${selected.name}：${selected.text}`,
+    ].join(""));
+  }
+  if (decisions.size === 0) return "无";
+  return [...decisions.entries()].sort(([left], [right]) => left - right).map(([, line]) => line).join("\n");
+}
+
 export function dispatchTemplateValues(
   flowId,
   issue,
   action,
-  { repo, worktree, skipped, baseBranch = DEFAULT_BASE_BRANCH },
+  { repo, worktree, skipped, baseBranch = DEFAULT_BASE_BRANCH, decisions },
 ) {
   return {
     FLOW_ID: flowId,
@@ -1487,6 +1600,7 @@ export function dispatchTemplateValues(
     BASE_BRANCH: baseBranch,
     SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
     SKIPPED: skipped,
+    DECISIONS: decisions ?? renderDecisions(parseReviewMarkers(issue?.comments), parseGateMarkers(issue?.comments)),
   };
 }
 
@@ -2667,10 +2781,14 @@ async function execDispatch(flowId, action) {
       baseBranch,
     }),
   );
+  const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
+  const retryPrefix =
+    `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
+    "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
   const spec =
     action.attempt > 1
-      ? `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。工作区里可能留有上一次的改动，先看 git status / git log 再接着做。\n\n${rendered}`
-      : rendered;
+      ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
+      : `${reminderPrefix}${rendered}`;
   const args = ["worker-start", "--run", runId, ...routeArgs(route)];
   const title = dispatchTitle(flowId, action);
   args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");

@@ -11,6 +11,11 @@ Input: `git diff origin/{{BASE_BRANCH}}...HEAD` in {{WORKTREE}}, reviewed agains
 Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
 after `<!-- flow:diagnosis -->`).
 
+Decisions already made in this Flow:
+{{DECISIONS}}
+
+Those decisions are settled. Do not raise them again as findings or tradeoffs.
+
 Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
 `install.sh`, `uninstall.sh`, report any line within 120 characters that
 contains multiple statements, except short guards such as `if (...) return x;`,
@@ -42,6 +47,21 @@ consecutively, in this format:
   without piling up identifiers.
 - The summary count must equal K. Write the free-form findings below the
   summary lines as before.
+
+When `tradeoff=yes`, write exactly one tradeoff block after the summary lines.
+The block is Chinese, readable by the user, and does not pile up identifiers.
+Use this format and this kind of example:
+
+`<!-- flow:tradeoff -->
+背景：安装文档改过后，还没在干净机器上照新文档走过一遍。
+1. 【改代码】补自动复测：把复测自动化；代价是安装流程要多一个脚本。
+2. 【不改】先直接合并：合并更快；风险是新用户可能配错 API key。
+倾向：1，复测能挡住新用户一定会遇到的问题。
+<!-- /flow:tradeoff -->`
+
+- 【改代码】means the review-fix Worker must make this change.
+- 【不改】means the choice is settled and no code change is needed.
+- 【人工】means a person must do something outside the repository.
 
 For round 2 or later, the previous round's findings already have review-fix
 commits; review the complete diff again.

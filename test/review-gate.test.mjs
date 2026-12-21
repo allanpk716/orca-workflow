@@ -181,22 +181,160 @@ test("第 5 轮仍有 findings 且已有 pending Gate → await_gate", () => {
   });
 });
 
-test("第 3 轮 tradeoff=yes → 直接 open_gate，findings=0 时不出现 findings 标题", () => {
+const tradeoffBlock = {
+  background: "安装文档改过后，还没在干净机器上照新文档走过一遍。",
+  options: [
+    { index: 1, kind: "改代码", name: "补自动复测", text: "把复测自动化；代价是安装流程要多一个脚本。" },
+    { index: 2, kind: "不改", name: "先直接合并", text: "合并更快；风险是新用户可能配错 API key。" },
+  ],
+  lean: { index: 1, reason: "复测能挡住新用户一定会遇到的问题。" },
+};
+
+function tradeoffReview(round, summaries, block = tradeoffBlock) {
+  return { ...reviewed(round, summaries, true), tradeoffBlock: block };
+}
+
+test("findings=0 且取舍块合法 → 五段式取舍 Gate，不贴原文", () => {
   const action = decideNext(snapshot({
-    reviews: [
-      review(1, 2), review(2, 1),
-      review(3, 0, true, "https://example.test/comments/9", "需要人决定是否兼容旧接口"),
-    ], fixRounds: [1, 2],
+    reviews: [tradeoffReview(3, [])], fixRounds: [1, 2],
   }));
   assert.deepEqual(action, {
     type: "open_gate", kind: "review", round: 3,
     question: [
-      "审查第 3 轮标记需要人取舍：https://example.test/comments/9",
-      "各轮 findings：2 → 1 → 0",
-      "需要人决定是否兼容旧接口",
-    ].join("\n"), options: gateOptions("开 PR"),
+      "flow-7 等你做一个决定",
+      "发生了什么：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+      "你要选一个：",
+      "1. 补自动复测：把复测自动化；代价是安装流程要多一个脚本。",
+      "2. 先直接合并：合并更快；风险是新用户可能配错 API key。",
+      "审查者倾向：选 1，复测能挡住新用户一定会遇到的问题。",
+      "怎么回答：在这个标签页输入 1 或 2。也可以输入「停止」，放弃这个 Flow。",
+      "详情：https://example.test/c/8",
+    ].join("\n"),
+    options: [
+      { id: "t1", label: "补自动复测" },
+      { id: "t2", label: "先直接合并" },
+      { id: "stop", label: "停止" },
+    ],
   });
-  assert.doesNotMatch(action.question, /最新一轮 findings|遗留/);
+  assert.doesNotMatch(action.question, /findings|需要人决定是否兼容旧接口/);
+});
+
+test("findings>0 且取舍块合法 → 先开取舍 Gate 并列出摘要", () => {
+  const action = decideNext(snapshot({
+    reviews: [tradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])], fixRounds: [1],
+  }));
+  assert.deepEqual(action, {
+    type: "open_gate", kind: "review", round: 2,
+    question: [
+      "flow-7 等你做一个决定",
+      "发生了什么：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+      "这一轮还有 1 条问题：",
+      "1. [重要] 安装步骤会配错 key（修复：小）",
+      "你要选一个：",
+      "1. 补自动复测：把复测自动化；代价是安装流程要多一个脚本。",
+      "2. 先直接合并：合并更快；风险是新用户可能配错 API key。",
+      "审查者倾向：选 1，复测能挡住新用户一定会遇到的问题。",
+      "怎么回答：在这个标签页输入 1 或 2。也可以输入「停止」，放弃这个 Flow。",
+      "详情：https://example.test/c/8",
+    ].join("\n"),
+    options: [
+      { id: "t1", label: "补自动复测" },
+      { id: "t2", label: "先直接合并" },
+      { id: "stop", label: "停止" },
+    ],
+  });
+});
+
+test("取舍选择后的走向按选项类型和原有 findings 逻辑分开", () => {
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [tradeoffReview(3, [])], fixRounds: [1, 2], gateChoices: [{ round: 3, choice: "t2" }],
+  })), { type: "set_stage", stage: "pr" });
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [tradeoffReview(3, [])], fixRounds: [1, 2], gateChoices: [{ round: 3, choice: "t1" }],
+  })), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 3,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+  const humanBlock = {
+    ...tradeoffBlock,
+    options: [
+      { index: 1, kind: "人工", name: "人工复测", text: "在新机器上照文档走一遍；要人操作。" },
+      { ...tradeoffBlock.options[1] },
+    ],
+  };
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [tradeoffReview(3, [], humanBlock)],
+    fixRounds: [1, 2],
+    gateChoices: [{ round: 3, choice: "t1" }],
+  })), { type: "set_stage", stage: "pr" });
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [tradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])],
+    fixRounds: [1], gateChoices: [{ round: 2, choice: "t2" }],
+  })), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 2,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+  const noChangeAtLimit = decideNext(snapshot({
+    reviews: [tradeoffReview(5, ["[重要] 安装步骤会配错 key（修复：小）"])],
+    fixRounds: [1, 2, 3, 4], gateChoices: [{ round: 5, choice: "t2" }],
+  }));
+  assert.equal(noChangeAtLimit.type, "open_gate");
+  assert.deepEqual(noChangeAtLimit.options, gateOptions("开 PR（还有 1 条没修）"));
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [tradeoffReview(5, ["[重要] 安装步骤会配错 key（修复：小）"])],
+    fixRounds: [1, 2, 3, 4], gateChoices: [{ round: 5, choice: "t1" }],
+  })), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 5,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+});
+
+test("同一轮取舍选择和常规选择分开判断，互不覆盖", () => {
+  const reviews = [tradeoffReview(5, ["[重要] 安装步骤会配错 key（修复：小）"])];
+  for (const gateChoices of [
+    [{ round: 5, choice: "fix" }, { round: 5, choice: "t2" }],
+    [{ round: 5, choice: "t2" }, { round: 5, choice: "fix" }],
+  ]) {
+    assert.deepEqual(decideNext(snapshot({
+      reviews, fixRounds: [1, 2, 3, 4], gateChoices,
+    })), {
+      type: "dispatch", stage: "implement", attempt: 1, findingsRound: 5,
+      route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    });
+  }
+});
+
+test("tradeoff=yes 但取舍块非法 → 降级 Gate 不贴原文且没有 fix 选项", () => {
+  const action = decideNext(snapshot({
+    reviews: [reviewed(5, ["[重要] 安装步骤会配错 key（修复：小）"], true, "https://example.test/c/9")],
+    fixRounds: [1, 2, 3, 4],
+  }));
+  assert.deepEqual(action, {
+    type: "open_gate", kind: "review", round: 5,
+    question: [
+      "flow-7 等你做一个决定",
+      "审查第 5 轮说需要你取舍，但没写清是什么问题，详见：https://example.test/c/9",
+      "这一轮还有 1 条问题：",
+      "1. [重要] 安装步骤会配错 key（修复：小）",
+    ].join("\n"),
+    options: [
+      { id: "rereview", label: "重新审查一轮" },
+      { id: "pr", label: "开 PR（还有 1 条没修）" },
+      { id: "stop", label: "停止" },
+    ],
+  });
+  assert.doesNotMatch(action.question, /两个做法|最新一轮 findings|系统建议/);
+});
+
+test("降级 Gate 选 rereview → 派第 R+1 轮审查并带格式提醒", () => {
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [reviewed(5, ["[重要] 安装步骤会配错 key（修复：小）"], true, "https://example.test/c/9")],
+    fixRounds: [1, 2, 3, 4], gateChoices: [{ round: 5, choice: "rereview" }],
+  })), {
+    type: "dispatch", stage: "review", attempt: 1, round: 6,
+    route: { agent: "claude", model: "opus", effort: "high" },
+    reminder: "上一轮标了需要取舍，但取舍块缺失或格式不对，这次必须按格式写",
+  });
 });
 
 test("pr 选项文案：findings=0、全次要、其他情况三种显示", () => {
@@ -313,16 +451,23 @@ test("选 pr 后的回写评论和回执用 openPrLabel 文案", () => {
   assert.equal(fix.say, "用户选择：再修一轮");
 });
 
-test("系统建议：tradeoff=yes 提示需要取舍", () => {
+test("选 tK 后的回写评论符合共享约定", () => {
+  const plan = resolveGatePlan(snapshot({
+    reviews: [tradeoffReview(3, [])],
+    fixRounds: [1, 2],
+    pendingGate: { id: "gate_9" },
+  }), "t1");
+  assert.equal(plan.comment, [
+    "<!-- flow:gate round=3 choice=t1 -->",
+    "第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。；你选了：补自动复测（改代码）——把复测自动化；代价是安装流程要多一个脚本。",
+  ].join("\n"));
+});
+
+test("系统建议：tradeoff=yes 时不再出现系统建议行", () => {
   const action = decideNext(snapshot({ reviews: [
     reviewed(1, ["[次要] 两个做法各有取舍（修复：小）"], true),
   ] }));
-  assert.equal(action.question, [
-    "已自动修复 0 轮，审查第 1 轮后仍有 1 条 findings",
-    "1. [次要] 两个做法各有取舍（修复：小）",
-    "系统建议：需要你取舍，详见评论",
-    "详情：https://example.test/c/8",
-  ].join("\n"));
+  assert.doesNotMatch(action.question, /系统建议/);
 });
 
 test("系统建议：修复规模大 → 停止", () => {
@@ -405,12 +550,16 @@ test("flowTasks 解析 round/findings 尾段，gate 任务被丢弃", () => {
 test("审查标记与 Gate 决定标记都能解析（gate-open 旧标记被忽略）并保留评论 URL", () => {
   assert.deepEqual(parseReviewMarkers([
     { body: "<!-- flow:review round=2 findings=1 tradeoff=no -->\n- x", url: "https://example.test/c/8" },
-  ]), [{ round: 2, findings: 1, tradeoff: false, url: "https://example.test/c/8", details: "- x" }]);
+  ]), [{ round: 2, findings: 1, tradeoff: false, url: "https://example.test/c/8", details: "- x", tradeoffBlock: null }]);
   assert.deepEqual(parseGateMarkers([
     { body: "<!-- flow:gate-open round=2 -->", url: "https://example.test/c/9" },
     { body: "<!-- flow:gate round=2 choice=fix -->\n用户选择：再修一轮", url: "https://example.test/c/10" },
+    { body: "<!-- flow:gate round=3 choice=t2 -->\n第 3 轮取舍：...", url: "https://example.test/c/11" },
+    { body: "<!-- flow:gate round=4 choice=rereview -->\n用户选择：重新审查一轮", url: "https://example.test/c/12" },
   ]), [
     { round: 2, choice: "fix", url: "https://example.test/c/10" },
+    { round: 3, choice: "t2", url: "https://example.test/c/11" },
+    { round: 4, choice: "rereview", url: "https://example.test/c/12" },
   ]);
 });
 
@@ -426,6 +575,7 @@ test("parseReviewMarkers 解析标记行后连续的摘要行", () => {
   }]), [{
     round: 3, findings: 1, tradeoff: false, url: "https://example.test/c/12",
     details: "- [重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）\n\n自由格式的审查正文。",
+    tradeoffBlock: null,
     summaries: [{ text: "[重要][回归] 外层过时判断没对齐人工票通知，Flow 卡死（修复：小）", severity: "重要", source: "回归", size: "小" }],
   }]);
 });
@@ -436,8 +586,8 @@ test("摘要行条数与 findings 不符、或不是紧跟标记行 → 按旧�
     "<!-- flow:review round=3 findings=1 tradeoff=no -->\n审查正文\n- [次要] 中间隔了正文（修复：小）",
   ];
   assert.deepEqual(parseReviewMarkers(bodies.map((body) => ({ body }))), [
-    { round: 2, findings: 2, tradeoff: false, url: null, details: "- [次要] 只写了 1 条（修复：小）" },
-    { round: 3, findings: 1, tradeoff: false, url: null, details: "审查正文\n- [次要] 中间隔了正文（修复：小）" },
+    { round: 2, findings: 2, tradeoff: false, url: null, details: "- [次要] 只写了 1 条（修复：小）", tradeoffBlock: null },
+    { round: 3, findings: 1, tradeoff: false, url: null, details: "审查正文\n- [次要] 中间隔了正文（修复：小）", tradeoffBlock: null },
   ]);
 });
 

@@ -75,6 +75,54 @@ test("ticketsFromGraphql：子 issue 转为票快照，ready-for-human 是人工
   ]);
 });
 
+test("ticketsFromGraphql：取舍人工票按正文首行标记识别轮次，标记必须精确", () => {
+  const node = (body, overrides = {}) => ({
+    number: 60,
+    state: "OPEN",
+    title: "flow-7 第 3 轮取舍：人工复测",
+    body,
+    labels: { nodes: [{ name: "ready-for-human" }] },
+    blockedBy: { nodes: [] },
+    ...overrides,
+  });
+  assert.deepEqual(ticketsFromGraphql({
+    data: { repository: { issue: { subIssues: { nodes: [
+      node("<!-- flow:tradeoff-ticket round=3 -->\n背景：安装文档待复测。\n"),
+      node("正文第一行不是标记\n<!-- flow:tradeoff-ticket round=3 -->", { number: 61 }),
+      node("<!-- Flow:tradeoff-ticket round=3 -->", { number: 62 }),
+      node("<!-- flow:tradeoff-ticket  round=3 -->", { number: 63 }),
+    ] } } } },
+  }), [
+    { number: 60, state: "open", title: "flow-7 第 3 轮取舍：人工复测", skipped: false, human: true, blockedBy: [], tradeoffRound: 3 },
+    { number: 61, state: "open", title: "flow-7 第 3 轮取舍：人工复测", skipped: false, human: true, blockedBy: [] },
+    { number: 62, state: "open", title: "flow-7 第 3 轮取舍：人工复测", skipped: false, human: true, blockedBy: [] },
+    { number: 63, state: "open", title: "flow-7 第 3 轮取舍：人工复测", skipped: false, human: true, blockedBy: [] },
+  ]);
+});
+
+test("ticketsFromGraphql：网页编辑后带 CRLF 的人工票仍能识别轮次", () => {
+  assert.deepEqual(ticketsFromGraphql({
+    data: { repository: { issue: { subIssues: { nodes: [{
+      number: 60,
+      state: "OPEN",
+      title: "flow-7 第 3 轮取舍：人工复测",
+      body: "<!-- flow:tradeoff-ticket round=3 -->\r\n背景：安装文档待复测。",
+      labels: { nodes: [{ name: "ready-for-human" }] },
+      blockedBy: { nodes: [] },
+    }] } } } },
+  }), [
+    {
+      number: 60,
+      state: "open",
+      title: "flow-7 第 3 轮取舍：人工复测",
+      skipped: false,
+      human: true,
+      blockedBy: [],
+      tradeoffRound: 3,
+    },
+  ]);
+});
+
 test("design：没绑定 Run 时先 bind_run", () => {
   assert.deepEqual(decideNext(snapshot({ run: null })), { type: "bind_run" });
 });

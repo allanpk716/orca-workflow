@@ -13,6 +13,14 @@ instructions:
 Input: the body and comments of {{ISSUE_URL}}. Fix only the findings under the
 `<!-- flow:review round={{FINDINGS_ROUND}} ... -->` comment, and add tests.
 
+Decisions already made in this Flow:
+{{DECISIONS}}
+
+If the decision for review-fix round {{FINDINGS_ROUND}} is 【改代码】, make that
+change in the same commit. Other decision types need no extra code change. If
+there are no findings but the decision is 【改代码】, still make that change and
+use the required review-fix commit subject.
+
 If you need information you cannot obtain yourself, ask the Coordinator with
 orchestration `ask`, then end your turn and wait for the answer. Do not guess.
 

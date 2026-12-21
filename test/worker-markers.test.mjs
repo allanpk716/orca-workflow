@@ -30,6 +30,19 @@ function renderStage(name, action) {
   );
 }
 
+function renderStageWithComments(name, action, comments) {
+  const issue = { url: "https://example.test/issues/52", comments };
+  return renderDispatchSpec(
+    readFileSync(new URL(`../skills/flow/stages/${name}`, import.meta.url), "utf8"),
+    dispatchTemplateValues(52, issue, action, {
+      repo: "git@example.test:fixture/flow.git",
+      worktree: "/worktrees/flow-52",
+      skipped: "无",
+      baseBranch: "main",
+    }),
+  );
+}
+
 function commitSubject(rendered) {
   const lines = rendered.split("\n");
   const index = lines.findIndex((line) => line === "Commit message first line, copy exactly:");
@@ -67,8 +80,169 @@ test("review.md 的标记渲染后能被 parseReviewMarkers 识别", () => {
   const marker = markerLine.slice(1, -1).replaceAll("<K>", "3").replaceAll("<yes|no>", "yes");
   assert.equal(marker, "<!-- flow:review round=2 findings=3 tradeoff=yes -->");
   assert.deepEqual(parseReviewMarkers([{ body: marker }]), [
-    { round: 2, findings: 3, tradeoff: true, url: null, details: "" },
+    { round: 2, findings: 3, tradeoff: true, url: null, details: "", tradeoffBlock: null },
   ]);
+});
+
+test("review.md 的取舍块示例渲染后能被 parseReviewMarkers 识别", () => {
+  const rendered = renderStage("review.md", { stage: "review", round: 2 });
+  const start = rendered.indexOf("<!-- flow:tradeoff -->");
+  const end = rendered.indexOf("<!-- /flow:tradeoff -->");
+  assert.ok(start >= 0 && end > start, "review tradeoff example is missing");
+  const close = "<!-- /flow:tradeoff -->";
+  const block = rendered.slice(start, end + close.length);
+  const body = `<!-- flow:review round=2 findings=0 tradeoff=yes -->\n${block}`;
+  assert.deepEqual(parseReviewMarkers([{ body }]), [{
+    round: 2,
+    findings: 0,
+    tradeoff: true,
+    url: null,
+    details: block,
+    tradeoffBlock: {
+      background: "安装文档改过后，还没在干净机器上照新文档走过一遍。",
+      options: [
+        { index: 1, kind: "改代码", name: "补自动复测", text: "把复测自动化；代价是安装流程要多一个脚本。" },
+        { index: 2, kind: "不改", name: "先直接合并", text: "合并更快；风险是新用户可能配错 API key。" },
+      ],
+      lean: { index: 1, reason: "复测能挡住新用户一定会遇到的问题。" },
+    },
+  }]);
+});
+
+test("review 和 review-fix 模板把取舍选择渲染进 DECISIONS", () => {
+  const reviewBody = [
+    "<!-- flow:review round=3 findings=0 tradeoff=yes -->",
+    "<!-- flow:tradeoff -->",
+    "背景：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+    "1. 【改代码】补自动复测：把复测自动化；代价是安装流程要多一个脚本。",
+    "2. 【不改】先直接合并：合并更快；风险是新用户可能配错 API key。",
+    "倾向：1，复测能挡住新用户一定会遇到的问题。",
+    "<!-- /flow:tradeoff -->",
+  ].join("\n");
+  const decision = "- 第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。" +
+    "；用户选了：【改代码】补自动复测：把复测自动化；代价是安装流程要多一个脚本。";
+  const comments = [
+    { body: reviewBody },
+    { body: "<!-- flow:gate round=3 choice=t1 -->\n第 3 轮取舍：..." },
+  ];
+  const review = renderStageWithComments("review.md", { stage: "review", round: 4 }, comments);
+  const reviewFix = renderStageWithComments(
+    "review-fix.md",
+    { stage: "implement", findingsRound: 3 },
+    comments,
+  );
+  assert.ok(review.includes(`Decisions already made in this Flow:\n${decision}`));
+  assert.ok(reviewFix.includes(`Decisions already made in this Flow:\n${decision}`));
+  assert.match(reviewFix, /If the decision for review-fix round 3 is 【改代码】/);
+  assert.equal(review.includes("{{DECISIONS}}"), false);
+  assert.equal(reviewFix.includes("{{DECISIONS}}"), false);
+});
+
+test("取舍人工票链接也渲染进 DECISIONS", () => {
+  const reviewBody = [
+    "<!-- flow:review round=3 findings=0 tradeoff=yes -->",
+    "<!-- flow:tradeoff -->",
+    "背景：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+    "1. 【人工】人工复测：在新机器上照文档走一遍；要人操作。",
+    "2. 【不改】先直接合并：合并更快；风险是 API key 配错。",
+    "倾向：1，复测能挡住新用户一定会遇到的问题。",
+    "<!-- /flow:tradeoff -->",
+  ].join("\n");
+  const gateBody = [
+    "<!-- flow:gate round=3 choice=t1 -->",
+    "第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。；" +
+      "你选了：人工复测（人工）——在新机器上照文档走一遍；要人操作。",
+    "人工票：https://example.test/issues/60",
+  ].join("\n");
+  const comments = [{ body: reviewBody }, { body: gateBody }];
+  const review = renderStageWithComments("review.md", { stage: "review", round: 4 }, comments);
+  const reviewFix = renderStageWithComments(
+    "review-fix.md",
+    { stage: "implement", findingsRound: 3 },
+    comments,
+  );
+  const expected = "用户选了：【人工】人工复测：在新机器上照文档走一遍；要人操作。" +
+    "；人工票：https://example.test/issues/60";
+  assert.ok(review.includes(expected));
+  assert.ok(reviewFix.includes(expected));
+});
+
+test("没有取舍选择时 DECISIONS 渲染为无", () => {
+  assert.match(renderStage("review.md", { stage: "review", round: 1 }), /Decisions already made in this Flow:\n无/);
+  assert.match(renderStage("review-fix.md", { stage: "implement", findingsRound: 1 }), /Decisions already made in this Flow:\n无/);
+});
+
+test("parseReviewMarkers 宽容解析合法取舍块", () => {
+  const body = [
+    "<!-- FLOW : REVIEW round=1 findings=2 tradeoff=YES -->",
+    "- [次要] 两个做法各有取舍（修复：小）",
+    "先写正文。",
+    "<!--  flow : tradeoff  -->",
+    "背景 ：安装文档还没在新机器复测。",
+    "1、 【改代码】 补自动复测 ：把复测自动化；代价是安装流程要多一个脚本。",
+    "2． 【不改】 先直接合并 ：合并更快；风险是新用户可能配错 API key。",
+    "倾向 ： 1 ，理由是复测能挡住新用户的问题。",
+    "<!--  / flow : tradeoff  -->",
+    "后面还可以有正文。",
+  ].join("\n");
+  const [marker] = parseReviewMarkers([{ body, url: "https://example.test/c/1" }]);
+  assert.equal(marker.tradeoffBlock.background, "安装文档还没在新机器复测。");
+  assert.deepEqual(marker.tradeoffBlock.options, [
+    { index: 1, kind: "改代码", name: "补自动复测", text: "把复测自动化；代价是安装流程要多一个脚本。" },
+    { index: 2, kind: "不改", name: "先直接合并", text: "合并更快；风险是新用户可能配错 API key。" },
+  ]);
+  assert.deepEqual(marker.tradeoffBlock.lean, { index: 1, reason: "理由是复测能挡住新用户的问题。" });
+});
+
+test("parseReviewMarkers 宽容解析倾向行的自然写法", () => {
+  for (const leanLine of [
+    "倾向：选 1，理由是复测能挡住新用户的问题。",
+    "倾向：1。理由是复测能挡住新用户的问题。",
+    "倾向：选 1；理由是复测能挡住新用户的问题。",
+    "倾向：1；理由是复测能挡住新用户的问题。",
+  ]) {
+    const body = [
+      "<!-- flow:review round=1 findings=0 tradeoff=yes -->",
+      "<!-- flow:tradeoff -->",
+      "背景：安装文档还没在新机器复测。",
+      "1. 【改代码】补自动复测：把复测自动化。",
+      "2. 【不改】先直接合并：合并更快。",
+      leanLine,
+      "<!-- /flow:tradeoff -->",
+    ].join("\n");
+    const [marker] = parseReviewMarkers([{ body }]);
+    assert.deepEqual(
+      marker.tradeoffBlock.lean,
+      { index: 1, reason: "理由是复测能挡住新用户的问题。" },
+      leanLine,
+    );
+  }
+});
+
+test("parseReviewMarkers 遇到非法取舍块或 tradeoff=no 时返回 null", () => {
+  const legal = [
+    "<!-- flow:tradeoff -->",
+    "背景：安装文档还没复测。",
+    "1. 【改代码】补自动复测：把复测自动化。",
+    "2. 【不改】先直接合并：合并更快。",
+    "倾向：1，复测能挡住问题。",
+    "<!-- /flow:tradeoff -->",
+  ].join("\n");
+  const invalid = [
+    "no-background:1. 【改代码】补自动复测：把复测自动化。2. 【不改】先直接合并：合并更快。倾向：1，理由。",
+    "number-skip:背景：复测。1. 【改代码】补自动复测：自动化。3. 【不改】直接合并：更快。倾向：1，理由。",
+    "one-option:背景：复测。1. 【改代码】补自动复测：自动化。倾向：1，理由。",
+    "bad-kind:背景：复测。1. 【修改】补自动复测：自动化。2. 【不改】直接合并：更快。倾向：1，理由。",
+    "bad-lean:背景：复测。1. 【改代码】补自动复测：自动化。2. 【不改】直接合并：更快。倾向：3，理由。",
+    "missing-lean:背景：复测。1. 【改代码】补自动复测：自动化。2. 【不改】直接合并：更快。",
+    "missing-close:背景：复测。1. 【改代码】补自动复测：自动化。2. 【不改】直接合并：更快。倾向：1，理由。",
+  ].map((caseName) => {
+    const [name, text] = caseName.split(":", 2);
+    return { name, body: `<!-- flow:review round=${name.length} findings=0 tradeoff=yes -->\n${text}` };
+  });
+  for (const { body } of invalid) assert.equal(parseReviewMarkers([{ body }])[0].tradeoffBlock, null);
+  const no = `<!-- flow:review round=8 findings=0 tradeoff=no -->\n${legal}`;
+  assert.equal(parseReviewMarkers([{ body: no }])[0].tradeoffBlock, null);
 });
 
 test("implement.md 的提交首行渲染后能被提交解析器识别", () => {
@@ -113,7 +287,7 @@ test("Worker 标记的大小写和空白偏差可识别", () => {
   assert.equal(flowFromIssue(52, { body: "诊断\n<!--flow:Diagnosis-->" }).diagnosis, true);
   assert.equal(designState([{ body: "  <!-- flow : design-done -->  " }]).designDone, true);
   assert.deepEqual(parseReviewMarkers([{ body: "<!--FLOW:REVIEW round = 2 findings = 3 tradeoff = yes-->" }]), [
-    { round: 2, findings: 3, tradeoff: true, url: null, details: "" },
+    { round: 2, findings: 3, tradeoff: true, url: null, details: "", tradeoffBlock: null },
   ]);
   const parsed = parseWorkerCommits(logFor("Review-Fix  round = 1 #52：fix parsing"), 52);
   assert.deepEqual(parsed.commitRefs, [52]);

@@ -53,7 +53,8 @@ On a fresh machine (especially Windows), start with the read-only environment
 doctor: it probes Node, git identity, `gh` auth, the Orca CLI, the skill
 installs (symlink or copy), the Route table, codex model-catalog coverage, and
 the UPSTREAM pin, and prints a per-item fix for everything missing. It changes
-nothing and exits non-zero when something must be fixed:
+nothing. Each check reports `ok`, `warn`, or `skip` (safe to continue, exit 0)
+or `fail` (must be fixed first, exit 1):
 
 ```sh
 node skills/flow/doctor.mjs          # add --json for machine-readable output

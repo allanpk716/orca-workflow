@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { verifyLayers, verifyTestPaths } from "../skills/flow/flowctl.mjs";
+import { verifyLayers, verifyRunnerPrompt, verifyTestPaths } from "../skills/flow/flowctl.mjs";
 
 const NONE = { l0: false, contract: false, tryStages: [], smoke: false };
 
@@ -13,6 +13,26 @@ test("verifyTestPaths：L0 和契约都使用 Node 22 起可用的文件 glob", 
   assert.deepEqual(verifyTestPaths({ ...NONE, l0: true }), ["test/*.test.mjs"]);
   assert.deepEqual(verifyTestPaths({ ...NONE, contract: true }), ["contract/*.test.mjs"]);
   assert.deepEqual(verifyTestPaths(NONE), []);
+});
+
+test("verifyRunnerPrompt：同一个 runner 按给定顺序串行运行多条命令", () => {
+  const prompt = verifyRunnerPrompt("/repo/root", ["npm run try -- design", "npm run smoke"]);
+  assert.ok(prompt.includes("/repo/root"));
+  const first = prompt.indexOf("1. `npm run try -- design`");
+  const second = prompt.indexOf("2. `npm run smoke`");
+  assert.ok(first !== -1);
+  assert.ok(second !== -1);
+  assert.ok(first < second);
+  assert.ok(prompt.includes("一条跑完再开始下一条，不要并行"));
+  assert.ok(prompt.includes("不要另开终端或 Worker 并行跑"));
+  assert.ok(prompt.includes("某条失败也继续跑后面的"));
+  assert.ok(prompt.includes("失败的附上输出末尾"));
+});
+
+test("verifyRunnerPrompt：单条命令也生成编号和串行要求", () => {
+  const prompt = verifyRunnerPrompt("/repo/root", ["npm run smoke"]);
+  assert.ok(prompt.includes("1. `npm run smoke`"));
+  assert.ok(prompt.includes("不要并行"));
 });
 
 test("verifyLayers：flowctl、安装脚本和 test/** 选 L0", () => {

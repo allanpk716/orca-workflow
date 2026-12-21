@@ -264,7 +264,8 @@ export function githubTracker({ gh }) {
 
     async setLabels(number, { add = [], remove = [] } = {}) {
       const labels = Array.isArray(add) ? add : [add];
-      const args = ["issue", "edit", String(number), "--add-label", ...labels];
+      const args = ["issue", "edit", String(number)];
+      if (labels.length > 0) args.push("--add-label", labels.join(","));
       if (remove.length > 0) args.push("--remove-label", remove.join(","));
       await gh(args);
     },

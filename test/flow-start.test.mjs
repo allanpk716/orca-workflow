@@ -109,3 +109,54 @@ test("adoptPlan：已有 Flow 状态标签 → refuse", () => {
 test("adoptPlan：非法 kind → refuse", () => {
   assert.equal(adoptPlan({ issue: issue(["bug"]), kind: "chore" }).refuse, "--kind 只能是 feature 或 fix");
 });
+
+test("GitHub adopt labels one issue with comma-separated labels", async () => {
+  const ghCalls = [];
+  const launches = [];
+  const existingIssue = {
+    ...issue(["bug"]),
+    body: "正文",
+    comments: [],
+  };
+  const gh = async (args) => {
+    ghCalls.push(args);
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(existingIssue);
+    return "";
+  };
+  const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/example/repo.git\n";
+    if (args[0] === "symbolic-ref") return "refs/remotes/origin/HEAD\n";
+    if (args[0] === "worktree" && args[1] === "list")
+      return "worktree /worktrees/flow-12\nbranch refs/heads/flow-12\n";
+    return "";
+  };
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await runStart("adopt", ["12"], {
+      trackerSetting: { kind: "github", scope: "local" },
+      git,
+      gh,
+      orca: async (command, args) =>
+        command === "worktree" && args[0] === "create" ? { worktree: "/worktrees/flow-12" } : {},
+      launch: async (...args) => launches.push(args),
+      preflight: async () => ({ routes: { routes: {} }, root: "/repo", text: "Routes\n" }),
+    });
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+  }
+
+  assert.deepEqual(
+    ghCalls.filter((args) => args[0] === "issue" && args[1] === "edit"),
+    [["issue", "edit", "12", "--add-label", "flow:fix,flow:active,stage:diagnose"]],
+  );
+  assert.deepEqual(launches, [[12, "https://example.test/issues/12", "/worktrees/flow-12", { routes: {} }]]);
+  assert.equal(lines.includes("Issue: https://example.test/issues/12"), true);
+});

@@ -2247,6 +2247,10 @@ async function fastForwardBaseBranch(git, root, baseBranch) {
       () => true,
       () => false,
     );
+  if (!(await localBranchExists(localRef, git, { cwd: root }))) {
+    await git(["branch", baseBranch, remote], { cwd: root });
+    return;
+  }
   if (!(await isAncestor(localRef, remoteRef))) {
     if (await isAncestor(remoteRef, localRef)) return;
     throw new Error(refusal);
@@ -2706,9 +2710,18 @@ async function mergeLocalFlow(flow, tracker, { orca, git }) {
     await git(["merge", "--squash", `flow-${flow.id}`], { cwd: root });
     const staged = (await git(["diff", "--cached", "--name-only"], { cwd: root })).trim();
     if (staged !== "") {
-      await git(["commit", "--message", localMergeMessage(flow, await fetchFlowTickets(flow.id, tracker))], {
-        cwd: root,
-      });
+      try {
+        await git(["commit", "--message", localMergeMessage(flow, await fetchFlowTickets(flow.id, tracker))], {
+          cwd: root,
+        });
+      } catch (error) {
+        await git(["reset", "--merge"], { cwd: root });
+        if (originalBranch !== "" && originalBranch !== baseBranch)
+          await git(["switch", originalBranch], { cwd: root });
+        throw new Error(
+          `提交被拒绝：${String(error.message).split("\n")[0]}；处理后重跑 /flow merge ${flow.id}`,
+        );
+      }
     }
     if (originalBranch !== "" && originalBranch !== baseBranch)
       await git(["switch", originalBranch], { cwd: root });
@@ -2770,7 +2783,9 @@ async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit,
       } else {
         info.pr = tracker.supportsPullRequests
           ? await tracker.findPullRequest(`flow-${flow.id}`)
-          : await localPullRequest(flow, tracker, git);
+          : flow.status === "ready"
+            ? await localPullRequest(flow, tracker, git)
+            : null;
         if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
           info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, tracker, git });
       }

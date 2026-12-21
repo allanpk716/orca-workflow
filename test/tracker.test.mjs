@@ -94,9 +94,11 @@ test("githubTracker.setLabels：沿用 gh issue edit 的参数形状", async () 
   const tracker = createTracker("github", { gh });
   await tracker.setLabels(7, { add: "flow:stopped", remove: ["flow:active"] });
   await tracker.setLabels(7, { add: ["flow:done", "flow:merged"], remove: [] });
+  await tracker.setLabels(7, { add: [], remove: ["flow:active"] });
   assert.deepEqual(calls, [
     ["issue", "edit", "7", "--add-label", "flow:stopped", "--remove-label", "flow:active"],
-    ["issue", "edit", "7", "--add-label", "flow:done", "flow:merged"],
+    ["issue", "edit", "7", "--add-label", "flow:done,flow:merged"],
+    ["issue", "edit", "7", "--remove-label", "flow:active"],
   ]);
 });
 

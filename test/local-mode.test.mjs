@@ -20,6 +20,7 @@ import {
   renderDispatchSpec,
   resumeFlow,
   runStart,
+  statusFlows,
 } from "../skills/flow/flowctl.mjs";
 
 const exec = promisify(execFile);
@@ -364,6 +365,28 @@ test("local start with an origin fast-forwards the local base and branches from 
   }
 });
 
+test("local start creates a missing local base branch from origin", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await git(["switch", "-c", "dev"], root);
+    await git(["branch", "-D", "main"], root);
+    const { calls, gitCalls } = await captureStart(root);
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const base = create.args[create.args.indexOf("--base-branch") + 1];
+
+    assert.equal(base, "main");
+    assert.equal(gitCalls.includes("branch main origin/main"), true);
+    assert.equal(
+      (await git(["rev-parse", "main"], root)).trim(),
+      (await git(["rev-parse", "origin/main"], root)).trim(),
+    );
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
 test("local start refuses when the local base cannot fast-forward to origin", async () => {
   const root = await originRepository();
   try {
@@ -658,6 +681,40 @@ test("local status recovers when cleanup already deleted the branch", async () =
   }
 });
 
+test("local status reports a stopped Flow after its branch was deleted", async () => {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitCalls = [];
+  try {
+    await tracker.createIssue({
+      title: "本地模式",
+      body: "<!-- flow:base-branch=main -->",
+      labels: ["flow:fix", "flow:stopped", "stage:implement"],
+    });
+    const issue = await tracker.getIssue(1);
+
+    const lines = await statusFlows([issue], {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        if (args[0] === "merge-tree")
+          throw new Error("merge-tree: flow-1 - not something we can merge");
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+
+    assert.deepEqual(lines, ["#1  fix  本地模式  stage:implement  票 -  已停止 → /flow resume 1"]);
+    assert.equal(gitCalls.some((call) => call.startsWith("merge-tree")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("local merge refuses when the main checkout is not clean", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
@@ -703,6 +760,47 @@ test("local merge switches the main checkout back to its original branch", async
     assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
     assert.equal(issue.state, "CLOSED");
     assert.equal(lines.includes("已合并到本地 main"), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge restores the checkout when the commit is rejected", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(
+      path.join(root, ".git/hooks/pre-commit"),
+      "#!/bin/sh\necho 'hook rejected' >&2\nexit 1\n",
+    );
+    await fs.chmod(path.join(root, ".git/hooks/pre-commit"), 0o755);
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      try {
+        return await git(args, options.cwd ?? root);
+      } catch (error) {
+        throw new Error([error.stderr, error.stdout].filter(Boolean).join("\n").trim() || error.message);
+      }
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+    assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8").catch(() => "missing"), "missing");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

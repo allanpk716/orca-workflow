@@ -49,6 +49,16 @@ away and rerun.
 
 ### 3. Verify
 
+On a fresh machine (especially Windows), start with the read-only environment
+doctor: it probes Node, git identity, `gh` auth, the Orca CLI, the skill
+installs (symlink or copy), the Route table, codex model-catalog coverage, and
+the UPSTREAM pin, and prints a per-item fix for everything missing. It changes
+nothing and exits non-zero when something must be fixed:
+
+```sh
+node skills/flow/doctor.mjs          # add --json for machine-readable output
+```
+
 ```sh
 node skills/flow/flowctl.mjs version
 node skills/flow/flowctl.mjs routes show

@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+// doctor.mjs — orca-workflow 安装/配置体检（只读、零副作用）。
+// 用法: node skills/flow/doctor.mjs [--json]
+// 定位: install.sh / preflight 之前的环境自检，告诉一台新机器（尤其 Windows）还缺什么。
+// 刻意独立成文件: 不改 flowctl.mjs，也不计入 test/budget.mjs 的 CODE_FILES（见 docs/adr/0012）。
+
+import fs from "node:fs/promises";
+import { lstatSync, existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { MATTPCCOCK_SKILLS, parseRoutes } from "./flowctl.mjs";
+
+const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SKILL_DIR, "../..");
+
+// ---- 纯判断函数（test/doctor.test.mjs 覆盖；I/O 只在下面 collect 段出现） ----
+
+export const ok = (id, summary, extra = {}) => ({ id, status: "ok", summary, ...extra });
+export const warn = (id, summary, fix) => ({ id, status: "warn", summary, fix });
+export const fail = (id, summary, fix) => ({ id, status: "fail", summary, fix });
+export const skip = (id, summary) => ({ id, status: "skip", summary });
+
+export function parseVersionTag(text) {
+  const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(String(text).trim());
+  if (match === null) return null;
+  return { major: Number(match[1]), minor: Number(match[2] ?? 0), patch: Number(match[3] ?? 0) };
+}
+
+export function judgeNodeVersion(text, minMajor = 22) {
+  const parsed = parseVersionTag(text);
+  if (parsed === null) return fail("node", `无法解析 Node 版本 "${text}"`, "重装 Node.js 22 或更高");
+  return parsed.major >= minMajor
+    ? ok("node", `${text}（要求 >= v${minMajor}）`)
+    : fail("node", `${text} 低于 v${minMajor}`, `安装 Node.js ${minMajor} 或更高`);
+}
+
+export function judgePlatform(platform, release = "") {
+  if (platform === "win32")
+    return warn(
+      "platform",
+      "原生 Windows 环境",
+      "官方支持路线是 WSL2（README “Windows (WSL2)”）；原生复制安装可用，但 flowctl preflight 会因非软链而失败",
+    );
+  return ok("platform", `${platform} ${release}`.trim());
+}
+
+export function judgeHomeEnv(platform, hasHome) {
+  if (platform !== "win32" || hasHome) return null;
+  return warn(
+    "home-env",
+    "Windows 下未设置 HOME 环境变量",
+    "PowerShell 里先 $env:HOME=\"$env:USERPROFILE\"，否则 flowctl 找不到 Route 表；git-bash 里 HOME 默认存在",
+  );
+}
+
+// kind: "symlink" | "copy" | "missing"；copy 时 matchesRepo 表示技能目录里的 flowctl.mjs 与本仓库一致。
+export function judgeFlowSkill(kind, matchesRepo = false) {
+  if (kind === "symlink") return ok("skill-flow", "软链安装（官方 install.sh 路线）");
+  if (kind === "missing") return fail("skill-flow", "flow 技能未安装", "在 orca-workflow 仓库根目录运行 ./install.sh");
+  return warn(
+    "skill-flow",
+    matchesRepo ? "复制安装，内容与本仓库一致" : "复制安装，flowctl.mjs 与本仓库不一致（版本漂移）",
+    matchesRepo
+      ? "复制安装可用但 preflight 的软链断言会失败；每次升级需从仓库重新复制 skills/flow"
+      : "从 orca-workflow 仓库重新复制 skills/flow 到技能目录（robocopy /MIR）",
+  );
+}
+
+export function judgeRoutes({ error, routes } = {}) {
+  if (error !== undefined)
+    return fail("routes", `Route 表不可用：${error}`, "在 orca-workflow 仓库根目录运行 ./install.sh 重建默认表，或修复后重试");
+  const lines = Object.entries(routes.routes).map(([key, route]) => `${key}=${route.agent}/${route.model}`);
+  return ok("routes", lines.join("，"));
+}
+
+export function judgeCodexModels(routeModels, catalogIds, catalogError = null) {
+  const wanted = [...new Set(routeModels)];
+  if (catalogError !== null)
+    return skip("codex-models", `无法查询 codex 模型目录（${catalogError}），跳过核对`);
+  const missing = wanted.filter((model) => !catalogIds.includes(model));
+  if (missing.length > 0)
+    return fail(
+      "codex-models",
+      `Route 表用到的模型不在 codex 目录：${missing.join("、")}`,
+      "在 ~/.codex/models.json 补对应条目（参照已装机器），或 flowctl routes set 换成已有模型",
+    );
+  return ok("codex-models", `Route 用到的模型齐全：${wanted.join("、")}`);
+}
+
+export function doctorExitCode(results) {
+  return results.some((result) => result.status === "fail") ? 1 : 0;
+}
+
+const STATUS_LABEL = { ok: "[ok]  ", warn: "[warn]", fail: "[fail]", skip: "[skip]" };
+
+export function renderResults(results) {
+  const lines = results.map((result) => {
+    const head = `${STATUS_LABEL[result.status]} ${result.id}：${result.summary}`;
+    return result.fix === undefined ? head : `${head}\n         fix: ${result.fix}`;
+  });
+  const count = (status) => results.filter((result) => result.status === status).length;
+  const parts = ["ok", "warn", "fail", "skip"].filter((status) => count(status) > 0).map((s) => `${count(s)} ${s}`);
+  lines.push("", `checks: ${results.length}（${parts.join(" / ")}）`);
+  return lines.join("\n");
+}
+
+// ---- I/O 收集段 ----
+
+function homeDir() {
+  return process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+}
+
+function run(command, args, { timeout = 30_000, cwd } = {}) {
+  // 原生 Windows 的 .cmd 垫片（git/gh/orca 等）需要 shell；参数全部硬编码常量，拼接无注入面。
+  const onWindows = process.platform === "win32";
+  const result = onWindows
+    ? spawnSync([command, ...args].join(" "), { timeout, cwd, encoding: "utf8", windowsHide: true, shell: true })
+    : spawnSync(command, args, { timeout, cwd, encoding: "utf8", windowsHide: true });
+  if (result.error !== undefined) return null;
+  return { code: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+function routesPath() {
+  if (process.env.FLOW_ROUTES_FILE) return process.env.FLOW_ROUTES_FILE;
+  const configHome = process.env.XDG_CONFIG_HOME ?? path.join(homeDir(), ".config");
+  return path.join(configHome, "orca-workflow", "routes");
+}
+
+function skillEntryKind(entryPath) {
+  try {
+    const stat = lstatSync(entryPath);
+    return stat.isSymbolicLink() ? "symlink" : "copy";
+  } catch {
+    return "missing";
+  }
+}
+
+async function sameFlowctl(copyPath) {
+  const [ours, theirs] = await Promise.all([
+    fs.readFile(path.join(SKILL_DIR, "flowctl.mjs"), "utf8").catch(() => null),
+    fs.readFile(path.join(copyPath, "flowctl.mjs"), "utf8").catch(() => null),
+  ]);
+  return ours !== null && ours === theirs;
+}
+
+// mattpocock-skills 来源有两条路线（README）：~/.agents/mattpocock-skills checkout，
+// 或 Claude 插件注册表（条目自带 gitCommitSha，无需本地 git）。
+async function mattpocockHead() {
+  const checkout = path.join(homeDir(), ".agents", "mattpocock-skills");
+  if (existsSync(checkout)) return run("git", ["-C", checkout, "rev-parse", "HEAD"])?.stdout.trim() ?? null;
+  const registry = path.join(homeDir(), ".claude", "plugins", "installed_plugins.json");
+  const entry = JSON.parse(await fs.readFile(registry, "utf8").catch(() => "null"))
+    ?.plugins?.["mattpocock-skills@mattpocock"]?.[0];
+  if (typeof entry?.gitCommitSha === "string" && entry.gitCommitSha.length >= 7) return entry.gitCommitSha;
+  if (typeof entry?.installPath === "string")
+    return run("git", ["-C", path.resolve(entry.installPath), "rev-parse", "HEAD"])?.stdout.trim() ?? null;
+  return null;
+}
+
+async function collectResults() {
+  const results = [];
+  results.push(judgePlatform(process.platform, os.release()));
+  results.push(judgeNodeVersion(process.version));
+  const homeWarning = judgeHomeEnv(process.platform, Boolean(process.env.HOME || process.env.USERPROFILE));
+  if (homeWarning !== null) results.push(homeWarning);
+
+  const gitVersion = run("git", ["--version"]);
+  if (gitVersion === null || gitVersion.code !== 0)
+    results.push(fail("git", "git 不可用", "安装 git 并加入 PATH"));
+  else {
+    const name = run("git", ["config", "user.name"], { cwd: REPO_ROOT })?.stdout.trim() ?? "";
+    const email = run("git", ["config", "user.email"], { cwd: REPO_ROOT })?.stdout.trim() ?? "";
+    const missing = ["user.name", "user.email"].filter((key, index) => (index === 0 ? name : email) === "");
+    if (missing.length > 0)
+      results.push(fail("git", `git 身份未配置：缺 ${missing.join("、")}`, "git config --global user.name <名字>；user.email 同理"));
+    else results.push(ok("git", `身份 ${name} <${email}>`));
+  }
+
+  if (run("gh", ["--version"]) === null)
+    results.push(fail("gh", "gh CLI 不可用", "安装 GitHub CLI 后 gh auth login"));
+  else {
+    const auth = run("gh", ["auth", "status"]);
+    results.push(
+      auth !== null && auth.code === 0
+        ? ok("gh", "gh 已安装且已登录")
+        : fail("gh", "gh 已安装但未登录", "gh auth login，然后 gh auth setup-git"),
+    );
+  }
+
+  const orcaProbe = run("orca", ["agent", "installed", "--json"]);
+  let orcaOk = orcaProbe !== null && orcaProbe.code === 0;
+  if (orcaOk) results.push(ok("orca", "orca CLI 可用"));
+  else {
+    const wslHint = existsSync(path.join(homeDir(), ".orca", "cli", "bin", "orca"))
+      ? "检测到 ~/.orca/cli/bin/orca：export PATH=\"$HOME/.orca/cli/bin:$PATH\" 后重试"
+      : "安装 Orca 应用并启动（WSL 路线见 README “Windows (WSL2)”）";
+    results.push(warn("orca", "orca 不在 PATH 或未运行", wslHint));
+  }
+
+  const flowKind = (scope) => skillEntryKind(path.join(homeDir(), scope, "skills", "flow"));
+  const claudeKind = flowKind(".claude");
+  const agentsKind = flowKind(".agents");
+  results.push(judgeFlowSkill(claudeKind, claudeKind === "copy" ? await sameFlowctl(path.join(homeDir(), ".claude", "skills", "flow")) : false));
+  results.push(judgeFlowSkill(agentsKind, agentsKind === "copy" ? await sameFlowctl(path.join(homeDir(), ".agents", "skills", "flow")) : false));
+
+  const missingSkills = MATTPCCOCK_SKILLS.filter((name) => skillEntryKind(path.join(homeDir(), ".agents", "skills", name)) === "missing");
+  if (missingSkills.length > 0)
+    results.push(fail("mattpocock", `缺 mattpocock 技能：${missingSkills.join("、")}`, "在 orca-workflow 仓库根目录运行 ./install.sh"));
+  else results.push(ok("mattpocock", `${MATTPCCOCK_SKILLS.length} 个 mattpocock 技能都在位`));
+
+  let routes = null;
+  try {
+    const text = await fs.readFile(routesPath(), "utf8");
+    routes = parseRoutes(text);
+    results.push(judgeRoutes({ routes }));
+  } catch (error) {
+    results.push(judgeRoutes({ error: error.message }));
+  }
+
+  if (routes !== null && orcaOk) {
+    const codexModels = Object.values(routes.routes).filter((route) => route.agent === "codex").map((route) => route.model);
+    if (codexModels.length === 0) results.push(skip("codex-models", "Route 表没有 codex 条目，跳过核对"));
+    else {
+      const catalog = run("orca", ["agent", "models", "--agent", "codex", "--json"]);
+    let ids = null;
+    let catalogError = "orca agent models 失败";
+    if (catalog !== null && catalog.code === 0) {
+      try {
+        ids = JSON.parse(catalog.stdout).result.models.map((model) => model.id);
+        catalogError = null;
+      } catch (error) {
+        catalogError = `无法解析输出：${error.message}`;
+      }
+    }
+    results.push(judgeCodexModels(codexModels, ids ?? [], catalogError));
+    }
+  } else if (routes !== null) {
+    results.push(skip("codex-models", "orca 不可用，跳过模型目录核对"));
+  }
+
+  const upstream = (await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8").catch(() => "")).match(/gitCommitSha=(\w+)/)?.[1];
+  const head = await mattpocockHead();
+  if (upstream === undefined || head === null)
+    results.push(warn("upstream", "无法核对 mattpocock-skills 版本（UPSTREAM 或本地来源缺失）", "不影响使用；参照 README 安装 mattpocock 来源"));
+  else if (upstream !== head)
+    results.push(warn("upstream", `mattpocock-skills 在 ${head.slice(0, 7)}，UPSTREAM 固定 ${upstream.slice(0, 7)}`, "按 README 检出 UPSTREAM 中的 sha；不一致仅警告"));
+  else results.push(ok("upstream", `mattpocock-skills 与 UPSTREAM 一致（${head.slice(0, 7)}）`));
+
+  return results;
+}
+
+// ---- 入口 ----
+
+async function main() {
+  const asJson = process.argv.includes("--json");
+  const results = await collectResults();
+  console.log(asJson ? JSON.stringify({ results, exitCode: doctorExitCode(results) }, null, 2) : renderResults(results));
+  process.exitCode = doctorExitCode(results);
+}
+
+try {
+  if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) await main();
+} catch (error) {
+  console.error(`doctor: ${error.message}`);
+  process.exitCode = 1;
+}

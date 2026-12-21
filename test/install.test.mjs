@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -60,7 +61,7 @@ async function commandStubs(root, { authStatusFails = false, catalogFails = fals
 }
 
 async function environment() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-"));
   const home = path.join(root, "home");
   const config = path.join(root, "config");
   const external = path.join(root, "external");
@@ -77,7 +78,7 @@ async function environment() {
 }
 
 async function checkoutEnvironment() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-checkout-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-checkout-"));
   const home = path.join(root, "home");
   const config = path.join(root, "config");
   const external = path.join(root, "external");
@@ -566,7 +567,7 @@ test("uninstall removes only checkout-owned mattpocock links", async () => {
 });
 
 test("install names both fixes when neither source exists", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-install-missing-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-missing-"));
   const home = path.join(root, "home");
   const config = path.join(root, "config");
   try {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,7 +26,7 @@ function assertVersionOutput(run) {
 }
 
 async function repository() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-version-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-version-"));
   await fs.writeFile(path.join(root, "file.txt"), "initial\n");
   git(["init"], root);
   git(["config", "user.email", "test@example.com"], root);
@@ -87,7 +88,7 @@ test("versionLabel falls back to the short sha when no tag exists", async () => 
 });
 
 test("versionLabel returns unknown outside a git repository", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-version-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-version-"));
   try {
     assert.equal(await versionLabel(root), "orca-workflow unknown");
   } finally {
@@ -96,7 +97,7 @@ test("versionLabel returns unknown outside a git repository", async () => {
 });
 
 test("versionLabel ignores inherited git hook environment variables", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-version-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-version-"));
   const gitDir = git(["rev-parse", "--absolute-git-dir"], process.cwd());
   const commonDir = git(["rev-parse", "--git-common-dir"], process.cwd());
   const previous = process.env.GIT_DIR;
@@ -141,7 +142,7 @@ test("flowctl version ignores extra arguments", () => {
 });
 
 test("flowctl version uses the real repository behind a skill symlink", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-version-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-version-"));
   try {
     const link = path.join(root, "flow");
     await fs.symlink(path.dirname(flowctl), link, "dir");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { trackedMkdtempSync } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,7 +48,7 @@ function makeIo({
   let rebasePath = null;
   let headNameFile = null;
   if (rebase) {
-    rebasePath = mkdtempSync(join(tmpdir(), "flow-status-rebase-"));
+    rebasePath = trackedMkdtempSync(join(tmpdir(), "flow-status-rebase-"));
     headNameFile = join(rebasePath, "head-name");
     writeFileSync(headNameFile, "refs/heads/flow-7\n");
   }

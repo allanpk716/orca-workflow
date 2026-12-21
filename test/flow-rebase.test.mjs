@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { trackedMkdtempSync } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,7 +17,7 @@ const runShow = json("orca-run-show-flow.json");
 const terminals = json("orca-terminal-list-flow.json");
 
 test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "flow-rebase-")));
+  const root = realpathSync(trackedMkdtempSync(join(tmpdir(), "flow-rebase-")));
   const main = join(root, "main"), worktree = join(root, "flow-7");
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_EDITOR: "true" };
   const sh = (cwd, ...args) =>

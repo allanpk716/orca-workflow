@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { trackedMkdtempSync } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -250,7 +251,7 @@ function makeIo({
   let rebasePath = null;
   let headNameFile = null;
   if (rebase) {
-    rebasePath = mkdtempSync(join(tmpdir(), "flow-resume-rebase-"));
+    rebasePath = trackedMkdtempSync(join(tmpdir(), "flow-resume-rebase-"));
     headNameFile = join(rebasePath, "head-name");
     writeFileSync(headNameFile, "refs/heads/flow-7\n");
   }
@@ -330,7 +331,7 @@ test("resumeFlow：先停遗留 Worker，再改标签，最后启动 Coordinator
 });
 
 test("resumeFlow：preflight 未带文本时读取实际 Route table", async () => {
-  const root = mkdtempSync(join(tmpdir(), "flow-resume-routes-"));
+  const root = trackedMkdtempSync(join(tmpdir(), "flow-resume-routes-"));
   const file = join(root, "routes");
   writeFileSync(file, ROUTE_TABLE_TEXT, "utf8");
   const previous = process.env.FLOW_ROUTES_FILE;

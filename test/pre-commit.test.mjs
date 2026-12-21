@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -29,7 +30,7 @@ function runGit(args, cwd) {
 }
 
 async function makeRepository() {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "pre-commit-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "pre-commit-"));
   git(["init"], root);
   git(["config", "user.email", "test@example.com"], root);
   git(["config", "user.name", "Temporary User"], root);
@@ -45,7 +46,7 @@ async function makeRepository() {
 }
 
 async function writeCleanTest(root) {
-  const temporaryRepository = await fsp.mkdtemp(path.join(os.tmpdir(), "pre-commit-pollution-"));
+  const temporaryRepository = await trackedMkdtemp(path.join(os.tmpdir(), "pre-commit-pollution-"));
   await fsp.writeFile(
     path.join(root, "test", "temporary-repository.test.mjs"),
     `import assert from "node:assert/strict";

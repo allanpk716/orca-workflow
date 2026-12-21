@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -32,7 +33,7 @@ function run(args, env, cwd) {
 }
 
 async function repository(origin = null) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-tracker-cli-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-tracker-cli-"));
   await fs.mkdir(path.join(root, "bin"), { recursive: true });
   const runGit = (args) => new Promise((resolve) => {
     const child = spawn("git", args, { cwd: root });

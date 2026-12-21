@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -301,7 +302,7 @@ test("progressReport body 可以解析回同一份 state，多条标记取第一
 });
 
 test("软链调用 flowctl 与真实路径行为一致", async () => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "flowctl-progress-"));
+  const temp = await trackedMkdtemp(path.join(os.tmpdir(), "flowctl-progress-"));
   try {
     const skillDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../skills/flow");
     const link = path.join(temp, "flow");

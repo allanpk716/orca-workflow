@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -24,7 +25,7 @@ function runGit(args, cwd) {
 }
 
 async function fixtureRepository(defaultBranch) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-base-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-base-"));
   const source = path.join(root, "source");
   const origin = path.join(root, "origin.git");
   const target = path.join(root, "target");

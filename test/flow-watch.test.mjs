@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
   displayWidth,
+  markQueued,
   renderWatch,
   runWatchLoop,
   startWatch,
@@ -13,6 +16,7 @@ import {
   watchStatus,
 } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 const watchCommand = `exec node ${JSON.stringify(flowctlPath)} watch`;
@@ -201,6 +205,35 @@ test("renderWatch matches the narrow-screen sample verbatim without color", () =
   assert.deepEqual(lines, sampleLines);
   assertWithinWidth(lines, 40);
   assert.equal(lines.some((line) => line.includes("\x1b")), false);
+});
+
+test("renderWatch shows a global queue in the running line", () => {
+  const lines = renderWatch(renderModel({
+    running: [{
+      flowId: 7,
+      title: "Fix greeting output",
+      kind: "fix",
+      stage: "implement",
+      stageStartedAt: sampleNow - 30_000,
+      tickets: { completed: 0, total: 0 },
+      coordinator: "online",
+      globalQueueLabel: "全局排队中（Worker 1/1）",
+      hasAction: false,
+    }],
+  }), { now: sampleNow, interval: "30s", color: false, columns: 60 });
+
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "无需操作",
+    "",
+    "【运行中 1】",
+    "#7 Fix greeting output",
+    "  ✓诊断 ●实现 ○审查 ○PR",
+    "  实现 <1m · 在线",
+    "  全局排队中（Worker 1/1）",
+  ]);
+  assertWithinWidth(lines, 60);
 });
 
 test("renderWatch colors each element per the spec color table", () => {
@@ -454,6 +487,46 @@ test("watchStatus keeps active action progress in the running group only", async
     "  票 4/14 · 已中断",
   ]);
   assert.equal(lines.filter((line) => line.includes("4/14")).length, 1);
+});
+
+test("watchStatus shows a fresh global queue from the local marker", async () => {
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-watch-queue-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, "/worktrees/flow-7");
+    let usageCalls = 0;
+    const lines = await watchStatus({
+      ...makeStatusIo({ active: [issue(7, { title: "Fix greeting output", labels: [
+        { name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" },
+      ] })] }),
+      now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
+      readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+      stdout: { isTTY: false, columns: 40 },
+      globalUsage: async () => {
+        usageCalls += 1;
+        return { running: 1, limit: 1, full: true };
+      },
+    });
+
+    assert.deepEqual(lines, [
+      "Watch 12:05:06 · 每 1s 刷新",
+      "",
+      "【需要你处理 1】",
+      "1. #7 已中断",
+      "   → /flow resume 7",
+      "",
+      "【运行中 1】",
+      "#7 Fix greeting output",
+      "  ✓设计 ●实现 ○审查 ○PR",
+      "  票 4/14 · 已中断",
+      "  全局排队中（Worker 1/1）",
+    ]);
+    assert.equal(usageCalls, 1);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("renderWatch keeps a human-ticket order hint visible on narrow screens", () => {

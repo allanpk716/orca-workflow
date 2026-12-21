@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
@@ -16,12 +17,16 @@ import {
   collectStatus,
   decideNext,
   dispatchTemplateValues,
+  globalWorkerUsage,
+  markQueued,
   mergeFlow,
   parseRoutes,
+  progressReport,
   renderDispatchSpec,
   resumeFlow,
   runStart,
   statusFlows,
+  watchStatus,
 } from "../skills/flow/flowctl.mjs";
 
 const exec = promisify(execFile);
@@ -712,6 +717,86 @@ test("local status reports a stopped Flow after its branch was deleted", async (
     assert.deepEqual(lines, ["#1  fix  本地模式  stage:implement  票 -  已停止 → /flow resume 1"]);
     assert.equal(gitCalls.some((call) => call.startsWith("merge-tree")), false);
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local mode without gh shows global queue in flow, Watch, and progress report", async () => {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const worktreePath = path.join(root, "flow-1");
+  await git(["worktree", "add", worktreePath, "-b", "flow-1"], root);
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-queue-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const routes = parseRoutes(`${ROUTE_TABLE_TEXT}max_workers = 1\n`);
+  const orca = async (command, args) => {
+    if (command === "orchestration" && args[0] === "run-current") return { runId: "run_1" };
+    if (command === "orchestration" && args[0] === "run-list")
+      return { runs: [{ id: "run_1", objective: "flow-1: 本地排队" }] };
+    if (command === "orchestration" && args[0] === "run-show")
+      return { run: { id: "run_1", coordinator_handle: "term_coord" } };
+    if (command === "orchestration" && args[0] === "worker-list" && args.includes("--terminal-state"))
+      return { workers: [{ terminalState: "active" }], scope: { source: "all" } };
+    if (command === "orchestration" && (args[0] === "task-list" || args[0] === "gate-list"))
+      return { tasks: [], gates: [] };
+    if (command === "orchestration" && args[0] === "worker-list") return { workers: [] };
+    if (command === "terminal" && args[0] === "list")
+      return { terminals: [{ handle: "term_coord", verdict: "live" }] };
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const globalUsage = async () => {
+    return globalWorkerUsage({ orca, readRoutes: async () => ({ routes }) });
+  };
+  try {
+    await tracker.createIssue({
+      title: "本地排队",
+      body: "<!-- flow:base-branch=main -->",
+      labels: ["flow:feature", "flow:active", "stage:implement"],
+    });
+    const worktree = realpathSync(worktreePath);
+    await markQueued(1, worktree);
+    const base = {
+      trackerSetting: { kind: "local", scope: "local" },
+      cwd: root,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca,
+      globalUsage,
+    };
+
+    assert.deepEqual(await collectStatus(base), [
+      "无需操作",
+      "运行中：#1 stage:implement 票 - · 全局排队中（Worker 1/1）",
+    ]);
+    assert.deepEqual(await watchStatus({
+      ...base,
+      now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
+      readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+      stdout: { isTTY: false, columns: 40 },
+    }), [
+      "Watch 12:05:06 · 每 1s 刷新",
+      "",
+      "无需操作",
+      "",
+      "【运行中 1】",
+      "#1 本地排队",
+      "  ✓设计 ●实现 ○审查 ○PR",
+      "  在线",
+      "  全局排队中（Worker 1/1）",
+    ]);
+    const snapshot = await collectSnapshot(1, {
+      ...base,
+      tracker,
+      readRoutes: async () => ({ routes }),
+    });
+    assert.match(progressReport(snapshot).text, /当前 Stage：implement，已持续 <1m（全局排队中）/);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
     await fs.rm(root, { recursive: true, force: true });
   }
 });

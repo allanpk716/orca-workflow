@@ -1077,8 +1077,14 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
   const lines = [done ? `Flow #${flow.id} 完成汇总` : `Flow #${flow.id} 进度`];
   if (!done) {
     const current = state.stages.at(-1);
+    const globallyQueued = snapshot.globalWorkers?.full === true
+      && snapshot.worktree != null
+      && readQueued(snapshot.worktree) !== null;
     if (current !== undefined)
-      lines.push(`当前 Stage：${current.stage}，已持续 ${formatElapsed(snapshot.now - current.at)}`);
+      lines.push(
+        `当前 Stage：${current.stage}，已持续 ${formatElapsed(snapshot.now - current.at)}` +
+          (globallyQueued ? "（全局排队中）" : ""),
+      );
     if (state.stages[0] !== undefined) lines.push(`Flow 已运行 ${formatElapsed(snapshot.now - state.stages[0].at)}`);
     const tickets = (snapshot.tickets ?? [])
       .map((ticket) => `#${ticket.number} ${ticketState(ticket, snapshot.tasks)}`)
@@ -2668,6 +2674,7 @@ export async function collectSnapshot(
     globalWorkers,
     run,
     tasks,
+    worktree,
     baseBranch,
     now: Date.now(),
   };
@@ -2983,7 +2990,17 @@ async function localPullRequest(flow, tracker, git) {
   };
 }
 
-async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit, cleanup = true } = {}) {
+async function collectFlowRows(
+  flows,
+  {
+    orca = callOrca,
+    tracker,
+    git = callGit,
+    cleanup = true,
+    globalUsage = globalWorkerUsage,
+    readQueue = readQueued,
+  } = {},
+) {
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
@@ -3009,6 +3026,7 @@ async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit,
         info.coordinatorHandle = runState.handles[0] ?? null;
         info.designSessionHandle =
           state.designSessions.filter((session) => runState.live.has(session.handle)).at(-1)?.handle ?? null;
+        info.queuedMarker = worktree === null ? null : readQueue(worktree);
       } else {
         info.pr = tracker.supportsPullRequests
           ? await tracker.findPullRequest(`flow-${flow.id}`)
@@ -3023,6 +3041,14 @@ async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit,
     } catch (error) {
       rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
     }
+  const queuedRows = rows.filter((row) => row.info?.queuedMarker != null);
+  if (queuedRows.length > 0) {
+    const usage = await globalUsage().catch(() => null);
+    if (usage?.running != null && usage.limit != null) {
+      const label = `全局排队中（Worker ${usage.running}/${usage.limit}）`;
+      for (const row of queuedRows) row.info.globalQueueLabel = label;
+    }
+  }
   const flowStates = new Map(
     rows.map(({ flow, info, status, state }) => [flow.id, {
       status,
@@ -3102,8 +3128,20 @@ export async function collectStatus({
   numbered = true,
   cwd = process.cwd(),
   trackerSetting,
+  globalUsage,
+  readQueue,
 } = {}) {
-  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup, cwd, trackerSetting };
+  const { numbered: renderNumbered, ...io } = {
+    numbered,
+    orca,
+    gh,
+    git,
+    cleanup,
+    cwd,
+    trackerSetting,
+    globalUsage,
+    readQueue,
+  };
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
@@ -3123,9 +3161,17 @@ function trackerMenuActions(recommendGithub) {
   });
 }
 
-export async function statusModel(
-  { orca = callOrca, gh = callGh, git = callGit, cleanup = true, cwd = process.cwd(), tracker, trackerSetting } = {},
-) {
+export async function statusModel({
+  orca = callOrca,
+  gh = callGh,
+  git = callGit,
+  cleanup = true,
+  cwd = process.cwd(),
+  tracker,
+  trackerSetting,
+  globalUsage,
+  readQueue,
+} = {}) {
   const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd, git }) : trackerSetting;
   if (setting === null) {
     const actions = trackerMenuActions(await hasGithubRemote({ cwd, git }));
@@ -3151,7 +3197,7 @@ export async function statusModel(
     (left, right) => left.number - right.number,
   );
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
-  const rows = await collectFlowRows(flows, { orca, tracker: selectedTracker, git, cleanup });
+  const rows = await collectFlowRows(flows, { orca, tracker: selectedTracker, git, cleanup, globalUsage, readQueue });
   const actions = [],
     running = [],
     completed = [];
@@ -3194,6 +3240,7 @@ export async function statusModel(
       },
       coordinator: flow.stage === "design" && info.designSessionHandle ? "design" :
         info.coordinatorOnline ? "online" : "interrupted",
+      ...(info.globalQueueLabel == null ? {} : { globalQueueLabel: info.globalQueueLabel }),
       hasAction: steps.length > 0,
     });
   }
@@ -3274,7 +3321,8 @@ export function renderStatusText(model, { numbered = true } = {}) {
   if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
   if (actions.length > 0) lines.push("需要你处理：", ...actions.map(actionLine));
   const running = model.running.filter((flow) => flow.hasAction === false)
-    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
+    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}` +
+      (flow.globalQueueLabel == null ? "" : ` · ${flow.globalQueueLabel}`));
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
   if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
     lines.push(model.unclaimed.mergeFirst.length > 0
@@ -3435,6 +3483,7 @@ function runningLines(flow, now, width, color, showCoordinator = true) {
   }
   const segments = parts.flatMap((part, index) => index > 0 ? [{ text: " · ", code: null }, ...part] : part);
   if (parts.length > 0) lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
+  if (flow.globalQueueLabel != null) lines.push(`${indent}${flow.globalQueueLabel}`);
   return lines;
 }
 

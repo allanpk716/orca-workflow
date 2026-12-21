@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   buildRoutesMenu,
   fetchRoutesCatalog,
   isReportInterval,
@@ -17,6 +17,7 @@ import {
   setRoutesText,
   validateRoute,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function fixture(name) {
   return JSON.parse(
@@ -29,13 +30,62 @@ const codexModels = fixture("orca-agent-models-codex.json").result;
 const claudeModels = fixture("orca-agent-models-claude.json").result;
 const failedModels = fixture("orca-agent-models-error.json");
 const catalog = normalizeCatalog(installed, [codexModels, claudeModels]);
+const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
-test("default Route text → parsed structure matches the fixture", () => {
-  const fixtureRoutes = JSON.parse(
-    readFileSync(new URL("./fixtures/default-routes.json", import.meta.url), "utf8"),
-  );
+async function orcaPath({ codexModels: customCodexModels = codexModels } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "flow-routes-orca-"));
+  const bin = join(root, "bin");
+  const files = {
+    installed: join(root, "installed.json"),
+    codex: join(root, "codex.json"),
+    claude: join(root, "claude.json"),
+  };
+  await fs.mkdir(bin, { recursive: true });
+  await writeFile(files.installed, JSON.stringify({ ok: true, result: installed }), "utf8");
+  await writeFile(files.codex, JSON.stringify({ ok: true, result: customCodexModels }), "utf8");
+  await writeFile(files.claude, JSON.stringify({ ok: true, result: claudeModels }), "utf8");
+  await writeFile(join(bin, "orca"), [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "agent installed --json") cat "$FLOW_ORCA_INSTALLED" ;;',
+    '  "agent models --agent codex --json") cat "$FLOW_ORCA_CODEX" ;;',
+    '  "agent models --agent claude --json") cat "$FLOW_ORCA_CLAUDE" ;;',
+    '  "agent models --agent "*) echo \'{"ok":true,"result":{"models":[]}}\' ;;',
+    "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"), "utf8");
+  await chmod(join(bin, "orca"), 0o755);
+  return { bin, files };
+}
 
-  assert.deepEqual(parseRoutes(DEFAULT_ROUTES_TEXT), fixtureRoutes);
+async function runRoutesInit(args, { file, codexModels: customCodexModels } = {}) {
+  const { bin, files } = await orcaPath({ codexModels: customCodexModels });
+  return spawnSync(process.execPath, [flowctl, "routes", "init", ...args], {
+    env: {
+      ...process.env,
+      FLOW_ROUTES_FILE: file,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      FLOW_ORCA_INSTALLED: files.installed,
+      FLOW_ORCA_CODEX: files.codex,
+      FLOW_ORCA_CLAUDE: files.claude,
+    },
+    encoding: "utf8",
+  });
+}
+
+test("Route table text parses every Stage and interval", () => {
+  assert.deepEqual(parseRoutes(ROUTE_TABLE_TEXT), {
+    routes: {
+      coordinator: { agent: "claude", model: "sonnet", effort: "low" },
+      design: { agent: "claude", model: "opus", effort: "high" },
+      implement: { agent: "claude", model: "opus", effort: "high" },
+      review: { agent: "claude", model: "opus", effort: "high" },
+      diagnose: { agent: "claude", model: "opus", effort: "high" },
+    },
+    reportInterval: "30m",
+    watchInterval: "30s",
+  });
 });
 
 test("set rewrites only the selected Route line and preserves formatting", () => {
@@ -122,7 +172,7 @@ test("Route validation rejects unknown agents, models, and efforts", () => {
 test("Route text rejects unknown keys, bad lines, and missing Stage lines", () => {
   assert.throws(
     () =>
-      setRoutesText(DEFAULT_ROUTES_TEXT, "unknown", {
+      setRoutesText(ROUTE_TABLE_TEXT, "unknown", {
         agent: "claude",
         model: "opus",
       }),
@@ -131,14 +181,14 @@ test("Route text rejects unknown keys, bad lines, and missing Stage lines", () =
   assert.throws(
     () =>
       parseRoutes(
-        DEFAULT_ROUTES_TEXT.replace("design = claude / opus / high", "bogus line"),
+        ROUTE_TABLE_TEXT.replace("design = claude / opus / high", "bogus line"),
       ),
     /invalid route line 3: bogus line/,
   );
   assert.throws(
     () =>
       parseRoutes(
-        DEFAULT_ROUTES_TEXT.replace("design = claude / opus / high\n", ""),
+        ROUTE_TABLE_TEXT.replace("design = claude / opus / high\n", ""),
       ),
     /missing route: design/,
   );
@@ -151,16 +201,16 @@ test("report_interval accepts positive durations and rejects other formats", () 
     assert.equal(isReportInterval(value), false);
   }
   assert.throws(
-    () => setRoutesText(DEFAULT_ROUTES_TEXT, "report_interval", "30x"),
+    () => setRoutesText(ROUTE_TABLE_TEXT, "report_interval", "30x"),
     /invalid report_interval: 30x/,
   );
 });
 
 test("watch_interval parses, validates, defaults, and renders in the menu", () => {
-  assert.match(DEFAULT_ROUTES_TEXT, /watch_interval = 30s/);
-  assert.equal(parseRoutes(DEFAULT_ROUTES_TEXT).watchInterval, "30s");
+  assert.match(ROUTE_TABLE_TEXT, /watch_interval = 30s/);
+  assert.equal(parseRoutes(ROUTE_TABLE_TEXT).watchInterval, "30s");
 
-  const oldText = DEFAULT_ROUTES_TEXT.replace("watch_interval = 30s\n", "");
+  const oldText = ROUTE_TABLE_TEXT.replace("watch_interval = 30s\n", "");
   assert.equal(parseRoutes(oldText).watchInterval, "30s");
   assert.throws(() => parseRoutes(`${oldText}watch_interval = 0m\n`), /invalid watch_interval.*0m/);
   assert.throws(() => setRoutesText(oldText, "watch_interval", "5x"), /invalid watch_interval: 5x/);
@@ -168,12 +218,12 @@ test("watch_interval parses, validates, defaults, and renders in the menu", () =
   const next = setRoutesText(oldText, "watch_interval", "1h");
   assert.equal(parseRoutes(next).watchInterval, "1h");
   assert.equal(buildRoutesMenu(parseRoutes(next), { agents: [] }).watchInterval, "1h");
-  assert.throws(() => setRoutesText(DEFAULT_ROUTES_TEXT, "watch", { agent: "codex", model: "glm-5.3" }), /unknown route key: watch/);
+  assert.throws(() => setRoutesText(ROUTE_TABLE_TEXT, "watch", { agent: "codex", model: "glm-5.3" }), /unknown route key: watch/);
 });
 
 test("flowctl routes set updates watch_interval in the Route table", async () => {
   const file = join(await mkdtemp(join(tmpdir(), "flow-routes-")), "routes");
-  await writeFile(file, DEFAULT_ROUTES_TEXT, "utf8");
+  await writeFile(file, ROUTE_TABLE_TEXT, "utf8");
   const run = spawnSync(process.execPath, [fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url)), "routes", "set", "watch_interval", "1h"], {
     env: { ...process.env, FLOW_ROUTES_FILE: file },
     encoding: "utf8",
@@ -181,6 +231,143 @@ test("flowctl routes set updates watch_interval in the Route table", async () =>
   assert.equal(run.status, 0);
   assert.equal(run.stdout, "watch_interval = 1h\n");
   assert.match(await readFile(file, "utf8"), /watch_interval = 1h/);
+});
+
+test("routes init claude writes the Claude Route preset", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const result = await runRoutesInit(["claude"], { file });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(file, "utf8"),
+    [
+      "# Route preset: claude",
+      "coordinator = claude / sonnet / low",
+      "design = claude / opus / high",
+      "implement = claude / opus / high",
+      "review = claude / opus / high",
+      "diagnose = claude / opus / high",
+      "report_interval = 30m",
+      "watch_interval = 30s",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(result.stdout, await readFile(file, "utf8"));
+});
+
+test("routes init codex uses the catalog's default codex model", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const result = await runRoutesInit(["codex"], { file });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(file, "utf8"),
+    [
+      "# Route preset: codex",
+      "coordinator = codex / glm-5.3 / low",
+      "design = codex / glm-5.3 / high",
+      "implement = codex / glm-5.3 / high",
+      "review = codex / glm-5.3 / high",
+      "diagnose = codex / glm-5.3 / high",
+      "report_interval = 30m",
+      "watch_interval = 30s",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("routes init mixed uses the requested codex model for its codex Stages", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const result = await runRoutesInit(["mixed", "--codex-model", "glm-5.4"], { file });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(file, "utf8"),
+    [
+      "# Route preset: mixed",
+      "coordinator = codex / glm-5.4 / low",
+      "design = claude / opus / high",
+      "implement = codex / glm-5.4 / high",
+      "review = claude / opus / high",
+      "diagnose = claude / opus / high",
+      "report_interval = 30m",
+      "watch_interval = 30s",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("routes init claude ignores --codex-model", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const result = await runRoutesInit(["claude", "--codex-model", "glm-5.4"], { file });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(file, "utf8"), /coordinator = claude \/ sonnet \/ low/);
+  assert.doesNotMatch(await readFile(file, "utf8"), /codex/);
+});
+
+test("routes init requires --codex-model when the codex catalog has no default", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const noDefault = { ...codexModels, models: codexModels.models.map((model) => ({ ...model, isDefault: false })) };
+  const result = await runRoutesInit(["codex"], { file, codexModels: noDefault });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /codex has no default model; pass --codex-model <id>/);
+  await assert.rejects(readFile(file));
+});
+
+test("routes init omits effort when the codex model does not support it", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const noEfforts = { ...codexModels, models: [{ id: "glm-5-turbo", label: "GLM 5 Turbo", isDefault: true }] };
+  const result = await runRoutesInit(["codex"], { file, codexModels: noEfforts });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(file, "utf8"),
+    [
+      "# Route preset: codex",
+      "coordinator = codex / glm-5-turbo",
+      "design = codex / glm-5-turbo",
+      "implement = codex / glm-5-turbo",
+      "review = codex / glm-5-turbo",
+      "diagnose = codex / glm-5-turbo",
+      "report_interval = 30m",
+      "watch_interval = 30s",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("routes init refuses invalid Routes and never writes a partial table", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const result = await runRoutesInit(["codex", "--codex-model", "unknown"], { file });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /agent "codex" does not have model "unknown"/);
+  await assert.rejects(readFile(file));
+});
+
+test("routes init overwrites an existing Route table only with --force", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  await writeFile(file, "keep\n", "utf8");
+  const refused = await runRoutesInit(["codex"], { file });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Route table already exists: .* \(use --force to overwrite\)/);
+  assert.equal(await readFile(file, "utf8"), "keep\n");
+
+  const forced = await runRoutesInit(["codex", "--force"], { file });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.match(await readFile(file, "utf8"), /# Route preset: codex/);
+});
+
+test("routes default describes the three presets and routes init usage", () => {
+  const result = spawnSync(process.execPath, [flowctl, "routes", "default"], { encoding: "utf8" });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /- claude: /);
+  assert.match(result.stdout, /- codex: /);
+  assert.match(result.stdout, /- mixed: /);
+  assert.match(result.stdout, /usage: routes init <claude\|codex\|mixed> \[--codex-model <id>\] \[--force\]/);
 });
 
 test("menu data marks current and default values and omits failed agents", async () => {
@@ -194,7 +381,7 @@ test("menu data marks current and default values and omits failed agents", async
       ? installed
       : claudeModels;
   });
-  const menu = buildRoutesMenu(parseRoutes(DEFAULT_ROUTES_TEXT), catalogWithFailure);
+  const menu = buildRoutesMenu(parseRoutes(ROUTE_TABLE_TEXT), catalogWithFailure);
 
   assert.deepEqual(
     menu.stages.map((stage) => stage.key),

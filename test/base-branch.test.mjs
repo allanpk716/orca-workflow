@@ -7,7 +7,6 @@ import { spawnSync } from "node:child_process";
 
 import {
   DEFAULT_BASE_BRANCH,
-  DEFAULT_ROUTES_TEXT,
   detectDefaultBranch,
   dispatchTemplateValues,
   finishStart,
@@ -15,6 +14,7 @@ import {
   parseRoutes,
   renderDispatchSpec,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function runGit(args, cwd) {
   const run = spawnSync("git", args, { cwd, encoding: "utf8" });
@@ -86,10 +86,10 @@ test("finishStart：master 仓库识别、持久化并以 origin/master 建 work
   const gh = async (args) => { calls.gh.push(args); return ""; };
   const orca = async (_command, args) => { calls.orca.push(args); return {}; };
   const launch = async (...args) => { calls.launch.push(args); };
-  const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+  const routes = parseRoutes(ROUTE_TABLE_TEXT);
 
   await finishStart(58, "https://example.test/issues/58", "fix", {
-    routes, root: target, text: DEFAULT_ROUTES_TEXT, git, gh, orca, launch,
+    routes, root: target, text: ROUTE_TABLE_TEXT, git, gh, orca, launch,
   });
 
   assert.equal(calls.gh.some((args) => args[0] === "issue" && args[1] === "comment" &&
@@ -110,9 +110,9 @@ test("finishStart：main 仓库仍以 origin/main 建 worktree", async () => {
     if (args[0] === "worktree" && args[1] === "list") return `worktree ${target}/flow-58\nbranch refs/heads/flow-58\n`;
     return runGit(args, options.cwd ?? target);
   };
-  const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+  const routes = parseRoutes(ROUTE_TABLE_TEXT);
   await finishStart(58, "https://example.test/issues/58", "fix", {
-    routes, root: target, text: DEFAULT_ROUTES_TEXT, git,
+    routes, root: target, text: ROUTE_TABLE_TEXT, git,
     gh: async (args) => { calls.gh.push(args); return ""; },
     orca: async (_command, args) => { calls.orca.push(args); return {}; },
     launch: async (...args) => { calls.launch.push(args); },

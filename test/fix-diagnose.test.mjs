@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   DIAGNOSIS_MARKER,
   decideNext,
   dispatchTemplate,
@@ -16,6 +15,7 @@ import {
   parseReviewMarkers,
   parseRoutes,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function text(name) {
   return readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
@@ -29,7 +29,7 @@ function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "fix", status: "active", stage: "diagnose", diagnosis: false, ...flow },
     tickets: [], reviews: [], commits: 0, fixRounds: [], gateChoices: [], pendingGate: null, pr: null, lastEvent: null,
-    routes: parseRoutes(DEFAULT_ROUTES_TEXT),
+    routes: parseRoutes(ROUTE_TABLE_TEXT),
     run: { id: "run_6dec4d2e47b7" }, tasks: [],
     ...overrides,
   };
@@ -68,7 +68,7 @@ test("diagnose task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ tasks }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "diagnose", attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.diagnose, previous: '{"outcome":"failed","body":"worker crashed"}',
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.diagnose, previous: '{"outcome":"failed","body":"worker crashed"}',
   });
 });
 
@@ -83,7 +83,7 @@ test("fix Flow in stage:diagnose with no tasks → dispatch diagnose attempt 1",
 test("stage:implement with no tasks → dispatch implement attempt 1", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "implement", diagnosis: true } })), {
     type: "dispatch", stage: "implement", attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -107,7 +107,7 @@ test("implement task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ flow: { stage: "implement" }, tasks: [task("implement", "failed", "worker crashed")] }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "implement", attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "worker crashed",
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement, previous: "worker crashed",
   });
 });
 
@@ -128,7 +128,7 @@ test("review round=1 findings=2 → dispatch review-fix Worker", () => {
   }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -152,14 +152,14 @@ test("review task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ flow: { stage: "review" }, tasks: [task("review", "failed", "review crashed")] }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "review", round: 1, attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review, previous: "review crashed",
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.review, previous: "review crashed",
   });
 });
 
 test("stage:pr with no tasks → dispatch pr with the implement Route", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" } })), {
     type: "dispatch", stage: "pr", attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -186,11 +186,11 @@ test("PR conflicting → dispatch a rebase Worker separate from the PR Worker", 
   const pr = { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" };
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr })), {
     type: "dispatch", stage: "pr", rebase: true, attempt: 1,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement,
   });
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr, tasks: [task("pr", "done")] })), {
     type: "dispatch", stage: "pr", rebase: true, attempt: 1,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement,
   });
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "pr" }, pr, tasks: [{ id: "task_1", stage: "pr", attempt: 1, rebase: true, status: "active", result: null }],
@@ -220,7 +220,7 @@ test("rebase Worker done while the PR is still conflicting → retry attempt 2",
   }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "pr", rebase: true, attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "rebase Worker 已结束，但 PR 仍与 base 冲突",
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement, previous: "rebase Worker 已结束，但 PR 仍与 base 冲突",
   });
 });
 
@@ -283,7 +283,7 @@ test("pr task failed → retry with the raw task result", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed", "push rejected")] }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "pr", attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "push rejected",
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement, previous: "push rejected",
   });
 });
 
@@ -300,7 +300,7 @@ test("failed task without a result → retry with the default message", () => {
   const action = decideNext(snapshot({ flow: { stage: "pr" }, tasks: [task("pr", "failed")] }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "pr", attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "PR Worker 任务失败",
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement, previous: "PR Worker 任务失败",
   });
 });
 

@@ -3,7 +3,6 @@ import fs from "node:fs/promises";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   FAILURE_OPTIONS_STAGE,
   GATE_OPTIONS,
   MAX_AUTO_FIX_ROUNDS,
@@ -13,13 +12,14 @@ import {
   parseReviewMarkers,
   parseRoutes,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function snapshot({ flow, ...overrides } = {}) {
   return {
     flow: { id: 7, kind: "fix", status: "active", stage: "review", diagnosis: true, ...flow },
     tickets: [], reviews: [], commits: 1, commitRefs: [], fixRounds: [],
     gateChoices: [], pendingGate: null, pr: null, lastEvent: null,
-    routes: parseRoutes(DEFAULT_ROUTES_TEXT), run: { id: "run_1" }, tasks: [],
+    routes: parseRoutes(ROUTE_TABLE_TEXT), run: { id: "run_1" }, tasks: [],
     ...overrides,
   };
 }
@@ -50,7 +50,7 @@ test("第 1~4 轮 findings>0 且 tradeoff=no → 自动派修复", () => {
       reviews, fixRounds: Array.from({ length: round - 1 }, (_, index) => index + 1),
     })), {
       type: "dispatch", stage: "implement", attempt: 1, findingsRound: round,
-      route: { agent: "codex", model: "glm-5.3", effort: "high" },
+      route: { agent: "claude", model: "opus", effort: "high" },
     });
   }
 });
@@ -61,7 +61,7 @@ test("第 1 轮修复任务 active/done/failed 的三种结果", () => {
   const invalid = decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("done")] }));
   assert.deepEqual(invalid, {
     type: "dispatch", stage: "implement", findingsRound: 1, attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement,
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement,
     previous: "第 1 轮修复 Worker 已结束，但 flow-7 上没有 review-fix round=1 的提交\nflow 分支上没有新提交",
   });
   assert.equal(decideNext(snapshot({ reviews: [review(1, 2)], tasks: [fixTask("failed", "quota exceeded")] })).type, "open_gate");
@@ -74,7 +74,7 @@ test("第 1 轮修复第 2 次失败 → 失败 Gate", () => {
     type: "open_gate", kind: "failure",
     question: "第 1 轮修复 第 2 次失败：worker crashed\n系统建议：再试一次",
     options: FAILURE_OPTIONS_STAGE, routeKey: "implement",
-    retry: { type: "dispatch", stage: "implement", findingsRound: 1, attempt: 3, route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.implement, previous: "worker crashed" },
+    retry: { type: "dispatch", stage: "implement", findingsRound: 1, attempt: 3, route: parseRoutes(ROUTE_TABLE_TEXT).routes.implement, previous: "worker crashed" },
   });
 });
 
@@ -111,7 +111,7 @@ test("第 2 轮审查任务 done 但没有 round=2 标记 → retry attempt 2", 
   }));
   assert.deepEqual(action, {
     type: "dispatch", stage: "review", round: 2, attempt: 2,
-    route: parseRoutes(DEFAULT_ROUTES_TEXT).routes.review,
+    route: parseRoutes(ROUTE_TABLE_TEXT).routes.review,
     previous: "审查 Worker 已结束，但评论里没有 flow:review round=2 标记\n期望一行：<!-- flow:review round=2 findings=<K> tradeoff=<yes|no> -->",
   });
 });
@@ -255,7 +255,7 @@ test("Gate 选择 pr/fix/stop 的后续状态", () => {
     reviews: [review(2, 1)], gateChoices: [{ round: 2, choice: "fix" }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 2,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
   assert.deepEqual(decideNext(snapshot({
     reviews: [review(2, 1)], gateChoices: [{ round: 2, choice: "fix" }], fixRounds: [1, 2],

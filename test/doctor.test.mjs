@@ -59,6 +59,7 @@ test("judgeFlowSkill distinguishes symlink, broken link, copy, drift, and missin
 test("judgeRoutes reports parse errors and summarises a healthy table", () => {
   const bad = judgeRoutes({ error: "missing route: design" });
   assert.equal(bad.status, "fail");
+  assert.match(bad.fix, /routes init <preset>/);
   const good = judgeRoutes({
     routes: { routes: { design: { agent: "codex", model: "glm-5.4" }, implement: { agent: "codex", model: "glm-5.3-flash" } } },
   });

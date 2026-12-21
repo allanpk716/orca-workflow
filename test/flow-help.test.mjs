@@ -56,3 +56,16 @@ test("SKILL.md implements /flow help by reading help.md and relaying it verbatim
   assert.match(entry, /help\.md/);
   assert.match(entry, /verbatim/);
 });
+
+test("SKILL.md implements /flow issue commands through tracker subcommands", () => {
+  const commands = implementedCommands();
+  const expected = ["/flow issue new", "/flow issue list", "/flow issue show", "/flow issue comment", "/flow issue close"];
+  for (const command of expected) {
+    assert.ok(commands.includes(command), `the implemented list must contain ${command}`);
+    const lines = skill.split("\n");
+    const index = lines.findIndex((line) => line.startsWith(`- \`${command}`) && line.includes("\`:"));
+    const entry = index === -1 ? "" : lines.slice(index, index + 4).join("\n");
+    assert.ok(entry, `SKILL.md must have a ${command} entry`);
+    assert.match(entry, /flowctl\.mjs issue (new|list|show|comment|close)/);
+  }
+});

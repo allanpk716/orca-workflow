@@ -6,9 +6,10 @@ description: Start and manage an orca workflow from any agent session.
 # flow
 
 Only `/flow`, `/flow help`, `/flow routes`, `/flow version`,
-`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow merge`,
-`/flow resume`, `/flow stop`, `/flow stop watch`, `/flow switch <handle>`,
-and `/flow watch` are implemented.
+`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`,
+`/flow issue list`, `/flow issue show`, `/flow issue comment`,
+`/flow issue close`, `/flow merge`, `/flow resume`, `/flow stop`,
+`/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -27,6 +28,22 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs start fix "<symptom>"`.
   - Relay its output verbatim, then end this conversation turn. Do not wait
     for orchestration messages and do not check any mailbox.
+- `/flow issue new --title <标题> [--body-file <path|->]`: create an issue.
+  - Run `node <this skill directory>/flowctl.mjs issue new --title "<标题>"
+    [--body-file <path|->]`; pass the body through the file or stdin.
+  - Relay its output verbatim, then end this conversation turn.
+- `/flow issue list [--state open|closed|all] [--label <L>]`: list issues.
+  - Run `node <this skill directory>/flowctl.mjs issue list [--state <state>] [--label <L>]`.
+  - Relay its output verbatim.
+- `/flow issue show <N> [--json]`: show an issue body and its comments.
+  - Run `node <this skill directory>/flowctl.mjs issue show <N> [--json]`.
+  - Relay its output verbatim.
+- `/flow issue comment <N> --body-file <path|->`: comment on an issue.
+  - Run `node <this skill directory>/flowctl.mjs issue comment <N> --body-file <path|->`.
+  - Relay its output verbatim, then end this conversation turn.
+- `/flow issue close <N> [--reason completed|not-planned] [--comment <text>]`: close an issue.
+  - Run `node <this skill directory>/flowctl.mjs issue close <N> [--reason <reason>] [--comment "<text>"]`.
+  - Relay its output verbatim, then end this conversation turn.
 - `/flow`: show the Next steps list.
   - Run `node <this skill directory>/flowctl.mjs status`.
   - Relay its output verbatim.

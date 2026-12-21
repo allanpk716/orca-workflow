@@ -1676,6 +1676,7 @@ function renderDecisions(reviews, gateChoices) {
   if (decisions.size === 0) return "无";
   return [...decisions.entries()].sort(([left], [right]) => left - right).map(([, line]) => line).join("\n");
 }
+const flowctlCommand = () => `node "${path.join(SKILL_DIR, "flowctl.mjs")}"`;
 
 export function dispatchTemplateValues(
   flowId,
@@ -1697,6 +1698,7 @@ export function dispatchTemplateValues(
     SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
     SKIPPED: skipped,
     DECISIONS: renderDecisions(parseReviewMarkers(issue?.comments), parseGateMarkers(issue?.comments)),
+    FLOWCTL: flowctlCommand(),
   };
 }
 
@@ -1844,6 +1846,238 @@ export const callGh = captureTool("gh");
 // Flow #91：flowctl 内部固定用 GitHub Tracker；后续票再接入选择逻辑。
 const trackerFor = (gh = callGh) => createTracker("github", { gh });
 const callGit = captureTool("git");
+
+const ISSUE_USAGE = "usage: issue new|show|list|comment|edit|close|tickets [args]";
+const ISSUE_NEW_USAGE =
+  "usage: issue new --title <title> [--body-file <path|->] [--parent <N>] [--blocked-by <N,M>] [--label <L>]...";
+const ISSUE_SHOW_USAGE = "usage: issue show <N> [--json]";
+const ISSUE_LIST_USAGE = "usage: issue list [--state open|closed|all] [--label <L>]";
+const ISSUE_COMMENT_USAGE = "usage: issue comment <N> --body-file <path|->";
+const ISSUE_EDIT_USAGE = "usage: issue edit <N> --body-file <path|->";
+const ISSUE_CLOSE_USAGE = "usage: issue close <N> [--reason completed|not-planned] [--comment <text>]";
+const ISSUE_TICKETS_USAGE = "usage: issue tickets <N>";
+const PR_USAGE = "usage: pr create --base <B> --head <H> --title <T> --body-file <path|->";
+const ISSUE_COMMANDS = new Set(["new", "show", "list", "comment", "edit", "close", "tickets"]);
+const ISSUE_STATES = new Set(["open", "closed", "all"]);
+const CLOSE_REASONS = new Set(["completed", "not-planned"]);
+
+function parseCommandOptions(
+  args,
+  { valueFlags = new Set(), repeatedFlags = new Set(), booleanFlags = new Set(), usage },
+) {
+  const values = {};
+  const repeated = {};
+  let positional;
+  for (let index = 0; index < args.length;) {
+    const arg = args[index];
+    if (valueFlags.has(arg)) {
+      const value = args[index + 1];
+      if (value === undefined) throw new Error(`missing value for ${arg}\n${usage}`);
+      if (Object.hasOwn(values, arg)) throw new Error(`duplicate option ${arg}\n${usage}`);
+      values[arg] = value;
+      index += 2;
+    } else if (repeatedFlags.has(arg)) {
+      const value = args[index + 1];
+      if (value === undefined) throw new Error(`missing value for ${arg}\n${usage}`);
+      repeated[arg] ??= [];
+      repeated[arg].push(value);
+      index += 2;
+    } else if (booleanFlags.has(arg)) {
+      if (values[arg] === true) throw new Error(`duplicate option ${arg}\n${usage}`);
+      values[arg] = true;
+      index += 1;
+    } else if (positional === undefined && !String(arg).startsWith("--")) {
+      positional = arg;
+      index += 1;
+    } else throw new Error(usage);
+  }
+  return { values, repeated, positional };
+}
+
+function requiredValue(values, flag, usage) {
+  const value = values[flag];
+  if (value === undefined) throw new Error(usage);
+  return value;
+}
+
+export function parseIssueCommand(args = []) {
+  const [command, ...rest] = args ?? [];
+  if (!ISSUE_COMMANDS.has(command)) throw new Error(ISSUE_USAGE);
+  if (command === "new") {
+    const { values, repeated, positional } = parseCommandOptions(rest, {
+      valueFlags: new Set(["--title", "--body-file", "--parent", "--blocked-by"]),
+      repeatedFlags: new Set(["--label"]),
+      usage: ISSUE_NEW_USAGE,
+    });
+    if (positional !== undefined) throw new Error(ISSUE_NEW_USAGE);
+    return {
+      command,
+      title: requiredValue(values, "--title", ISSUE_NEW_USAGE),
+      bodyFile: values["--body-file"],
+      parent: values["--parent"],
+      blockedBy: values["--blocked-by"],
+      labels: repeated["--label"] ?? [],
+    };
+  }
+  if (command === "show" || command === "tickets") {
+    const usage = command === "show" ? ISSUE_SHOW_USAGE : ISSUE_TICKETS_USAGE;
+    const { values, positional } = parseCommandOptions(rest, {
+      booleanFlags: command === "show" ? new Set(["--json"]) : new Set(),
+      usage,
+    });
+    if (positional === undefined) throw new Error(usage);
+    return { command, number: positional, ...(values["--json"] === true ? { json: true } : {}) };
+  }
+  if (command === "list") {
+    const { values, positional } = parseCommandOptions(rest, {
+      valueFlags: new Set(["--state", "--label"]),
+      usage: ISSUE_LIST_USAGE,
+    });
+    if (positional !== undefined) throw new Error(ISSUE_LIST_USAGE);
+    const state = values["--state"] ?? "open";
+    if (!ISSUE_STATES.has(state)) throw new Error(ISSUE_LIST_USAGE);
+    return { command, state, label: values["--label"] ?? null };
+  }
+  if (command === "comment" || command === "edit") {
+    const usage = command === "comment" ? ISSUE_COMMENT_USAGE : ISSUE_EDIT_USAGE;
+    const { values, positional } = parseCommandOptions(rest, { valueFlags: new Set(["--body-file"]), usage });
+    if (positional === undefined) throw new Error(usage);
+    return { command, number: positional, bodyFile: requiredValue(values, "--body-file", usage) };
+  }
+  const { values, positional } = parseCommandOptions(rest, {
+    valueFlags: new Set(["--reason", "--comment"]),
+    usage: ISSUE_CLOSE_USAGE,
+  });
+  if (positional === undefined) throw new Error(ISSUE_CLOSE_USAGE);
+  const reason = values["--reason"] ?? "completed";
+  if (!CLOSE_REASONS.has(reason)) throw new Error(ISSUE_CLOSE_USAGE);
+  return { command: "close", number: positional, reason, comment: values["--comment"] };
+}
+
+export function parsePrCommand(args = []) {
+  const [command, ...rest] = args ?? [];
+  if (command !== "create") throw new Error(PR_USAGE);
+  const { values, positional } = parseCommandOptions(rest, {
+    valueFlags: new Set(["--base", "--head", "--title", "--body-file"]),
+    usage: PR_USAGE,
+  });
+  if (positional !== undefined) throw new Error(PR_USAGE);
+  return {
+    command,
+    base: requiredValue(values, "--base", PR_USAGE),
+    head: requiredValue(values, "--head", PR_USAGE),
+    title: requiredValue(values, "--title", PR_USAGE),
+    bodyFile: requiredValue(values, "--body-file", PR_USAGE),
+  };
+}
+
+function numberArgument(value, label) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number <= 0) throw new Error(`invalid ${label} number: ${value ?? "(missing)"}`);
+  return number;
+}
+
+function numbersArgument(value, label) {
+  return value
+    .split(/[,\s]+/)
+    .filter((part) => part !== "")
+    .map((part) => numberArgument(part, label));
+}
+
+async function readStdin() {
+  let text = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
+}
+
+async function readBodyFile(file) {
+  if (file === "-") return readStdin();
+  return fs.readFile(file, "utf8");
+}
+
+function issueLines(issue) {
+  const labels = (issue?.labels ?? []).join("、") || "无";
+  return [
+    `#${issue?.number} ${issue?.url ?? ""}`,
+    `标题：${issue?.title ?? ""}`,
+    `状态：${issue?.state ?? ""}`,
+    `标签：${labels}`,
+    ...(String(issue?.body ?? "") === "" ? [] : [String(issue?.body ?? "")]),
+    ...(issue?.comments ?? []).flatMap((comment) => [
+      `评论 ${comment?.id ?? ""}：`,
+      String(comment?.body ?? ""),
+    ]),
+  ];
+}
+
+const issueListLine = (row) =>
+  `#${row?.number} ${row?.state ?? ""} ${row?.title ?? ""} [${(row?.labels ?? []).join(",")}] ${row?.url ?? ""}`;
+
+const ticketLine = (row) =>
+  `#${row?.number} ${row?.state ?? ""} ${row?.title ?? ""} [${(row?.labels ?? []).join(",")}] ` +
+  `blockedBy=${(row?.blockedBy ?? []).join(",") || "无"} ${row?.url ?? ""}`;
+
+export async function runIssueCommand(
+  args,
+  { gh = callGh, tracker = trackerFor(gh), readBodyFile: readBody = readBodyFile } = {},
+) {
+  const parsed = parseIssueCommand(args);
+  if (parsed.command === "new") {
+    const body = parsed.bodyFile === undefined ? "" : await readBody(parsed.bodyFile);
+    const created = await tracker.createIssue({
+      title: parsed.title,
+      body,
+      labels: parsed.labels,
+      parent: parsed.parent === undefined ? null : numberArgument(parsed.parent, "parent issue"),
+      blockedBy: parsed.blockedBy === undefined ? [] : numbersArgument(parsed.blockedBy, "blocked issue"),
+    });
+    return [`#${created.number} ${tracker.ref(created.number)}`];
+  }
+  if (parsed.command === "show") {
+    const number = numberArgument(parsed.number, "issue");
+    const issue = await tracker.getIssue(number);
+    return parsed.json === true ? [JSON.stringify(issue, null, 2)] : issueLines(issue);
+  }
+  if (parsed.command === "list") {
+    const rows = await tracker.listIssues({ state: parsed.state, label: parsed.label });
+    return rows.map(issueListLine);
+  }
+  if (parsed.command === "tickets") {
+    const number = numberArgument(parsed.number, "issue");
+    return (await tracker.listTickets(number)).map(ticketLine);
+  }
+  const number = numberArgument(parsed.number, "issue");
+  if (parsed.command === "comment") {
+    await tracker.addComment(number, await readBody(parsed.bodyFile));
+    return [];
+  }
+  if (parsed.command === "edit") {
+    await tracker.editIssueBody(number, await readBody(parsed.bodyFile));
+    return [];
+  }
+  await tracker.closeIssue(number, {
+    reason: parsed.reason === "not-planned" ? "not planned" : parsed.reason,
+    comment: parsed.comment ?? null,
+  });
+  return [];
+}
+
+export async function runPrCommand(
+  args,
+  { gh = callGh, tracker = trackerFor(gh), readBodyFile: readBody = readBodyFile } = {},
+) {
+  const parsed = parsePrCommand(args);
+  if (tracker.supportsPullRequests !== true) throw new Error("本地模式没有 PR");
+  const pullRequest = await tracker.createPullRequest({
+    base: parsed.base,
+    head: parsed.head,
+    title: parsed.title,
+    body: await readBody(parsed.bodyFile),
+  });
+  return [`#${pullRequest.number} ${pullRequest.url}`];
+}
+
 export const gitEnvironment = () => {
   const env = { ...process.env };
   for (const key of [
@@ -3755,6 +3989,8 @@ async function runCli() {
     install: () => runInstall(process.argv.slice(3)),
     uninstall: () => runUninstall(process.argv.slice(3)),
     start: () => runStart(first, rest),
+    issue: () => printLines(runIssueCommand(process.argv.slice(3))),
+    pr: () => printLines(runPrCommand(process.argv.slice(3))),
     next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
     status: () => printLines(collectStatus()),
     stop: () =>

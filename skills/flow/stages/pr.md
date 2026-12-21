@@ -11,7 +11,7 @@ Input: the body and comments of {{ISSUE_URL}} — the specification or
 diagnosis, and the latest review comment.
 
 Push the current branch: `git push -u origin flow-{{FLOW_ID}}`. Then create
-the PR with `gh pr create --base {{BASE_BRANCH}} --head flow-{{FLOW_ID}}`; its body must
+the PR with `{{FLOWCTL}} pr create --base {{BASE_BRANCH}} --head flow-{{FLOW_ID}} --title "<PR 标题>" --body-file -`; its body must
 include `Refs #{{FLOW_ID}}` (not Closes). If the latest review comment has
 findings>0, copy its finding summary lines (the `- [重要|次要]…（修复：…）`
 lines directly below its marker) verbatim into the PR body; an old-format

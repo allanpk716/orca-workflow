@@ -4,16 +4,16 @@ You are the rebase Worker for Flow #{{FLOW_ID}} in {{REPO}}. Work only in
 your working directory, the Flow worktree {{WORKTREE}}; do not switch branches.
 
 Input: the body and comments of {{ISSUE_URL}} — the specification or
-diagnosis. The Flow PR conflicts with `origin/{{BASE_BRANCH}}`.
+diagnosis. The Flow branch conflicts with `{{BASE_REVISION}}`.
 
 Rebase the Flow branch onto the latest base branch, in the Flow worktree:
 
-1. `git fetch origin {{BASE_BRANCH}}`
-2. `git rebase origin/{{BASE_BRANCH}}`
+1. {{FETCH_STEP}}
+2. `git rebase {{BASE_REVISION}}`
 3. Resolve conflicts, keeping the Flow's intent.
 4. Run the project's tests; if the rebase broke something, fix it in the
    Flow worktree and commit there.
-5. `git push --force-with-lease origin flow-{{FLOW_ID}}`
+5. {{PUSH_STEP}}
 
 Commit message first line, copy exactly:
 

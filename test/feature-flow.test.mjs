@@ -197,7 +197,7 @@ test("design：有标记但都不 live 时启动 resume Design session", () => {
 test("design 派发说明：人工决定前置，模板占位符不变", async () => {
   const template = await readFlowFile("stages/design.md");
   const placeholders = [...template.matchAll(/\{\{(\w+)\}\}/g)].map((match) => match[1]);
-  assert.deepEqual([...new Set(placeholders)].sort(), ["FLOW_ID", "ISSUE_URL", "REASON", "RUN_ID", "SKILLS_DIR", "WORKTREE"]);
+  assert.deepEqual([...new Set(placeholders)].sort(), ["FLOWCTL", "FLOW_ID", "ISSUE_URL", "REASON", "RUN_ID", "SKILLS_DIR", "WORKTREE"]);
   const rendered = renderDispatchSpec(template, {
     FLOW_ID: 35,
     ISSUE_URL: "https://example.test/issues/35",
@@ -205,6 +205,7 @@ test("design 派发说明：人工决定前置，模板占位符不变", async (
     REASON: "initial",
     SKILLS_DIR: "/skills",
     RUN_ID: "run_1",
+    FLOWCTL: 'node "/flowctl.mjs"',
   });
   const compact = rendered.replaceAll("\n", " ");
 

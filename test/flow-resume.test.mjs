@@ -31,7 +31,8 @@ function flow(overrides = {}) {
 
 function planInput(overrides = {}) {
   return {
-    flow: flow(), pr: null, coordinatorHandles: [], worktree: WORKTREE, branch: "local", ...overrides,
+    flow: flow(), pr: null, coordinatorHandles: [], worktree: WORKTREE, branch: "local",
+    supportsPullRequests: true, ...overrides,
   };
 }
 
@@ -66,10 +67,31 @@ test("resumePlan：ready 且 PR 待合并或已合并 → 拒绝恢复", () => {
   }
 });
 
+test("resumePlan：本地 ready 可合并或已合并 → 拒绝恢复并指向本地合并", () => {
+  for (const [state, mergeable] of [["OPEN", "MERGEABLE"], ["MERGED", "MERGEABLE"]]) {
+    const plan = resumePlan(planInput({
+      flow: flow({ status: "ready", stage: "pr" }),
+      pr: { url: "/flow issue show 7", state, mergeable, local: true },
+      supportsPullRequests: false,
+    }));
+    assert.equal(plan.refuse, "Flow #7 已可合并/已合并，不需要恢复；下一步：/flow merge 7");
+  }
+});
+
 test("resumePlan：ready 且 PR OPEN 冲突 → 去掉 flow:ready 恢复", () => {
   assert.deepEqual(resumePlan(planInput({
     flow: flow({ status: "ready", stage: "pr" }),
     pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：本地 ready 在 stage:pr 再次冲突 → 保留 stage:pr", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { state: "OPEN", mergeable: "CONFLICTING", local: true },
+    supportsPullRequests: false,
   })), {
     labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
   });
@@ -239,6 +261,7 @@ function makeIo({
       if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
     },
     calls,
+    trackerSetting: { kind: "github", scope: "global" },
     preflight: async () => {
       record("preflight", "preflight", []);
       return { routes, root: "/repo", text: ROUTE_TABLE_TEXT };
@@ -323,6 +346,32 @@ test("resumeFlow：preflight 未带文本时读取实际 Route table", async () 
     else process.env.FLOW_ROUTES_FILE = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("resumeFlow 未选 Tracker 时拒绝且不产生 Tracker 副作用", async () => {
+  const io = makeIo();
+  const originalLog = console.log;
+  const originalExitCode = process.exitCode;
+  const lines = [];
+  let exitCode;
+  console.log = (line) => lines.push(String(line));
+  try {
+    await resumeFlow(7, { ...io, trackerSetting: null });
+  } finally {
+    exitCode = process.exitCode;
+    console.log = originalLog;
+    process.exitCode = originalExitCode;
+  }
+  assert.equal(exitCode, 1);
+  assert.deepEqual(lines, [
+    "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：",
+    "当前 Tracker：未设置",
+    "1. 本仓库用本地模式（推荐） → /flow tracker local",
+    "2. 本仓库用 GitHub → /flow tracker github",
+    "3. 所有仓库默认用本地模式（推荐） → /flow tracker local --global",
+    "4. 所有仓库默认用 GitHub → /flow tracker github --global",
+  ]);
+  assert.equal(io.calls.some(({ tool }) => tool !== "git"), false);
 });
 
 test("resumeFlow：ready 且 PR 冲突时补查 mergeable 并去掉 flow:ready", async () => {

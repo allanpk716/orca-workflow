@@ -9,7 +9,15 @@
 _Avoid_: pipeline, 管线, wave, 波次
 
 **Flow issue**:
-Flow 启动时建的 GitHub issue，是 Flow 的锚点：功能 Flow 的规格写在它的正文里，修复 Flow 的诊断报告也写在这里；票是它的子 issue。
+Flow 启动时在 Tracker 里建的 issue，是 Flow 的锚点：功能 Flow 的规格写在它的正文里，修复 Flow 的诊断报告也写在这里；票是它的子 issue。
+
+**Tracker**:
+存放 Flow issue、票、评论和标签的地方。有两种：GitHub tracker（GitHub Issues）和 Local tracker（本地模式）。每个仓库必须由用户明确选定一种，Flow 进行中不切换。
+_Avoid_: backend, 后端, 存储
+
+**本地模式**（Local mode）:
+仓库选定 Local tracker 时的工作方式：issue、票、评论和标签存放在本机、不提交的文件里；没有 PR 和 CI，合并在本地完成，不会自动 push。
+_Avoid_: 离线模式, offline mode
 
 **Flow ID**:
 Flow issue 的编号，一个 Flow 唯一且终身不变的标识。

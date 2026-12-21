@@ -564,3 +564,124 @@ export async function assertFlowClean(baseline = null) {
   assert.deepEqual(unexpected.branches, [], "flow branch remains");
   assert.deepEqual(unexpected.worktrees, [], "flow worktree remains");
 }
+
+export async function createLocalSmokeRepository() {
+  const root = (await run("mktemp", ["-d", "/tmp/orca-flow-local-XXXXXX"])).trim();
+  await git(["init", "--initial-branch", "main"], { cwd: root });
+  await git(["config", "user.name", "orca-e2e"], { cwd: root });
+  await git(["config", "user.email", "orca-e2e@example.invalid"], { cwd: root });
+  await fs.mkdir(path.join(root, "test"), { recursive: true });
+  await fs.writeFile(path.join(root, "greet.mjs"), [
+    "const args = process.argv.slice(2);",
+    "const name = args.find((arg) => !arg.startsWith(\"--\")) ?? \"world\";",
+    "console.log(`hello, ${name}`);",
+    "",
+  ].join("\n"), "utf8");
+  await fs.writeFile(path.join(root, "test/greet.test.mjs"), [
+    "import assert from \"node:assert/strict\";",
+    "import { execFile } from \"node:child_process\";",
+    "import test from \"node:test\";",
+    "import { promisify } from \"node:util\";",
+    "",
+    "const run = promisify(execFile);",
+    "test(\"greets the given name\", async () => {",
+    "  assert.equal((await run(process.execPath, [\"greet.mjs\", \"bob\"])).stdout.trim(), \"hello, bob\");",
+    "});",
+    "",
+  ].join("\n"), "utf8");
+  await git(["add", "--", "greet.mjs", "test/greet.test.mjs"], { cwd: root });
+  await git(["commit", "-m", "Seed local-mode smoke repository"], { cwd: root });
+  return (await git(["rev-parse", "--show-toplevel"], { cwd: root })).trim();
+}
+
+export async function localIssueView(context, flowId) {
+  return parseJsonOutput(await flowctl(context, ["issue", "show", String(flowId), "--json"]));
+}
+
+export async function cleanupLocalMode(context) {
+  if (!context) return [];
+  const errors = [];
+  const step = (label, task) => task().catch((error) => {
+    errors.push(`${label}: ${String(error.message).split("\n")[0]}`);
+    log(`local cleanup ${label} failed: ${String(error.message).split("\n")[0]}`);
+  });
+  const branch = context.flowId ? `flow-${context.flowId}` : null;
+
+  if (context.flowId) await step("flowctl stop", async () => {
+    const issue = await localIssueView(context, context.flowId);
+    const labels = issue.labels ?? [];
+    if (issue.state === "OPEN" && (labels.includes("flow:active") || labels.includes("flow:ready"))) {
+      await flowctl({ ...context, terminalHandle: null }, ["stop", String(context.flowId)], { timeout: 180_000 });
+    }
+  });
+  if (context.worktree) {
+    await step("close worktree terminals", () => orca([
+      "terminal", "close", "--worktree", `path:${context.worktree}`, "--all", "--json",
+    ], { timeout: 120_000 }));
+  }
+  await step("close isolated terminal", () => closeTerminal(context.terminalHandle));
+  if (context.worktree) {
+    await step("remove worktree", () => orca([
+      "worktree", "rm", "--worktree", `path:${context.worktree}`, "--force", "--json",
+    ], { timeout: 180_000 }));
+  }
+  if (context.worktreeParent) {
+    await step("remove worktree parent", async () => {
+      try { await fs.rmdir(context.worktreeParent); }
+      catch (error) { if (error.code !== "ENOTEMPTY") throw error; }
+    });
+  }
+  if (branch !== null) {
+    await step("delete local branch", async () => {
+      try { await git(["branch", "-D", branch], { cwd: context.root }); }
+      catch (error) { if (!/branch.*not found/i.test(String(error.message))) throw error; }
+    });
+  }
+  if (context.root) {
+    await step("remove temporary repository", () => fs.rm(context.root, { recursive: true, force: true }));
+  }
+  await step("remove Route file", () => removeRoutesFile(context.routes));
+  return errors;
+}
+
+export function flowDesignHandle(issue) {
+  for (const comment of [...(issue.comments ?? [])].reverse()) {
+    const match = String(comment.body ?? "").match(/<!--\s*flow:design-session handle=(term_[^ ]+)/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+export async function answerDesign(issue, sent) {
+  const handle = flowDesignHandle(issue);
+  if (handle === null || hasDesignDone(issue.comments)) return;
+  if (!sent.has(handle)) sent.set(handle, { at: Date.now(), count: 0, lastAt: 0 });
+  const state = sent.get(handle);
+  if (state.count >= 3) return;
+  if (Date.now() - state.at < 20_000 || Date.now() - state.lastAt < 45_000) return;
+  const terminal = await readTerminal(handle, 120).catch(() => ({}));
+  const tail = String((terminal.tail ?? []).join("\n")).trimEnd().slice(-2500);
+  const asking = /[?？]|question|问题/.test(tail.split("\n").slice(-8).join("\n"));
+  if (!asking && Date.now() - state.at < 90_000) return;
+  log(`Design session asks a question; sending preset reply ${state.count + 1}/3`);
+  await sendTerminal(handle, PRESET_REPLY);
+  state.count += 1;
+  state.lastAt = Date.now();
+}
+
+export async function answerGates(runId, coordinatorHandle, sent) {
+  if (runId === null || coordinatorHandle === null) return;
+  for (const gate of await pendingGates(runId)) {
+    const id = String(gate.id ?? gate.gateId ?? "");
+    if (!id) continue;
+    if (!sent.has(id)) sent.set(id, { count: 0, lastAt: 0 });
+    const state = sent.get(id);
+    if (state.count >= 3 || Date.now() - state.lastAt < 30_000) continue;
+    const question = String(gate.question ?? gate.spec ?? gate.title ?? "");
+    const choice = /失败|failure|retry/i.test(question) ? "retry" : "pr";
+    log(`Gate pending (${question.slice(0, 100)}); replying ${choice}`);
+    await sendTerminal(coordinatorHandle, choice);
+    state.count += 1;
+    state.lastAt = Date.now();
+  }
+}

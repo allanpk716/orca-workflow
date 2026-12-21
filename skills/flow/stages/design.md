@@ -4,15 +4,15 @@
 {{WORKTREE}} 工作，不切分支，不写实现代码，不改 Flow issue 的标签。
 
 本次启动原因：{{REASON}}。原因为 resume 时，先读 Flow issue 正文、全部评论和已有子 issue：
-`gh issue view {{FLOW_ID}} --comments`；子 issue 用
-`gh api repos/{owner}/{repo}/issues/{{FLOW_ID}}/sub_issues`。从下一个还没
+`{{FLOWCTL}} issue show {{FLOW_ID}}`；子 issue 用
+`{{FLOWCTL}} issue tickets {{FLOW_ID}}`。从下一个还没
 定的问题接着问；已定的不重问，已建的票不重建。
 
 原因为 change_request 时，是实现中途改需求：先读 Flow issue 正文（原规格）、
 最后一条以 `<!-- flow:change-request -->` 开头的评论（用户原话）和全部子
 issue。只围绕这次改动 grill，然后修订 Flow issue 正文（原规格保留，写明改了
 什么），增删票：新票照下面的方式建；作废的开着的票用
-`gh issue close <票号> --reason "not planned" --comment "<原因>"` 关闭；已关闭的
+`{{FLOWCTL}} issue close <票号> --reason not-planned --comment "<原因>"` 关闭；已关闭的
 票一律不动，受影响时建新票补；开着且仍有效的票可以改正文。
 
 依次使用三个技能，先读各自的 SKILL.md（它们不会自动出现在技能列表里）：
@@ -23,12 +23,12 @@ issue。只围绕这次改动 grill，然后修订 Flow issue 正文（原规格
 
 {{SKILLS_DIR}}/to-tickets/SKILL.md
 
-每定下一轮结论，就用 `gh issue comment {{FLOW_ID}}` 追加一条自由格式的
-讨论记录。需要改 GLOSSARY 或 ADR 时，改当前 Flow 分支并提交，提交说明带
+每定下一轮结论，就用 `{{FLOWCTL}} issue comment {{FLOW_ID}} --body-file -`
+追加一条自由格式的讨论记录。需要改 GLOSSARY 或 ADR 时，改当前 Flow 分支并提交，提交说明带
 `Refs #{{FLOW_ID}}`。
 
 to-spec 偏离：把规格写入 Flow issue 正文
-（`gh issue edit {{FLOW_ID}} --body-file -`），原始需求保留为正文开头的
+（`{{FLOWCTL}} issue edit {{FLOW_ID}} --body-file -`），原始需求保留为正文开头的
 引用，不要新开 issue。规格拆出两张及以上票时，正文单独写一节
 「共享约定」，写死多票共用的标识符、函数签名、数据字段、标签和评
 论标记、用户可见文案；没有共用的写「无」，只有一张票时省略。
@@ -40,8 +40,9 @@ to-spec 偏离：把规格写入 Flow issue 正文
 写进规格的「后续人工事项」一节。
 
 to-tickets 偏离：每张票用
-`gh issue create --parent {{FLOW_ID}} [--blocked-by <票号,...>]` 建成子
-issue，按依赖先后建（被依赖的先建）；只用 GitHub 原生依赖。普通票不打
+`{{FLOWCTL}} issue new --title "<标题>" --body-file - --parent {{FLOW_ID}}`
+建成子 issue，按依赖先后建（被依赖的先建）；需要阻塞关系时给同一条命令
+追加 `--blocked-by <票号,...>`，只用 Tracker 原生依赖。普通票不打
 `flow:*` 或 `stage:*` 标签；人工票建票时加 `--label ready-for-human`，
 仍不打 `flow:*` 或 `stage:*` 标签。拆出两张及以上票而规格还没有
 「共享约定」一节时，先补进规格再建票。规格有「共享约定」一节时，

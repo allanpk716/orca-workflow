@@ -1,112 +1,91 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { callGh, callOrca, ticketsFromGraphql } from "../skills/flow/flowctl.mjs";
+import { callGh, callOrca } from "../skills/flow/flowctl.mjs";
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
 
-test("gh issue view keeps the Flow snapshot fields", async () => {
-  const issue = JSON.parse(
-    await callGh(["issue", "view", "1", "--json", "labels,state,body,title,url,comments"]),
-  );
+const tracker = githubTracker({ gh: callGh });
+const FLOW_ISSUE = 89; // 有评论、子 issue 和依赖的活跃 Flow，字段覆盖最全。
 
+test("github tracker getIssue keeps the Flow snapshot fields", async () => {
+  const issue = await tracker.getIssue(FLOW_ISSUE);
+
+  assert.equal(issue.number, FLOW_ISSUE);
   assert.equal(typeof issue.title, "string");
   assert.ok(issue.title.length > 0);
   assert.ok(["OPEN", "CLOSED"].includes(issue.state));
   assert.equal(typeof issue.body, "string");
   assert.match(issue.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/);
   assert.ok(Array.isArray(issue.labels));
-  for (const label of issue.labels) {
-    assert.equal(typeof label.name, "string");
-    assert.ok(label.name.length > 0);
-  }
+  for (const label of issue.labels) assert.equal(typeof label, "string");
+  assert.ok(issue.parent === null || typeof issue.parent === "number");
   assert.ok(Array.isArray(issue.comments));
+  assert.ok(issue.comments.length > 0);
   for (const comment of issue.comments) {
+    assert.ok(comment.id === null || ["string", "number"].includes(typeof comment.id));
     assert.equal(typeof comment.body, "string");
+    assert.ok(comment.createdAt === null || typeof comment.createdAt === "string");
+    assert.ok(comment.url === null || /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+#issuecomment-\d+$/.test(comment.url));
   }
 });
 
-test("gh graphql sub-issues keep the ticket snapshot fields", async () => {
-  const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){subIssues(first:100){nodes{number state labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
-  const result = JSON.parse(await callGh([
-    "api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", "number=1", "-f", `query=${query}`,
-  ]));
-  const nodes = result.data.repository.issue.subIssues.nodes;
-  assert.ok(Array.isArray(nodes));
-  assert.ok(nodes.length > 0);
-  for (const node of nodes) {
-    assert.equal(typeof node.number, "number");
-    assert.ok(["OPEN", "CLOSED"].includes(node.state));
-    assert.ok(Array.isArray(node.labels.nodes));
-    for (const label of node.labels.nodes) assert.equal(typeof label.name, "string");
-    assert.ok(Array.isArray(node.blockedBy.nodes));
-    for (const blocker of node.blockedBy.nodes) assert.equal(typeof blocker.number, "number");
-  }
-  assert.deepEqual(ticketsFromGraphql(result), nodes.map((node) => ({
-    number: node.number,
-    state: node.state.toLowerCase() === "closed" ? "closed" : "open",
-    skipped: node.labels.nodes.some((label) => label.name === "flow:skipped"),
-    human: node.labels.nodes.some((label) => label.name === "ready-for-human"),
-    blockedBy: node.blockedBy.nodes.map((entry) => entry.number),
-  })));
-});
-
-test("gh pr list by Flow branch returns the fields flowctl reads", async () => {
-  const prs = JSON.parse(
-    await callGh(["pr", "list", "--head", "flow-999999", "--state", "all", "--json", "number,url,state", "--limit", "1"]),
-  );
-  assert.ok(Array.isArray(prs));
-  assert.equal(prs.length, 0);
-
-  const toy = JSON.parse(
-    await callGh(["-R", "allanpk716/orca-workflow-toy", "pr", "list", "--head", "flow-26", "--state", "all", "--json", "number,url,state", "--limit", "1"]),
-  );
-  assert.equal(toy.length, 1);
-  assert.equal(typeof toy[0].number, "number");
-  assert.match(toy[0].url, /^https:\/\/github\.com\/allanpk716\/orca-workflow-toy\/pull\/\d+$/);
-  assert.ok(["OPEN", "CLOSED", "MERGED"].includes(toy[0].state));
-
-  const detail = JSON.parse(
-    await callGh(["-R", "allanpk716/orca-workflow-toy", "pr", "view", String(toy[0].number), "--json", "number,url,state,isDraft,mergeable,statusCheckRollup"]),
-  );
-  assert.equal(typeof detail.isDraft, "boolean");
-  assert.ok(["MERGEABLE", "CONFLICTING", "UNKNOWN"].includes(detail.mergeable));
-  assert.ok(Array.isArray(detail.statusCheckRollup));
-});
-
-test("gh label list and issue list by label keep the Flow fields", async () => {
-  const labels = JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"]));
-  assert.ok(Array.isArray(labels));
-  assert.ok(labels.length > 0);
-  for (const label of labels) {
-    assert.equal(typeof label.name, "string");
-    assert.ok(label.name.length > 0);
+test("github tracker lists tickets, summary, and issue states", async () => {
+  const tickets = await tracker.listTickets(FLOW_ISSUE);
+  assert.ok(Array.isArray(tickets));
+  assert.ok(tickets.length > 0);
+  for (const ticket of tickets) {
+    assert.equal(typeof ticket.number, "number");
+    assert.ok(["OPEN", "CLOSED"].includes(ticket.state));
+    assert.equal(typeof ticket.title, "string");
+    assert.match(ticket.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/);
+    assert.ok(Array.isArray(ticket.labels));
+    assert.ok(Array.isArray(ticket.blockedBy));
+    for (const blocker of ticket.blockedBy) assert.equal(typeof blocker, "number");
   }
 
-  const active = JSON.parse(
-    await callGh(["issue", "list", "--state", "open", "--label", "flow:active", "--json", "number,title,labels,url"]),
-  );
-  assert.ok(Array.isArray(active));
-  // 当前仓库没有进行中的 Flow；用玩具仓库的同类查询覆盖非空行的字段形状。
-  const rows = JSON.parse(
-    await callGh(["-R", "allanpk716/orca-workflow-toy", "issue", "list", "--state", "closed", "--label", "flow:done", "--json", "number,title,labels,url"]),
-  );
-  assert.ok(rows.length > 0);
-  for (const issue of rows) {
-    assert.equal(typeof issue.number, "number");
-    assert.equal(typeof issue.title, "string");
-    assert.ok(Array.isArray(issue.labels));
-    for (const label of issue.labels) assert.equal(typeof label.name, "string");
-    assert.match(issue.url, /^https:\/\/github\.com\/allanpk716\/orca-workflow-toy\/issues\/\d+$/);
-  }
-});
-
-test("gh issue sub_issues_summary keeps the ticket counters", async () => {
-  const summary = JSON.parse(
-    await callGh(["api", "repos/allanpk716/orca-workflow-toy/issues/26", "--jq", ".sub_issues_summary"]),
-  );
+  const summary = await tracker.ticketSummary(FLOW_ISSUE);
   assert.equal(typeof summary.completed, "number");
   assert.equal(typeof summary.total, "number");
   assert.ok(summary.total > 0);
   assert.ok(summary.completed <= summary.total);
+
+  const states = await tracker.issueStates([FLOW_ISSUE, 999999]);
+  assert.ok(states instanceof Map);
+  assert.ok(["OPEN", "CLOSED"].includes(states.get(FLOW_ISSUE)));
+  assert.equal(states.get(999999), null);
+});
+
+test("github tracker listIssues and ref keep the Flow fields", async () => {
+  const rows = await tracker.listIssues({ state: "closed", label: "flow:done" });
+  assert.ok(Array.isArray(rows));
+  assert.ok(rows.length > 0);
+  for (const issue of rows) {
+    assert.equal(typeof issue.number, "number");
+    assert.equal(typeof issue.title, "string");
+    assert.ok(["OPEN", "CLOSED"].includes(issue.state));
+    assert.ok(Array.isArray(issue.labels));
+    assert.ok(issue.labels.includes("flow:done"));
+    assert.match(issue.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/);
+    assert.ok(issue.parent === null || typeof issue.parent === "number");
+  }
+
+  const issue = await tracker.getIssue(FLOW_ISSUE);
+  assert.equal(tracker.ref(FLOW_ISSUE), issue.url);
+  assert.match(tracker.ref(FLOW_ISSUE + 1), /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/);
+});
+
+test("github tracker finds merged and missing pull requests read-only", async () => {
+  assert.equal(tracker.kind, "github");
+  assert.equal(tracker.supportsPullRequests, true);
+  await tracker.check();
+
+  const merged = await tracker.findPullRequest("flow-77");
+  assert.ok(merged !== null);
+  assert.equal(typeof merged.number, "number");
+  assert.match(merged.url, /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/);
+  assert.ok(["OPEN", "CLOSED", "MERGED"].includes(merged.state));
+
+  assert.equal(await tracker.findPullRequest("flow-999999"), null);
 });
 
 test("orchestration run-list and task-list keep the Flow fields", async () => {

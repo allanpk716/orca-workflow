@@ -1,0 +1,1224 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+import { localTracker } from "../skills/flow/tracker-local.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
+import {
+  MATTPCCOCK_SKILLS,
+  collectSnapshot,
+  collectStatus,
+  decideNext,
+  dispatchTemplateValues,
+  mergeFlow,
+  parseRoutes,
+  renderDispatchSpec,
+  resumeFlow,
+  runStart,
+  statusFlows,
+} from "../skills/flow/flowctl.mjs";
+
+const exec = promisify(execFile);
+const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
+
+async function git(args, cwd) {
+  const { stdout } = await exec("git", args, { cwd });
+  return stdout;
+}
+
+const runGit = (...args) => git(...args);
+
+async function repository() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-local-"));
+  await git(["init", "--initial-branch=main"], root);
+  await git(["config", "user.name", "Test User"], root);
+  await git(["config", "user.email", "test@example.invalid"], root);
+  await git(["config", "flow.tracker", "local"], root);
+  await fs.writeFile(path.join(root, "README.md"), "# fixture\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "initial"], root);
+  return root;
+}
+
+async function originRepository() {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "flow-local-origin-"));
+  const origin = path.join(directory, "origin.git");
+  const root = path.join(directory, "clone");
+  await git(["init", "--bare", "--initial-branch=main", origin], directory);
+  await git(["clone", origin, root], directory).catch(() => {});
+  await git(["config", "user.name", "Test User"], root);
+  await git(["config", "user.email", "test@example.invalid"], root);
+  await git(["config", "flow.tracker", "local"], root);
+  await fs.writeFile(path.join(root, "README.md"), "# fixture\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "initial"], root);
+  await git(["push", "-u", "origin", "main"], root);
+  return root;
+}
+
+async function preflightEnvironment(root, { oldGit = false } = {}) {
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const config = path.join(root, "config");
+  const routes = path.join(config, "routes");
+  const upstream = path.join(home, ".agents", "mattpocock-skills");
+  await Promise.all([
+    fs.mkdir(path.join(home, ".claude", "skills"), { recursive: true }),
+    fs.mkdir(path.join(home, ".agents", "skills"), { recursive: true }),
+    fs.mkdir(upstream, { recursive: true }),
+    fs.mkdir(bin, { recursive: true }),
+    fs.mkdir(config, { recursive: true }),
+  ]);
+  await fs.symlink(path.resolve("skills/flow"), path.join(home, ".claude", "skills", "flow"));
+  await fs.symlink(path.resolve("skills/flow"), path.join(home, ".agents", "skills", "flow"));
+  for (const name of MATTPCCOCK_SKILLS) {
+    await fs.mkdir(path.join(upstream, name), { recursive: true });
+    await fs.symlink(path.join(upstream, name), path.join(home, ".agents", "skills", name));
+  }
+  await fs.writeFile(routes, ROUTE_TABLE_TEXT, "utf8");
+  await fs.writeFile(path.join(bin, "gh"), "#!/bin/sh\necho 'unexpected gh call' >&2\nexit 99\n");
+  await fs.writeFile(
+    path.join(bin, "orca"),
+    [
+      "#!/bin/sh",
+      'case "$1:$2" in',
+      `agent:installed) echo '{"ok":true,"result":{"agents":[{"id":"claude"}]}}' ;;`,
+      'agent:models)',
+      '  case "$*" in',
+      '    "agent models --agent claude --json")',
+      '      echo \'{"ok":true,"result":{"agent":"claude","models":[{"id":"sonnet","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]},{"id":"opus","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}\' ;;',
+      '    *) exit 3 ;;',
+      '  esac',
+      '  ;;',
+      `repo:show) echo '{"ok":true,"result":{}}' ;;`,
+      `orchestration:run-current) echo '{"ok":true,"result":{"runId":"run_1"}}' ;;`,
+      `orchestration:run-list) echo '{"ok":true,"result":{"runs":[]}}' ;;`,
+      `orchestration:task-list) echo '{"ok":true,"result":{"tasks":[]}}' ;;`,
+      `orchestration:worker-list) echo '{"ok":true,"result":{"workers":[]}}' ;;`,
+      `orchestration:gate-list) echo '{"ok":true,"result":{"gates":[]}}' ;;`,
+      "*) exit 2 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+  );
+  if (oldGit) {
+    await fs.writeFile(
+      path.join(bin, "git"),
+      [
+        "#!/bin/sh",
+        'if [ "$*" = "--version" ]; then echo "git version 2.37.0"; exit 0; fi',
+        'if [ "$*" = "config --show-scope --get flow.tracker" ]; then echo "local local"; exit 0; fi',
+        'if [ "$*" = "rev-parse --show-toplevel" ]; then printf \'%s\\n\' "$PREFLIGHT_ROOT"; exit 0; fi',
+        'if [ "$*" = "rev-parse --git-common-dir" ]; then printf \'%s/.git\\n\' "$PREFLIGHT_ROOT"; exit 0; fi',
+        'if [ "$*" = "config user.name" ]; then echo "Test User"; exit 0; fi',
+        'if [ "$*" = "config user.email" ]; then echo "test@example.invalid"; exit 0; fi',
+        'if [ "$*" = "remote get-url origin" ]; then exit 1; fi',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+  }
+  for (const name of ["gh", "orca", ...(oldGit ? ["git"] : [])]) await fs.chmod(path.join(bin, name), 0o755);
+  return {
+    env: {
+      ...process.env,
+      HOME: home,
+      XDG_CONFIG_HOME: config,
+      FLOW_ROUTES_FILE: routes,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      PREFLIGHT_ROOT: root,
+      GIT_CONFIG_GLOBAL: path.join(root, "empty-git-config"),
+      GIT_CONFIG_NOSYSTEM: "1",
+    },
+  };
+}
+
+async function readyRepository(conflict, stage = "review") {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  await tracker.createIssue({
+    title: "本地模式",
+    body: "<!-- flow:base-branch=main -->",
+    labels: ["flow:feature", "flow:ready", `stage:${stage}`],
+  });
+  await git(["switch", "-c", "flow-1"], root);
+  await fs.writeFile(path.join(root, "README.md"), conflict ? "# branch\n" : "# branch\nnew\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "ticket #1 Refs #1: done"], root);
+  if (conflict) {
+    await git(["switch", "main"], root);
+    await fs.writeFile(path.join(root, "README.md"), "# main\n");
+    await git(["add", "."], root);
+    await git(["commit", "--message", "base moves"], root);
+  }
+  return root;
+}
+
+async function mergeableRepository() {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  await tracker.createIssue({
+    title: "本地模式",
+    body: "<!-- flow:base-branch=main -->",
+    labels: ["flow:feature", "flow:ready", "stage:review"],
+  });
+  await tracker.createIssue({
+    title: "放弃的票",
+    body: "后来不需要了",
+    labels: ["flow:skipped"],
+    parent: 1,
+  });
+  await git(["switch", "-c", "flow-1"], root);
+  await fs.writeFile(path.join(root, "local.txt"), "local\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "ticket #1 Refs #1: done"], root);
+  await git(["switch", "main"], root);
+  return { root, tracker };
+}
+
+async function finishingRepository() {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  await tracker.createIssue({
+    title: "本地模式",
+    body: "<!-- flow:base-branch=main -->",
+    labels: ["flow:feature", "flow:active", "stage:review"],
+  });
+  await tracker.addComment(1, "<!-- flow:review round=1 findings=0 tradeoff=no -->\n审查通过");
+  await git(["switch", "-c", "flow-1"], root);
+  await fs.writeFile(path.join(root, "local.txt"), "local\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "ticket #1 Refs #1: done"], root);
+  await git(["switch", "main"], root);
+  return { root, tracker };
+}
+
+async function rebaseRepository() {
+  const root = await originRepository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  await tracker.createIssue({
+    title: "本地模式",
+    body: "<!-- flow:base-branch=main -->",
+    labels: ["flow:feature", "flow:active", "stage:pr"],
+  });
+  const worktree = path.join(root, "flow-1");
+  await git(["worktree", "add", worktree, "-b", "flow-1"], root);
+  await fs.writeFile(path.join(worktree, "local.txt"), "local\n");
+  await git(["add", "."], worktree);
+  await git(["commit", "--message", "ticket #1 Refs #1: done"], worktree);
+  return root;
+}
+
+async function advanceOrigin(root) {
+  const second = path.join(path.dirname(root), "second");
+  await git(["clone", path.join(path.dirname(root), "origin.git"), second], path.dirname(root));
+  await git(["config", "user.name", "Upstream User"], second);
+  await git(["config", "user.email", "upstream@example.invalid"], second);
+  await fs.writeFile(path.join(second, "upstream.txt"), "upstream\n");
+  await git(["add", "."], second);
+  await git(["commit", "--message", "upstream change"], second);
+  await git(["push", "origin", "main"], second);
+}
+
+async function halfMergedRepository() {
+  const { root, tracker } = await mergeableRepository();
+  await git(["switch", "main"], root);
+  await git(["merge", "--squash", "flow-1"], root);
+  await git(["commit", "--message", "本地模式 (#1)\n\nRefs #1\n\n放下的票：\n- #2 放弃的票"], root);
+  return { root, tracker };
+}
+
+async function dispatchEnvironment(root, gitLog) {
+  const specLog = path.join(root, "spec.log");
+  const bin = path.join(root, "dispatch-bin");
+  const workerStart =
+    '{"ok":true,"result":{"runId":"run_1","taskId":"task_1","dispatchId":"ctx_1"}}';
+  await fs.mkdir(bin, { recursive: true });
+  await fs.writeFile(path.join(bin, "gh"), "#!/bin/sh\necho 'unexpected gh call' >&2\nexit 99\n");
+  await fs.writeFile(
+    path.join(bin, "orca"),
+    [
+      "#!/bin/sh",
+      'case "$1:$2" in',
+      `orchestration:run-current) echo '{"ok":true,"result":{"runId":"run_1"}}' ;;`,
+      `orchestration:worker-start) cat > "$SPEC_LOG"; echo '${workerStart}' ;;`,
+      "*) exit 2 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+  );
+  await fs.writeFile(
+    path.join(bin, "git"),
+    [
+      "#!/bin/sh",
+      'printf \'%s\\n\' "$*" >> "$GIT_LOG"',
+      'exec /usr/bin/git "$@"',
+      "",
+    ].join("\n"),
+  );
+  for (const name of ["gh", "orca", "git"]) await fs.chmod(path.join(bin, name), 0o755);
+  return {
+    ...process.env,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    GIT_LOG: gitLog,
+    SPEC_LOG: specLog,
+  };
+}
+
+function fakeOrca(root, calls) {
+  return async (command, args) => {
+    calls.push({ command, args });
+    if (command !== "worktree" || args[0] !== "create") return {};
+    const value = (flag) => args[args.indexOf(flag) + 1];
+    const worktree = path.join(root, value("--name"));
+    await git(["worktree", "add", worktree, "-b", value("--branch"), value("--base-branch")], root);
+    return { worktree };
+  };
+}
+
+async function captureStart(root) {
+  const calls = { orca: [], launch: [] };
+  const gitCalls = [];
+  const gitIo = async (args, options = {}) => {
+    gitCalls.push(args.join(" "));
+    return git(args, options.cwd ?? root);
+  };
+  const launch = async (...args) => {
+    calls.launch.push(args);
+  };
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await runStart("feature", ["加一个本地模式开关"], {
+      trackerSetting: { kind: "local", scope: "local" },
+      git: gitIo,
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: fakeOrca(root, calls.orca),
+      launch,
+      preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
+    });
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+  }
+  return { calls, gitCalls, lines };
+}
+
+test("local start creates a local Flow issue and worktree without GitHub", async () => {
+  const root = await repository();
+  try {
+    const { calls, gitCalls, lines } = await captureStart(root);
+    const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+    const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "1", "issue.md"), "utf8");
+    const nextId = await fs.readFile(path.join(commonDir, "flow", "next-id"), "utf8");
+    const worktrees = await git(["worktree", "list", "--porcelain"], root);
+
+    assert.equal(nextId, "2\n");
+    assert.match(issue, /^---\n/);
+    assert.match(issue, /labels: \["flow:feature","flow:active","stage:design"\]/);
+    assert.match(worktrees, /branch refs\/heads\/flow-1/);
+    assert.deepEqual(calls.launch, [
+      [1, "/flow issue show 1", path.join(await fs.realpath(root), "flow-1"), parseRoutes(ROUTE_TABLE_TEXT)],
+    ]);
+    assert.equal(lines.includes("Issue: /flow issue show 1"), true);
+    assert.equal(gitCalls.includes("fetch origin main"), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local start with an origin fast-forwards the local base and branches from it", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    const { calls, gitCalls } = await captureStart(root);
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const base = create.args[create.args.indexOf("--base-branch") + 1];
+
+    assert.equal(base, "main");
+    assert.equal(gitCalls.includes("fetch origin main"), true);
+    assert.equal(gitCalls.includes("merge --ff-only origin/main"), true);
+    assert.equal(
+      (await git(["rev-parse", "main"], root)).trim(),
+      (await git(["rev-parse", "origin/main"], root)).trim(),
+    );
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local start creates a missing local base branch from origin", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await git(["switch", "-c", "dev"], root);
+    await git(["branch", "-D", "main"], root);
+    const { calls, gitCalls } = await captureStart(root);
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const base = create.args[create.args.indexOf("--base-branch") + 1];
+
+    assert.equal(base, "main");
+    assert.equal(gitCalls.includes("branch main origin/main"), true);
+    assert.equal(
+      (await git(["rev-parse", "main"], root)).trim(),
+      (await git(["rev-parse", "origin/main"], root)).trim(),
+    );
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local start refuses when the local base cannot fast-forward to origin", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await fs.writeFile(path.join(root, "local-only.txt"), "local\n");
+    await git(["add", "."], root);
+    await git(["commit", "--message", "local divergence"], root);
+    await assert.rejects(
+      () => captureStart(root),
+      /本地 base 分支 main 不能快进到 origin\/main；下一步：先处理本地与远程的分叉，再重试/,
+    );
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "local divergence");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local start without an origin uses the current branch as base", async () => {
+  const root = await repository();
+  try {
+    await git(["branch", "-m", "trunk"], root);
+    const { calls, gitCalls } = await captureStart(root);
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const base = create.args[create.args.indexOf("--base-branch") + 1];
+
+    assert.equal(base, "trunk");
+    assert.equal(gitCalls.includes("fetch origin trunk"), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local adopt labels the Flow issue with separate labels", async () => {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await tracker.createIssue({ title: "已有 bug", body: "正文", labels: ["bug"] });
+    await runStart("adopt", ["1"], {
+      trackerSetting: { kind: "local", scope: "local" },
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: fakeOrca(root, []),
+      launch: async () => {},
+      preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.deepEqual(issue.labels, ["bug", "flow:fix", "flow:active", "stage:diagnose"]);
+    assert.equal(lines.includes("Issue: /flow issue show 1"), true);
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local review success finishes without a PR stage", () => {
+  const snapshot = {
+    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "本地模式" },
+    tickets: [],
+    reviews: [{ round: 1, findings: 0, tradeoff: false, url: "/flow issue show 1" }],
+    progress: null,
+    awaitHumans: [],
+    pendingGate: null,
+    commits: 1,
+    commitRefs: [1],
+    fixRounds: [],
+    recentCommits: [{ sha: "1234567", subject: "ticket #1 Refs #1: done" }],
+    pr: null,
+    supportsPullRequests: false,
+    gateChoices: [],
+    designDone: false,
+    changeRequested: false,
+    designSessions: [],
+    lastEvent: null,
+    routes: parseRoutes(ROUTE_TABLE_TEXT),
+    run: { id: "run_1" },
+    tasks: [],
+    baseBranch: "main",
+  };
+
+  assert.deepEqual(decideNext(snapshot), { type: "finish" });
+});
+
+test("local review gate offers merging instead of opening a PR", () => {
+  const snapshot = {
+    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "本地模式" },
+    tickets: [],
+    reviews: [{
+      round: 5,
+      findings: 1,
+      tradeoff: false,
+      url: "/flow issue show 1",
+      summaries: [{ text: "[次要] 样式问题（修复：小）" }],
+    }],
+    progress: null,
+    awaitHumans: [],
+    pendingGate: null,
+    commits: 1,
+    commitRefs: [1],
+    fixRounds: [],
+    recentCommits: [{ sha: "1234567", subject: "ticket #1 Refs #1: done" }],
+    pr: null,
+    supportsPullRequests: false,
+    gateChoices: [],
+    designDone: false,
+    changeRequested: false,
+    designSessions: [],
+    lastEvent: null,
+    routes: parseRoutes(ROUTE_TABLE_TEXT),
+    run: { id: "run_1" },
+    tasks: [],
+    baseBranch: "main",
+  };
+  const action = decideNext(snapshot);
+
+  assert.equal(action.type, "open_gate");
+  assert.equal(action.options[0].label, "带遗留 findings 合并");
+  assert.match(action.question, /带遗留 findings 合并/);
+});
+
+test("local ready status uses merge-tree to choose merge or resume", async () => {
+  for (const conflict of [false, true]) {
+    const root = await readyRepository(conflict);
+    const gitCalls = [];
+    try {
+      const lines = await collectStatus({
+        trackerSetting: { kind: "local", scope: "local" },
+        cwd: root,
+        cleanup: false,
+        git: async (args, options = {}) => {
+          gitCalls.push(args.join(" "));
+          return git(args, options.cwd ?? root);
+        },
+        gh: async () => {
+          throw new Error("unexpected gh call");
+        },
+        orca: async () => ({}),
+      });
+      const action = conflict ? "/flow resume 1" : "/flow merge 1";
+      assert.equal(lines.some((line) => line.includes(action)), true, JSON.stringify(lines));
+      assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("local merge squash-merges, cleans up, and never pushes", async () => {
+  const { root, tracker } = await mergeableRepository();
+  const gitCalls = [];
+  try {
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const message = (await git(["log", "-1", "--format=%B"], root)).trimEnd().split("\n");
+    const issue = await tracker.getIssue(1);
+
+    assert.deepEqual(message, ["本地模式 (#1)", "", "Refs #1", "", "放下的票：", "- #2 放弃的票"]);
+    assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8"), "local\n");
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(lines.includes("已合并到本地 main"), true);
+    assert.equal(gitCalls.some((call) => call.startsWith("push")), false);
+    await assert.rejects(
+      () => git(["rev-parse", "--verify", "refs/heads/flow-1"], root),
+      /unknown revision|Needed a single revision/,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge rerun after a failed cleanup finishes without a duplicate commit", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  try {
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(lines.includes("已合并到本地 main"), true);
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(commits, "2");
+    await assert.rejects(
+      () => git(["rev-parse", "--verify", "refs/heads/flow-1"], root),
+      /unknown revision|Needed a single revision/,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge rerun after cleanup deleted the branch finishes the remaining steps", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  await git(["branch", "-D", "flow-1"], root);
+  try {
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(lines.includes("已合并到本地 main"), true);
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(commits, "2");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local status finishes cleanup for an already merged Flow", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  const gitCalls = [];
+  try {
+    const lines = await collectStatus({
+      trackerSetting: { kind: "local", scope: "local" },
+      cwd: root,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(lines.some((line) => line.includes("已合并，已清理")), true, JSON.stringify(lines));
+    assert.equal(gitCalls.some((call) => call.startsWith("push")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local status recovers when cleanup already deleted the branch", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  await git(["branch", "-D", "flow-1"], root);
+  try {
+    const lines = await collectStatus({
+      trackerSetting: { kind: "local", scope: "local" },
+      cwd: root,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(lines.some((line) => line.includes("已合并，已清理")), true, JSON.stringify(lines));
+    assert.equal(lines.some((line) => line.includes("冲突")), false, JSON.stringify(lines));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local status reports a stopped Flow after its branch was deleted", async () => {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitCalls = [];
+  try {
+    await tracker.createIssue({
+      title: "本地模式",
+      body: "<!-- flow:base-branch=main -->",
+      labels: ["flow:fix", "flow:stopped", "stage:implement"],
+    });
+    const issue = await tracker.getIssue(1);
+
+    const lines = await statusFlows([issue], {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        if (args[0] === "merge-tree")
+          throw new Error("merge-tree: flow-1 - not something we can merge");
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+
+    assert.deepEqual(lines, ["#1  fix  本地模式  stage:implement  票 -  已停止 → /flow resume 1"]);
+    assert.equal(gitCalls.some((call) => call.startsWith("merge-tree")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge refuses when the main checkout is not clean", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(path.join(root, "unrelated.txt"), "unrelated\n");
+    await git(["add", "unrelated.txt"], root);
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: async (args, options = {}) => git(args, options.cwd ?? root),
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /主 checkout 有未提交或未跟踪改动，不能合并 Flow #1；下一步：先处理这些改动，再 \/flow merge 1/,
+    );
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(issue.state, "OPEN");
+    assert.equal(commits, "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge switches the main checkout back to its original branch", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await git(["switch", "-c", "topic"], root);
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal(issue.state, "CLOSED");
+    assert.equal(lines.includes("已合并到本地 main"), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge restores the checkout when the commit is rejected", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(
+      path.join(root, ".git/hooks/pre-commit"),
+      "#!/bin/sh\necho 'hook rejected' >&2\nexit 1\n",
+    );
+    await fs.chmod(path.join(root, ".git/hooks/pre-commit"), 0o755);
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      try {
+        return await git(args, options.cwd ?? root);
+      } catch (error) {
+        throw new Error([error.stderr, error.stdout].filter(Boolean).join("\n").trim() || error.message);
+      }
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+    assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8").catch(() => "missing"), "missing");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge restores the checkout when a hook edits files before rejecting", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(
+      path.join(root, ".git/hooks/pre-commit"),
+      "#!/bin/sh\nprintf 'hook\\n' > local.txt\necho 'hook rejected' >&2\nexit 1\n",
+    );
+    await fs.chmod(path.join(root, ".git/hooks/pre-commit"), 0o755);
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      try {
+        return await git(args, options.cwd ?? root);
+      } catch (error) {
+        throw new Error([error.stderr, error.stdout].filter(Boolean).join("\n").trim() || error.message);
+      }
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+    assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8").catch(() => "missing"), "missing");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge reports tracker read failures as themselves", async () => {
+  const { root, tracker } = await mergeableRepository();
+  const failingTracker = {
+    ...tracker,
+    listTickets: async () => {
+      throw new Error("tracker read failed");
+    },
+  };
+  try {
+    await git(["switch", "-c", "topic"], root);
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker: failingTracker,
+          git: async (args, options = {}) => git(args, options.cwd ?? root),
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /^Error: tracker read failed$/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge keeps the commit failure when restoring fails", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      if (args[0] === "commit") throw new Error("hook rejected");
+      if (args[0] === "reset") throw new Error("reset failed");
+      return git(args, options.cwd ?? root);
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1；恢复原状失败：reset：reset failed/,
+    );
+
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local conflict resume activates the rebase path without remote operations", async () => {
+  const root = await readyRepository(true);
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const routesFile = path.join(root, "routes");
+  const gitCalls = [];
+  const launches = [];
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
+  const previousRoutes = process.env.FLOW_ROUTES_FILE;
+  process.env.FLOW_ROUTES_FILE = routesFile;
+  const gitIo = async (args, options = {}) => {
+    gitCalls.push(args.join(" "));
+    return runGit(args, options.cwd ?? root);
+  };
+  try {
+    const lines = await resumeFlow(1, {
+      trackerSetting: { kind: "local", scope: "local" },
+      tracker,
+      git: gitIo,
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async (command, args) => {
+        if (command === "worktree" && args[0] === "create") {
+          await runGit(["worktree", "add", path.join(root, "flow-1"), "flow-1"], root);
+          return { worktree: path.join(root, "flow-1") };
+        }
+        if (command === "orchestration" && args[0] === "run-current") return { runId: null };
+        if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
+        return {};
+      },
+      launch: async (...args) => {
+        launches.push(args);
+      },
+      preflight: async () => ({
+        routes: parseRoutes(ROUTE_TABLE_TEXT),
+        root,
+        text: ROUTE_TABLE_TEXT,
+      }),
+    });
+    const snapshot = await collectSnapshot(1, {
+      tracker,
+      git: gitIo,
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async (command, args) =>
+        command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+    });
+    const action = decideNext(snapshot);
+
+    assert.equal(lines.includes("Stage: pr"), true);
+    assert.equal(action.type, "dispatch");
+    assert.equal(action.rebase, true);
+    assert.equal(action.stage, "pr");
+    assert.equal(gitCalls.some((call) => call.startsWith("fetch") || call.startsWith("push")), false);
+    assert.equal(launches.length, 1);
+  } finally {
+    if (previousRoutes === undefined) delete process.env.FLOW_ROUTES_FILE;
+    else process.env.FLOW_ROUTES_FILE = previousRoutes;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local conflict resume at stage:pr keeps the stage label", async () => {
+  const root = await readyRepository(true, "pr");
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitIo = async (args, options = {}) => runGit(args, options.cwd ?? root);
+  await resumeFlow(1, {
+    trackerSetting: { kind: "local", scope: "local" },
+    tracker,
+    git: gitIo,
+    gh: async () => {
+      throw new Error("unexpected gh call");
+    },
+    orca: async (command, args) => {
+      if (command === "worktree" && args[0] === "create") {
+        await runGit(["worktree", "add", path.join(root, "flow-1"), "flow-1"], root);
+        return { worktree: path.join(root, "flow-1") };
+      }
+      if (command === "orchestration" && args[0] === "run-current") return { runId: null };
+      if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
+      return {};
+    },
+    launch: async () => {},
+    preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
+  });
+  const snapshot = await collectSnapshot(1, {
+    tracker,
+    git: gitIo,
+    gh: async () => {
+      throw new Error("unexpected gh call");
+    },
+    orca: async (command, args) =>
+      command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+    readRoutes: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT) }),
+  });
+  const action = decideNext(snapshot);
+  const issue = await tracker.getIssue(1);
+
+  assert.deepEqual(issue.labels, ["flow:feature", "stage:pr", "flow:active"]);
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.rebase, true);
+  assert.equal(action.stage, "pr");
+});
+
+test("local preflight succeeds without calling gh", async () => {
+  const root = await repository();
+  try {
+    const { env } = await preflightEnvironment(root);
+    const { stdout, stderr } = await exec(process.execPath, [flowctlPath, "preflight"], {
+      cwd: root,
+      env,
+    });
+
+    assert.equal(stdout, "preflight: ok\n");
+    assert.doesNotMatch(stderr, /unexpected gh call/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local preflight rejects a Git version without merge-tree --write-tree", async () => {
+  const root = await repository();
+  try {
+    const { env } = await preflightEnvironment(root, { oldGit: true });
+    let error;
+    try {
+      await exec(process.execPath, [flowctlPath, "preflight"], { cwd: root, env });
+    } catch (caught) {
+      error = caught;
+    }
+    assert.ok(error, "preflight should fail");
+
+    assert.match(error.stderr, /git version 2\.37\.0.*merge-tree --write-tree/);
+    assert.match(error.stderr, /升级 Git 到 2\.38 或更高/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local rebase and review templates use the local base and never push", async () => {
+  const issue = { url: "/flow issue show 1" };
+  const action = { stage: "pr", rebase: true };
+  const common = { repo: "/repo", worktree: "/worktrees/flow-1", skipped: "无", baseBranch: "main" };
+  const render = async (name, values) =>
+    renderDispatchSpec(
+      await fs.readFile(new URL(`../skills/flow/stages/${name}`, import.meta.url), "utf8"),
+      values,
+    );
+  const noOrigin = dispatchTemplateValues(1, issue, action, {
+    ...common,
+    baseRevision: "main",
+    fetchStep: "没有 origin，跳过 fetch",
+    pushStep: "不要 push：本地模式从不 push",
+  });
+  const withOrigin = dispatchTemplateValues(1, issue, action, {
+    ...common,
+    baseRevision: "main",
+    fetchStep: "git fetch origin main",
+    pushStep: "不要 push：本地模式从不 push",
+  });
+  const rebase = await render("rebase.md", noOrigin);
+  const review = await render("review.md", {
+    ...dispatchTemplateValues(1, issue, { stage: "review", round: 1 }, {
+      ...common,
+      baseRevision: "main",
+    }),
+  });
+
+  assert.match(rebase, /git rebase main/);
+  assert.match(rebase, /没有 origin，跳过 fetch/);
+  assert.doesNotMatch(rebase, /git push/);
+  assert.match(review, /git diff main\.\.\.HEAD/);
+  const rebaseWithOrigin = await render("rebase.md", withOrigin);
+  assert.match(rebaseWithOrigin, /git fetch origin main/);
+  assert.match(rebaseWithOrigin, /git rebase main/);
+  assert.doesNotMatch(rebaseWithOrigin, /git push/);
+  const ticketValues = dispatchTemplateValues(1, issue, { stage: "implement", ticket: 2 }, {
+    ...common,
+    ticketReference: "/flow issue show 2",
+  });
+  const designValues = dispatchTemplateValues(1, issue, { stage: "design" }, common);
+  assert.match(await render("design.md", designValues), /\/flow issue show 1/);
+  assert.match(await render("ticket.md", ticketValues), /ticket \/flow issue show 2/);
+});
+
+test("local rebase dispatch fetches the base branch with an origin and never pushes", async () => {
+  const root = await rebaseRepository();
+  const gitLog = path.join(root, "git.log");
+  try {
+    const action = {
+      type: "dispatch",
+      stage: "pr",
+      rebase: true,
+      attempt: 1,
+      route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    };
+    const { stdout, stderr } = await exec(
+      process.execPath,
+      [flowctlPath, "exec", "1", JSON.stringify(action)],
+      { cwd: root, env: await dispatchEnvironment(root, gitLog) },
+    );
+    const receipt = JSON.parse(stdout);
+    const calls = (await fs.readFile(gitLog, "utf8")).split("\n").filter(Boolean);
+    const spec = await fs.readFile(path.join(root, "spec.log"), "utf8");
+
+    assert.equal(receipt.dispatchId, "ctx_1");
+    assert.equal(calls.includes("fetch origin main"), true);
+    assert.equal(calls.includes("merge --ff-only origin/main"), true);
+    assert.match(spec, /git fetch origin main/);
+    assert.match(spec, /git rebase main/);
+    assert.doesNotMatch(spec, /git rebase origin\/main/);
+    assert.equal(calls.some((call) => call.startsWith("push")), false);
+    assert.doesNotMatch(stderr, /unexpected gh call/);
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local snapshot uses the local base as the shared revision with an origin", async () => {
+  const root = await rebaseRepository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitCalls = [];
+  try {
+    await collectSnapshot(1, {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async (command, args) =>
+        command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+      readRoutes: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT) }),
+    });
+
+    assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), true);
+    assert.equal(gitCalls.some((call) => call.startsWith("log main..refs/heads/flow-1")), true);
+    assert.equal(gitCalls.some((call) => call.startsWith("log origin/main..refs/heads/flow-1")), false);
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local finish marks a reviewed Flow ready without a PR", async () => {
+  const { root, tracker } = await finishingRepository();
+  try {
+    const { env } = await preflightEnvironment(root);
+    const { stdout, stderr } = await exec(
+      process.execPath,
+      [flowctlPath, "exec", "1", JSON.stringify({ type: "finish" })],
+      { cwd: root, env },
+    );
+    const receipt = JSON.parse(stdout);
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(receipt.finished, true);
+    assert.match(receipt.say, /Flow #1 已完成/);
+    assert.doesNotMatch(receipt.say, /PR/);
+    assert.equal(issue.state, "OPEN");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:ready"]);
+    assert.match(issue.comments.at(-1).body, /^<!-- flow:progress .* done=\d+ -->/);
+    assert.doesNotMatch(stderr, /unexpected gh call/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local progress reports update the same comment", async () => {
+  const { root, tracker } = await finishingRepository();
+  try {
+    const { env } = await preflightEnvironment(root);
+    for (const stage of ["implement", "review"]) {
+      const { stdout } = await exec(
+        process.execPath,
+        [flowctlPath, "exec", "1", JSON.stringify({ type: "set_stage", stage })],
+        { cwd: root, env },
+      );
+      assert.equal(JSON.parse(stdout).stage, stage);
+    }
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(issue.comments.length, 2);
+    assert.match(issue.comments.at(-1).body, /^<!-- flow:progress .* stages=implement@\d+@[^,]+,review@\d+@[^ ]+ -->/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local issue commands use the selected tracker from the CLI", async () => {
+  const root = await repository();
+  try {
+    const { env } = await preflightEnvironment(root);
+    const { stdout, stderr } = await exec(
+      process.execPath,
+      [flowctlPath, "issue", "new", "--title", "本地票", "--body-file", "/dev/null"],
+      { cwd: root, env },
+    );
+    const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+    const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "1", "issue.md"), "utf8");
+
+    assert.equal(stdout, "#1 /flow issue show 1\n");
+    assert.match(issue, /title: "本地票"/);
+    assert.doesNotMatch(stderr, /unexpected gh call/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

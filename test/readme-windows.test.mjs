@@ -41,6 +41,56 @@ async function readFile(relativePath) {
   return fsp.readFile(path.join(repoRoot, relativePath), "utf8");
 }
 
+async function readLocalModeSection() {
+  const readme = await readFile("README.md");
+  const localModeSection = readme.match(/## Local mode \(no GitHub\)\n\n([\s\S]*?)\n## Recommended workflow/)?.[1];
+  assert.ok(localModeSection, "README must have a Local mode section");
+  return localModeSection;
+}
+
+test("README documents Local mode setup, storage, commands, differences, and risks", async () => {
+  const localModeSection = await readLocalModeSection();
+  const normalized = localModeSection.replace(/\s+/g, " ");
+
+  for (const text of [
+    "During installation, choose a global default Tracker",
+    "skip and choose later",
+    "`/flow tracker`",
+    "1. Local for this repository",
+    "2. GitHub for this repository",
+    "3. Local everywhere",
+    "4. GitHub everywhere",
+    "`<git-common-dir>/flow/`",
+    "is not committed",
+    "all worktrees in the repository share it",
+    "`/flow issue new`, `/flow issue list`, `/flow issue show <ID>`, `/flow issue comment`, and `/flow issue close`",
+    "there is no PR or CI Stage",
+    "Review approval makes the Flow ready and `/flow merge <ID>` squash-merges it locally",
+    "never pushes",
+    "Flow fetches the base branch only when it opens or rebases the Flow",
+    "without an `origin`, it uses the local base branch directly",
+    "single machine",
+    "no backup",
+    "not visible on a phone",
+    "Deleting `.git` or cloning the repository again loses the Flow records",
+    "ADR 0013",
+  ]) {
+    assert.ok(normalized.includes(text), `Local mode documentation must include: ${text}`);
+  }
+});
+
+test("README marks gh as a GitHub-mode prerequisite only", async () => {
+  const readme = await readFile("README.md");
+  const ghStep = readme
+    .split("\n")
+    .find((line) => line === "### Step 8. [人工] Authenticate GitHub CLI with the device code");
+
+  assert.ok(ghStep, "README must document the GitHub CLI authentication step");
+  assert.match(readme, /repository uses the GitHub Tracker/);
+  assert.match(readme, /In Local mode, skip this step/);
+  assert.match(readme, /In Local mode, skip this step/);
+});
+
 test("README install checklist pins the UPSTREAM sha", async () => {
   const upstream = await readFile("UPSTREAM");
   const expectedSha = upstream.match(/^gitCommitSha=(.+)$/m)?.[1];

@@ -18,3 +18,4 @@ status: accepted
 - to-spec 调用时要额外说明「写进 Flow issue 的正文，不要新开 issue」，这是对上游技能的唯一一处偏离。
 - 补充（2026-12-17，#1/#9）：标签清单另含修复 Flow 的 `stage:diagnose`，以及 Ticket 被放下时打的 `flow:skipped`（票保持打开）。Worker 的重试计数与失败 Gate 的决定只存在当前 Run 的任务标题里（`attempt=N`），resume 建新 Run 后从 1 重新计数，属于「现在在跑什么」的视图，不是必须保留的状态。
 - 补充（2026-12-18，#13）：中途改需求时 Coordinator 写一条首行为 `<!-- flow:change-request -->` 的评论（用户原话），并把阶段标签改回 `stage:design`；设计是否完成按评论先后判断——最后一条 `flow:design-done` 晚于最后一条 `flow:change-request` 才算完成。作废的票以 not planned 关闭，已关闭的票不动。
+- 修订（2026-12-21，#89）：被 ADR 0013 修订，"GitHub"换成 Tracker（GitHub tracker 或 Local tracker），其余结论不变。

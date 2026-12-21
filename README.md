@@ -2,7 +2,7 @@
 
 orca-workflow is a thin workflow layer over Orca orchestration and the
 mattpocock skills. It starts a Flow, routes each Stage to the chosen agent and
-model, keeps progress in GitHub and git, and stops for human decisions at
+model, keeps progress in the selected Tracker and git, and stops for human decisions at
 Gates. The vocabulary is in `GLOSSARY.md`; the design decisions are in
 `docs/adr/`.
 
@@ -175,8 +175,9 @@ Code's shell snapshot does this), restart the agent session or run
 
 ### Step 8. [人工] Authenticate GitHub CLI with the device code
 
-Agent tells the human: "GitHub authentication must be completed with your
-account; I will start the device-code login and stop while you authorize it."
+Agent tells the human: "GitHub authentication is needed only when this
+repository uses the GitHub Tracker. In Local mode, skip this step. Otherwise I
+will start the device-code login and stop while you authorize it."
 
 Human does: run `gh auth login`; choose GitHub.com, HTTPS, and Login with a web
 browser, then open the printed URL, enter the printed device code, and approve
@@ -325,12 +326,15 @@ git config core.hooksPath .githooks
 mattpocock-skills source. It does not create a Route table. When the Route
 table is missing it prints the decision from Step 5 and a `routes init`
 command. The preset is already known by then, so run the `routes init` command
-shown above; skip it when `routes show` reports an existing table.
+shown above; skip it when `routes show` reports an existing table. On a TTY it
+also asks for the default Tracker: choose GitHub, Local, or skip; repository
+and global settings are described in “Local mode (no GitHub)”.
 
 ### Step 14. [agent] Run the environment checks
 
-The read-only doctor probes Node, git identity, `gh` auth, the Orca CLI, skill
-installs, the Route table, codex model-catalog coverage, and the UPSTREAM pin.
+The read-only doctor probes Node, git identity, GitHub `gh` auth (GitHub mode
+only), the Orca CLI, skill installs, the Route table, codex model-catalog
+coverage, and the UPSTREAM pin.
 It changes nothing and prints a per-item fix. `ok`, `warn`, and `skip` are safe
 to continue; `fail` must be fixed first.
 
@@ -343,14 +347,14 @@ node --test 'test/*.test.mjs'
 
 ### Step 15. [agent] Run repository preflight
 
-From the target repository (the GitHub repository that will use Flows), run
+From the target repository that will use Flows, run
 the absolute flowctl path:
 
 ```sh
 node ~/orca-workflow/skills/flow/flowctl.mjs preflight
 ```
 
-It rechecks Orca, `gh`, symlinks, and every Route against the model catalog,
+It rechecks Orca, `gh` (GitHub mode only), symlinks, and every Route against the model catalog,
 registers the repository with Orca, and creates Flow labels. Every failure
 prints its own fix. A new agent session is needed before `/flow` appears as a
 skill. In codex, use `$flow …` instead of `/flow …`; codex 0.164.0 does not
@@ -381,6 +385,49 @@ Last verified: 2026-12-21, Ubuntu 24.04 (fresh distro Ubuntu-24.04-3 on train306
 removes only symlinks owned by this repository; there is no legacy cleanup
 mode. New clones must run the `git config` command above so the pre-commit
 hook runs the L0 tests and budget check.
+
+## Local mode (no GitHub)
+
+Local mode stores Flow issues, tickets, comments, and labels in the repository
+instead of GitHub Issues. It is for a single machine and a repository that may
+have no remote at all. `gh` is not needed in this mode.
+
+Choose Local mode explicitly. During installation, choose a global default
+Tracker: GitHub or Local mode, or skip and choose later. In a repository,
+run `/flow tracker` to see the current Tracker and its source, then reply
+with a number:
+
+1. Local for this repository → `/flow tracker local`
+2. GitHub for this repository → `/flow tracker github`
+3. Local everywhere → `/flow tracker local --global`
+4. GitHub everywhere → `/flow tracker github --global`
+
+The setting is stored in git config as `flow.tracker`; option 1 or 2 writes it
+for the repository, while option 3 or 4 writes the global default. A repository
+setting overrides the global setting, and Flow commands ask you to choose before
+they start a Flow when no setting exists.
+
+Local data is kept under `<git-common-dir>/flow/`, which you can print with
+`git rev-parse --git-common-dir`. It is plain, human-readable markdown and JSON
+metadata, is not committed, and all worktrees in the repository share it.
+
+Use the `/flow issue new`, `/flow issue list`, `/flow issue show <ID>`,
+`/flow issue comment`, and `/flow issue close` commands to work with local
+issues. In Next steps, Watch, and Gates, local issues are shown as
+`/flow issue show <ID>` instead of a GitHub URL.
+
+Local mode changes the end of a Flow: there is no PR or CI Stage. Review
+approval makes the Flow ready and `/flow merge <ID>` squash-merges it locally
+into the base branch, then closes the Flow issue and cleans up the worktree.
+Local mode never pushes. If an `origin` remote exists, Flow fetches the base
+branch only when it opens or rebases the Flow; without an `origin`, it uses the
+local base branch directly.
+
+The tradeoff is that this data lives on a single machine, has no backup, and is
+not visible on a phone. It also has no PR review interface or CI. Deleting
+`.git` or cloning the repository again loses the Flow records. See
+[ADR 0013](docs/adr/0013-tracker-abstraction-and-local-mode.md) for the full
+decision and risks.
 
 ## Recommended workflow
 
@@ -450,7 +497,8 @@ into `PATH`.
 The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 (`allanpk716/orca-workflow-toy`, private). Verification layers:
 `node --test 'test/*.test.mjs'` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
-`npm run smoke` (L3), and `node skills/flow/flowctl.mjs verify [base]`
+`npm run smoke` (L3 GitHub), `npm run local-smoke` (L3 local mode), and
+`node skills/flow/flowctl.mjs verify [base]`
 (selects a layer from the diff; L2/L3 run one by one in a single background Orca tab).
 
 Run `node --test 'test/*.test.mjs'` for L0 tests and

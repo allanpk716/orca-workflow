@@ -69,6 +69,7 @@ function makeStatusIo({ active = [], ready = [], views = {}, summaries = {} } = 
       if (command === "terminal" && args[0] === "list") return { terminals: [] };
       return {};
     },
+    trackerSetting: { kind: "github", scope: "global" },
   };
 }
 
@@ -382,6 +383,31 @@ test("renderWatch never truncates link lines", () => {
     `   → ${link}`,
   ]);
   assert.ok(displayWidth(lines.at(-1)) > 40);
+});
+
+test("watchStatus 在未选 Tracker 时只显示最前面的 4 项编号选择", async () => {
+  const io = makeStatusIo({ ready: [issue(7)] });
+  const lines = await watchStatus({
+    ...io,
+    trackerSetting: null,
+    now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
+    readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+    stdout: { isTTY: false, columns: 100 },
+  });
+  assert.deepEqual(lines, [
+    "Watch 12:05:06 · 每 1s 刷新",
+    "",
+    "【需要你处理 4】",
+    "1. 本仓库用本地模式（推荐）",
+    "   → /flow tracker local",
+    "2. 本仓库用 GitHub",
+    "   → /flow tracker github",
+    "3. 所有仓库默认用本地模式（推荐）",
+    "   → /flow tracker local --global",
+    "4. 所有仓库默认用 GitHub",
+    "   → /flow tracker github --global",
+  ]);
+  assert.equal(io.calls.some(({ tool }) => tool === "gh" || tool === "orca"), false);
 });
 
 test("watchStatus renders the shared model read-only with the route interval", async () => {

@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MATTPCCOCK_SKILLS, parseRoutes } from "./flowctl.mjs";
+import { TRACKER_KINDS, readTrackerSetting } from "./tracker.mjs";
 
 const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SKILL_DIR, "../..");
@@ -126,6 +127,18 @@ export function judgeCredentialHelper({ origin, helper } = {}) {
   return String(helper ?? "").trim()
     ? ok("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 有 credential helper`)
     : warn("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 没有 credential helper`, "run: gh auth setup-git");
+}
+
+export function judgeTracker(setting) {
+  if (setting === null || setting === undefined)
+    return fail("tracker", "Tracker：未设置", "运行 /flow tracker");
+  if (!TRACKER_KINDS.includes(setting.kind) || !["local", "global"].includes(setting.scope))
+    return fail(
+      "tracker",
+      `Tracker 配置无效：${setting.kind ?? "(missing)"}（${setting.scope ?? "(missing)"}）`,
+      "运行 /flow tracker",
+    );
+  return ok("tracker", `Tracker：${setting.kind}（${setting.scope === "local" ? "本仓库" : "全局"}）`);
 }
 
 // upstream 是 UPSTREAM 文件解析出的 { sha, version }；source 为 null 表示两条来源路线都没找到。
@@ -258,6 +271,11 @@ async function collectResults() {
     const credential = judgeCredentialHelper({ origin, helper });
     if (credential !== null) results.push(credential);
   }
+
+  results.push(judgeTracker(await readTrackerSetting({
+    cwd: process.cwd(),
+    git: async (args, options = {}) => run("git", args, options)?.stdout ?? "",
+  })));
 
   if (run("gh", ["--version"]) === null)
     results.push(fail("gh", "gh CLI 不可用（未安装或查询超时）", "安装 GitHub CLI 后 gh auth login"));

@@ -1,11 +1,66 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { adoptPlan } from "../skills/flow/flowctl.mjs";
+import { adoptPlan, runStart } from "../skills/flow/flowctl.mjs";
 
 function issue(labels, state = "OPEN") {
   return { number: 12, state, labels, title: "Existing issue", url: "https://example.test/issues/12" };
 }
+
+async function captureStartRefusal(kind, args) {
+  const calls = [];
+  const originalLog = console.log;
+  const originalExitCode = process.exitCode;
+  const lines = [];
+  let exitCode;
+  process.exitCode = undefined;
+  console.log = (line) => lines.push(String(line));
+  try {
+    await runStart(kind, args, {
+      trackerSetting: null,
+      git: async (argsForGit) => {
+        calls.push({ tool: "git", args: argsForGit });
+        return argsForGit[0] === "remote" ? "https://github.com/example/repo.git\n" : "";
+      },
+      gh: async (argsForGh) => {
+        calls.push({ tool: "gh", args: argsForGh });
+        return "";
+      },
+      preflight: async () => {
+        calls.push({ tool: "preflight", args: [] });
+        return {};
+      },
+      launch: async (...argsForLaunch) => {
+        calls.push({ tool: "launch", args: argsForLaunch });
+      },
+    });
+  } finally {
+    exitCode = process.exitCode;
+    console.log = originalLog;
+    process.exitCode = originalExitCode;
+  }
+  return { calls, lines, exitCode };
+}
+
+test("start feature/fix/adopt 未选 Tracker 时拒绝且不产生 Tracker 副作用", async () => {
+  for (const [kind, args] of [
+    ["feature", ["加一个开关"]],
+    ["fix", ["修复白屏"]],
+    ["adopt", ["12"]],
+  ]) {
+    const { calls, lines, exitCode } = await captureStartRefusal(kind, args);
+    assert.equal(exitCode, 1);
+    assert.deepEqual(lines, [
+      "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：",
+      "当前 Tracker：未设置",
+      "1. 本仓库用本地模式 → /flow tracker local",
+      "2. 本仓库用 GitHub（推荐） → /flow tracker github",
+      "3. 所有仓库默认用本地模式 → /flow tracker local --global",
+      "4. 所有仓库默认用 GitHub（推荐） → /flow tracker github --global",
+    ]);
+    assert.deepEqual(calls, [{ tool: "git", args: ["remote", "get-url", "origin"] }]);
+  }
+});
 
 test("adoptPlan：bug → fix", () => {
   assert.deepEqual(adoptPlan({ issue: issue(["bug"]), kind: undefined }), {
@@ -53,4 +108,55 @@ test("adoptPlan：已有 Flow 状态标签 → refuse", () => {
 
 test("adoptPlan：非法 kind → refuse", () => {
   assert.equal(adoptPlan({ issue: issue(["bug"]), kind: "chore" }).refuse, "--kind 只能是 feature 或 fix");
+});
+
+test("GitHub adopt labels one issue with comma-separated labels", async () => {
+  const ghCalls = [];
+  const launches = [];
+  const existingIssue = {
+    ...issue(["bug"]),
+    body: "正文",
+    comments: [],
+  };
+  const gh = async (args) => {
+    ghCalls.push(args);
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(existingIssue);
+    return "";
+  };
+  const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/example/repo.git\n";
+    if (args[0] === "symbolic-ref") return "refs/remotes/origin/HEAD\n";
+    if (args[0] === "worktree" && args[1] === "list")
+      return "worktree /worktrees/flow-12\nbranch refs/heads/flow-12\n";
+    return "";
+  };
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await runStart("adopt", ["12"], {
+      trackerSetting: { kind: "github", scope: "local" },
+      git,
+      gh,
+      orca: async (command, args) =>
+        command === "worktree" && args[0] === "create" ? { worktree: "/worktrees/flow-12" } : {},
+      launch: async (...args) => launches.push(args),
+      preflight: async () => ({ routes: { routes: {} }, root: "/repo", text: "Routes\n" }),
+    });
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+  }
+
+  assert.deepEqual(
+    ghCalls.filter((args) => args[0] === "issue" && args[1] === "edit"),
+    [["issue", "edit", "12", "--add-label", "flow:fix,flow:active,stage:diagnose"]],
+  );
+  assert.deepEqual(launches, [[12, "https://example.test/issues/12", "/worktrees/flow-12", { routes: {} }]]);
+  assert.equal(lines.includes("Issue: https://example.test/issues/12"), true);
 });

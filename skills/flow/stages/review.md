@@ -7,7 +7,7 @@ Use the code-review skill. First read its instructions:
 
 {{SKILLS_DIR}}/code-review/SKILL.md
 
-Input: `git diff origin/{{BASE_BRANCH}}...HEAD` in {{WORKTREE}}, reviewed against the
+Input: `git diff {{BASE_REVISION}}...HEAD` in {{WORKTREE}}, reviewed against the
 Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
 after `<!-- flow:diagnosis -->`).
 
@@ -25,8 +25,9 @@ Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
 contains multiple statements, except short guards such as `if (...) return x;`,
 as a Finding (ADR 0007).
 
-Deliverable — post exactly one comment on the Flow issue with `gh issue
-comment`. The first line must be exactly (copy it, replacing only `<K>` and
+Deliverable — post exactly one comment on the Flow issue with
+`{{FLOWCTL}} issue comment {{FLOW_ID}} --body-file -`. The first line must be
+exactly (copy it, replacing only `<K>` and
 `<yes|no>`):
 
 `<!-- flow:review round={{ROUND}} findings=<K> tradeoff=<yes|no> -->`

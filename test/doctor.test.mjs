@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
 import {
   parseVersionTag,
   judgeNodeVersion,
@@ -9,10 +13,58 @@ import {
   judgeRoutes,
   judgeRouteModels,
   judgeCredentialHelper,
+  judgeTracker,
   judgeUpstream,
   doctorExitCode,
   renderResults,
 } from "../skills/flow/doctor.mjs";
+
+const DOCTOR = path.resolve("skills/flow/doctor.mjs");
+
+function runDoctor(env, cwd) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [DOCTOR, "--json"], { cwd, env: { ...process.env, ...env } });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.on("close", (code) => resolve({ code, stdout }));
+  });
+}
+
+async function doctorFixture() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-doctor-"));
+  const home = path.join(root, "home");
+  const config = path.join(root, "config");
+  const bin = path.join(root, "bin");
+  const routes = path.join(config, "routes");
+  await fs.mkdir(bin, { recursive: true });
+  await fs.mkdir(config, { recursive: true });
+  await fs.writeFile(path.join(bin, "gh"), '#!/bin/sh\ncase "$*" in "auth status") ;; *) exit 2 ;; esac\n');
+  await fs.writeFile(path.join(bin, "orca"), [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[]}}\' ;;',
+    '  "agent models "*) echo \'{"ok":true,"result":{"models":[]}}\' ;;',
+    "  *) exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"));
+  await Promise.all([
+    fs.chmod(path.join(bin, "gh"), 0o755),
+    fs.chmod(path.join(bin, "orca"), 0o755),
+    fs.writeFile(routes, "report_interval = 30m\nwatch_interval = 30s\n"),
+  ]);
+  return {
+    root,
+    env: {
+      HOME: home,
+      XDG_CONFIG_HOME: config,
+      FLOW_ROUTES_FILE: routes,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      GIT_CONFIG_GLOBAL: path.join(root, "git-config"),
+      GIT_CONFIG_NOSYSTEM: "1",
+    },
+  };
+}
 
 test("parseVersionTag accepts v-prefixed and bare versions", () => {
   assert.deepEqual(parseVersionTag("v26.13.0"), { major: 26, minor: 13, patch: 0 });
@@ -96,6 +148,43 @@ test("judgeCredentialHelper mirrors preflight for https origins only", () => {
   assert.equal(noHelper.status, "warn");
   assert.match(noHelper.fix, /gh auth setup-git/);
   assert.equal(judgeCredentialHelper({ origin: "https://github.com/o/r.git", helper: "gh  \n" }).status, "ok");
+});
+
+test("judgeTracker reports the selected kind and source, and fails when unset", () => {
+  assert.deepEqual(judgeTracker({ kind: "github", scope: "global" }), {
+    id: "tracker", status: "ok", summary: "Tracker：github（全局）",
+  });
+  assert.deepEqual(judgeTracker({ kind: "local", scope: "local" }), {
+    id: "tracker", status: "ok", summary: "Tracker：local（本仓库）",
+  });
+  assert.deepEqual(judgeTracker(null), {
+    id: "tracker", status: "fail", summary: "Tracker：未设置", fix: "运行 /flow tracker",
+  });
+});
+
+test("doctor CLI reads the repository Tracker setting and fails when unset", async () => {
+  const fixture = await doctorFixture();
+  const repository = path.join(fixture.root, "repo");
+  const runGit = (args) => new Promise((resolve) => {
+    const child = spawn("git", args, { cwd: repository });
+    child.on("close", (code) => resolve(code));
+  });
+  try {
+    await fs.mkdir(repository);
+    await runGit(["init", "--initial-branch=main"]);
+    const unset = JSON.parse((await runDoctor(fixture.env, repository)).stdout);
+    assert.deepEqual(unset.results.find((result) => result.id === "tracker"), {
+      id: "tracker", status: "fail", summary: "Tracker：未设置", fix: "运行 /flow tracker",
+    });
+
+    await runGit(["config", "flow.tracker", "local"]);
+    const selected = JSON.parse((await runDoctor(fixture.env, repository)).stdout);
+    assert.deepEqual(selected.results.find((result) => result.id === "tracker"), {
+      id: "tracker", status: "ok", summary: "Tracker：local（本仓库）",
+    });
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test("judgeUpstream handles missing pin, missing source, and plugin version drift", () => {

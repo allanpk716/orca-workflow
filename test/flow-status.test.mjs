@@ -57,6 +57,7 @@ function makeIo({
       if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
     },
     calls,
+    trackerSetting: { kind: "github", scope: "global" },
     orca: async (command, args) => {
       record("orca", command, args);
       if (command === "orchestration" && args[0] === "run-list") return runList;

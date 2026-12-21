@@ -266,7 +266,7 @@ processes.
 | doctor or preflight reports a Route model or effort unavailable | choose a different preset/model or run `routes set` from `routes menu --json` |
 | `check_for_update_on_startup` does not take effect | it is a top-level TOML key and must stay before the first `[table]` |
 
-Last verified: 2026-12-20, Ubuntu 24.04, Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 67592f6 (Flow #77 branch, merged into main as Flow #77).
+Last verified: 2026-12-21, Ubuntu 24.04 (fresh distro on train3060), Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 4b2dd09 (Flow #84 branch; cold-start acceptance #87 — install to preflight ok plus a full toy Flow, findings in ADR 0006).
 
 ### Uninstall
 

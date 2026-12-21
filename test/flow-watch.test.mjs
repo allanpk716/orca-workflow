@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   displayWidth,
   renderWatch,
   runWatchLoop,
@@ -13,6 +12,7 @@ import {
   truncateDisplay,
   watchStatus,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 const watchCommand = `exec node ${JSON.stringify(flowctlPath)} watch`;

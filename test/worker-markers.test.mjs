@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   DIAGNOSIS_MARKER,
   decideNext,
   designState,
@@ -14,8 +13,9 @@ import {
   parseWorkerCommits,
   renderDispatchSpec,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
-const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const routes = parseRoutes(ROUTE_TABLE_TEXT);
 
 function renderStage(name, action) {
   const issue = { url: "https://example.test/issues/52" };

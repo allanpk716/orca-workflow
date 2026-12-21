@@ -7,15 +7,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   flowTasks,
   parseProgress,
   parseRoutes,
   progressReport,
   reportWaitMs,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
-const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const routes = parseRoutes(ROUTE_TABLE_TEXT);
 const now = 1_700_000_000_000;
 const commentUrl = "https://github.com/allanpk716/orca-workflow/issues/7#issuecomment-123";
 
@@ -46,13 +46,13 @@ test("reportWaitMs：无上次汇报、未到点、到点和超过", () => {
 test("progressReport：首次追加当前 Stage，同 Stage 不重复，Stage 变化追加", () => {
   const first = progressReport(snapshot());
   assert.deepEqual(first.state, {
-    reportedAt: now, stages: [{ stage: "implement", at: now, route: "codex/glm-5.3/high" }], done: null,
+    reportedAt: now, stages: [{ stage: "implement", at: now, route: "claude/opus/high" }], done: null,
   });
   const same = progressReport(snapshot(), first.state);
   assert.equal(same.state.stages.length, 1);
   const changed = progressReport(snapshot({ flow: { ...snapshot().flow, stage: "review" } }), same.state);
   assert.deepEqual(changed.state.stages, [
-    { stage: "implement", at: now, route: "codex/glm-5.3/high" },
+    { stage: "implement", at: now, route: "claude/opus/high" },
     { stage: "review", at: now, route: "claude/opus/high" },
   ]);
 });
@@ -280,14 +280,14 @@ test("progressReport：完成汇总包含每个 Stage 的 Route、耗时和总�
     reportedAt: now - 5 * 60_000,
     stages: [
       { stage: "design", at: now - 65 * 60_000, route: "claude/opus/high" },
-      { stage: "implement", at: now - 5 * 60_000, route: "codex/glm-5.3/high" },
+      { stage: "implement", at: now - 5 * 60_000, route: "claude/opus/high" },
     ],
     done: null,
   };
   const report = progressReport(snapshot(), previous, { done: true });
   assert.match(report.text, /Flow #7 完成汇总/);
   assert.match(report.text, /Stage design：Route claude\/opus\/high，耗时 1h00m/);
-  assert.match(report.text, /Stage implement：Route codex\/glm-5\.3\/high，耗时 5m/);
+  assert.match(report.text, /Stage implement：Route claude\/opus\/high，耗时 5m/);
   assert.match(report.text, /总耗时：1h05m/);
 });
 

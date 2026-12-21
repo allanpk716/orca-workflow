@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   FAILURE_OPTIONS_STAGE,
   STALL_MS,
   decideNext,
@@ -12,8 +11,9 @@ import {
   skipCascade,
   withWorkerState,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
-const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const routes = parseRoutes(ROUTE_TABLE_TEXT);
 const now = 1_700_000_000_000;
 const ticketFailureOptions = [
   { id: "retry", label: "再试一次" },

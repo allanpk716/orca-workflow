@@ -8,17 +8,30 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
-export const DEFAULT_ROUTES_TEXT = `# Default Route table
-coordinator = codex / glm-5.3 / low
-design = claude / opus / high
-review = claude / opus / high
-diagnose = claude / opus / high
-implement = codex / glm-5.3 / high
-report_interval = 30m
-watch_interval = 30s
-`;
-
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
+const ROUTE_PRESETS = {
+  claude: {
+    coordinator: { agent: "claude", model: "sonnet", effort: "low" },
+    design: { agent: "claude", model: "opus", effort: "high" },
+    implement: { agent: "claude", model: "opus", effort: "high" },
+    review: { agent: "claude", model: "opus", effort: "high" },
+    diagnose: { agent: "claude", model: "opus", effort: "high" },
+  },
+  codex: {
+    coordinator: { agent: "codex", model: null, effort: "low" },
+    design: { agent: "codex", model: null, effort: "high" },
+    implement: { agent: "codex", model: null, effort: "high" },
+    review: { agent: "codex", model: null, effort: "high" },
+    diagnose: { agent: "codex", model: null, effort: "high" },
+  },
+  mixed: {
+    coordinator: { agent: "codex", model: null, effort: "low" },
+    design: { agent: "claude", model: "opus", effort: "high" },
+    implement: { agent: "codex", model: null, effort: "high" },
+    review: { agent: "claude", model: "opus", effort: "high" },
+    diagnose: { agent: "claude", model: "opus", effort: "high" },
+  },
+};
 export const MATTPCCOCK_SKILLS = [
   "grill-with-docs",
   "grilling",
@@ -95,6 +108,55 @@ function replaceRouteLine(text, key, replacement) {
 const routeParts = (route) => [route?.agent, route?.model, route?.effort].filter((part) => part !== undefined);
 function formatRoute(route) {
   return routeParts(route).join(" / ");
+}
+function formatRoutesText(preset, routes) {
+  return [
+    `# Route preset: ${preset}`,
+    ...ROUTE_STAGES.map((stage) => `${stage} = ${formatRoute(routes[stage])}`),
+    "report_interval = 30m",
+    "watch_interval = 30s",
+    "",
+  ].join("\n");
+}
+function parseRoutesInitArgs(args) {
+  const [preset, ...flags] = args;
+  if (!Object.hasOwn(ROUTE_PRESETS, preset)) {
+    throw new Error("usage: routes init <claude|codex|mixed> [--codex-model <id>] [--force]");
+  }
+  const options = { force: false, codexModel: undefined };
+  for (let index = 0; index < flags.length; index += 1) {
+    if (flags[index] === "--force") {
+      options.force = true;
+      continue;
+    }
+    if (flags[index] === "--codex-model" && flags[index + 1] !== undefined) {
+      options.codexModel = flags[index + 1];
+      index += 1;
+      continue;
+    }
+    throw new Error("usage: routes init <claude|codex|mixed> [--codex-model <id>] [--force]");
+  }
+  return { preset, ...options };
+}
+function routeWithSupportedEffort(route, catalog) {
+  if (route.effort === undefined) return route;
+  const agent = catalog.agents.find((entry) => entry.id === route.agent);
+  const model = agent?.models.find((entry) => entry.id === route.model);
+  if (model?.efforts.some((effort) => effort.value === route.effort)) return route;
+  return { agent: route.agent, model: route.model };
+}
+
+function instantiateRoutePreset(preset, codexModel, catalog) {
+  return Object.fromEntries(
+    ROUTE_STAGES.map((stage) => {
+      const route = { ...ROUTE_PRESETS[preset][stage] };
+      if (route.agent === "codex") route.model = codexModel;
+      return [stage, routeWithSupportedEffort(route, catalog)];
+    }),
+  );
+}
+function defaultCodexModel(catalog) {
+  return catalog.agents.find((agent) => agent.id === "codex")?.models.find((model) => model.isDefault)?.id;
 }
 const routeArgs = (route) => {
   const [agent, model, effort] = routeParts(route);
@@ -1667,18 +1729,22 @@ function routesFilePath() {
 
 async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
   const text = await fs.readFile(filePath, "utf8").catch((error) => {
-    throw new Error(`cannot read Route table ${filePath}: ${error.message}`);
+    const routeError = new Error(`cannot read Route table ${filePath}: ${error.message}`);
+    routeError.code = error.code;
+    throw routeError;
   });
   return { text, routes: parseRoutes(text, options) };
 }
 
-export async function fetchRoutesCatalog(call = callOrca) {
+export async function fetchRoutesCatalog(call = callOrca, { strict = false, requiredAgents = null } = {}) {
   const installed = await call("agent", ["installed", "--json"]);
   const results = await Promise.all(
     installed.agents.map(async (agent) => {
       try {
         return await call("agent", ["models", "--agent", agent.id, "--json"]);
-      } catch {
+      } catch (error) {
+        const required = requiredAgents === null || requiredAgents.includes(agent.id);
+        if (strict && required) throw new Error(`cannot read models for agent "${agent.id}": ${error.message}`);
         return null;
       }
     }),
@@ -2585,6 +2651,16 @@ export async function stopFlows(flowId, io = {}) {
   return [...(await statusFlows(issues, io)), "有多个进行中的 Flow，请用 /flow stop <ID> 指定"];
 }
 
+async function resumeRoutesLines(text) {
+  if (text !== undefined && text !== null) return String(text).split("\n");
+  const file = routesFilePath();
+  try {
+    return (await fs.readFile(file, "utf8")).split("\n");
+  } catch (error) {
+    return [`cannot read Route table ${file}: ${error.message}`];
+  }
+}
+
 export async function resumeFlow(
   flowId,
   { orca = callOrca, gh = callGh, git = callGit, launch = launchCoordinator, preflight: prepare = preflight } = {},
@@ -2619,7 +2695,7 @@ export async function resumeFlow(
     `Workers stopped: ${workers}`,
     ...(plan.warning ? [`Warning: ${plan.warning}`] : []),
     "Routes:",
-    ...String(text ?? DEFAULT_ROUTES_TEXT).split("\n"),
+    ...(await resumeRoutesLines(text)),
     "Coordinator 已在 Orca 标签页启动，本会话到此结束",
   ];
 }
@@ -3155,6 +3231,21 @@ function preflightFailure(message, fix) {
   return Object.assign(new Error(message), { fix });
 }
 
+function routeInitFix() {
+  const flowctl = path.join(SKILL_DIR, "flowctl.mjs");
+  return "ask the user to pick a Route preset (claude, codex, mixed), then run: " +
+    `node ${flowctl} routes init <preset> [--codex-model <id>]`;
+}
+
+function routeSetFix(stage, route, { effortUnsupported = false } = {}) {
+  const flowctl = path.join(SKILL_DIR, "flowctl.mjs");
+  const agent = effortUnsupported ? route.agent : "<agent>";
+  const model = effortUnsupported ? route.model : "<model>";
+  const effort = effortUnsupported ? "" : " [effort]";
+  return `run: node ${flowctl} routes set ${stage} ${agent} ${model}${effort} ` +
+    `(list choices: node ${flowctl} routes menu --json)`;
+}
+
 async function assertSymlink(link, label) {
   try {
     const stats = await fs.lstat(link);
@@ -3293,9 +3384,8 @@ async function runInstall(args = []) {
   ) {
     console.log(`skip: ${routes}`);
   } else {
-    await fs.mkdir(path.dirname(routes), { recursive: true });
-    await fs.writeFile(routes, DEFAULT_ROUTES_TEXT, "utf8");
-    console.log(`create: ${routes}`);
+    console.log(`Route table not created: ${routes}`);
+    console.log(`[人工] ${routeInitFix()}`);
   }
 }
 
@@ -3345,7 +3435,32 @@ async function preflight() {
   try {
     ({ routes, text } = await readAndParseRoutes());
   } catch (error) {
-    throw preflightFailure(error.message, "fix the Route table, or recreate it from flowctl routes default");
+    if (error.code === "ENOENT") {
+      throw preflightFailure(`Route table missing: ${routesFilePath()}`, routeInitFix());
+    }
+    const fix = "fix the Route table, or run: " +
+      `node ${SKILL_DIR}/flowctl.mjs routes set <stage> <agent> <model> [effort]`;
+    throw preflightFailure(error.message, fix);
+  }
+  let catalog;
+  try {
+    const agents = [...new Set(ROUTE_STAGES.map((stage) => routes.routes[stage]?.agent).filter(Boolean))];
+    catalog = await fetchRoutesCatalog(callOrca, { strict: true, requiredAgents: agents });
+  } catch (error) {
+    throw preflightFailure(`cannot read the Orca model catalog: ${error.message}`, "start Orca and retry");
+  }
+  for (const stage of ROUTE_STAGES) {
+    const route = routes.routes[stage];
+    try {
+      validateRoute(route, catalog);
+    } catch (error) {
+      throw preflightFailure(
+        `route ${stage}: ${error.message}`,
+        routeSetFix(stage, route, {
+          effortUnsupported: route.effort !== undefined && error.message.includes("does not support effort"),
+        }),
+      );
+    }
   }
   const root = (await callGit(["rev-parse", "--show-toplevel"])).trim();
   for (const key of ["user.name", "user.email"])
@@ -3448,7 +3563,47 @@ async function runStart(kind, args = []) {
 }
 
 async function runRoutes(command, args = []) {
-  if (command === "default") return process.stdout.write(DEFAULT_ROUTES_TEXT);
+  if (command === "init") {
+    const { preset, force, codexModel } = parseRoutesInitArgs(args);
+    const file = routesFilePath();
+    if (!force && (await fs.lstat(file).then(() => true).catch(() => false))) {
+      throw new Error(`Route table already exists: ${file} (use --force to overwrite)`);
+    }
+    const agents = [...new Set(Object.values(ROUTE_PRESETS[preset]).map((route) => route.agent))];
+    const catalog = await fetchRoutesCatalog(callOrca, { strict: true, requiredAgents: agents });
+    const usesCodex = Object.values(ROUTE_PRESETS[preset]).some((route) => route.agent === "codex");
+    const model =
+      codexModel ??
+      (usesCodex ? defaultCodexModel(catalog) : undefined);
+    if (usesCodex && !catalog.agents.some((agent) => agent.id === "codex")) {
+      throw new Error('agent "codex" is not installed');
+    }
+    if (model === undefined && usesCodex) {
+      throw new Error("codex has no default model; pass --codex-model <id>");
+    }
+    const routes = instantiateRoutePreset(preset, model, catalog);
+    for (const stage of ROUTE_STAGES) validateRoute(routes[stage], catalog);
+    const text = formatRoutesText(preset, routes);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, text, "utf8");
+    process.stdout.write(text);
+    return;
+  }
+  if (command === "default") {
+    return process.stdout.write(
+      [
+        "Route presets:",
+        "- claude: coordinator uses Claude Sonnet at low effort; " +
+          "every other Stage uses Claude Opus at high effort.",
+        "- codex: every Stage uses one codex model from --codex-model or the catalog default; " +
+          "coordinator low, others high.",
+        "- mixed: coordinator and implement use codex; design, review, and diagnose use Claude Opus at high effort.",
+        "Unsupported preset efforts are omitted so the model default is used.",
+        "usage: routes init <claude|codex|mixed> [--codex-model <id>] [--force]",
+        "",
+      ].join("\n"),
+    );
+  }
   if (command === "show") return process.stdout.write((await readAndParseRoutes()).text);
   if (command === "menu" && args[0] === "--json") {
     console.log(

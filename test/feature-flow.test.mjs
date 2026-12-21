@@ -3,7 +3,6 @@ import fs from "node:fs/promises";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   decideNext,
   designState,
   flowTasks,
@@ -14,8 +13,9 @@ import {
   ticketOrder,
   ticketsFromGraphql,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
-const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const routes = parseRoutes(ROUTE_TABLE_TEXT);
 
 const readFlowFile = (name) => fs.readFile(new URL(`../skills/flow/${name}`, import.meta.url), "utf8");
 
@@ -181,7 +181,7 @@ test("implement：resume 时跳过已关票，派发第一张待做票", () => {
     flow: { stage: "implement" }, tickets: [ticket(3, { state: "closed" }), ticket(5)],
   })), {
     type: "dispatch", stage: "implement", ticket: 5, attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -402,7 +402,7 @@ test("feature 的 review 与 pr 复用 fix 路径", () => {
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
   assert.deepEqual(decideNext(snapshot({
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 0, tradeoff: false }],

@@ -17,6 +17,7 @@ Decisions already made in this Flow:
 Those decisions are settled. Do not raise them again as findings or tradeoffs.
 
 If this Flow has a tradeoff human ticket, read its comments as well:
+Find it from the matching `flow:gate` decision comment; its `人工票：` line has the ticket URL.
 problems reported there count as findings.
 
 Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
@@ -53,6 +54,7 @@ consecutively, in this format:
 
 When `tradeoff=yes`, write exactly one tradeoff block after the summary lines.
 The block is Chinese, readable by the user, and does not pile up identifiers.
+If there are multiple tradeoffs, write only the one that most blocks merging; leave the others for a later round.
 Use this format and this kind of example:
 
 `<!-- flow:tradeoff -->

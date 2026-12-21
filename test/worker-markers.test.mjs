@@ -138,6 +138,35 @@ test("review 和 review-fix 模板把取舍选择渲染进 DECISIONS", () => {
   assert.equal(reviewFix.includes("{{DECISIONS}}"), false);
 });
 
+test("取舍人工票链接也渲染进 DECISIONS", () => {
+  const reviewBody = [
+    "<!-- flow:review round=3 findings=0 tradeoff=yes -->",
+    "<!-- flow:tradeoff -->",
+    "背景：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+    "1. 【人工】人工复测：在新机器上照文档走一遍；要人操作。",
+    "2. 【不改】先直接合并：合并更快；风险是 API key 配错。",
+    "倾向：1，复测能挡住新用户一定会遇到的问题。",
+    "<!-- /flow:tradeoff -->",
+  ].join("\n");
+  const gateBody = [
+    "<!-- flow:gate round=3 choice=t1 -->",
+    "第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。；" +
+      "你选了：人工复测（人工）——在新机器上照文档走一遍；要人操作。",
+    "人工票：https://example.test/issues/60",
+  ].join("\n");
+  const comments = [{ body: reviewBody }, { body: gateBody }];
+  const review = renderStageWithComments("review.md", { stage: "review", round: 4 }, comments);
+  const reviewFix = renderStageWithComments(
+    "review-fix.md",
+    { stage: "implement", findingsRound: 3 },
+    comments,
+  );
+  const expected = "用户选了：【人工】人工复测：在新机器上照文档走一遍；要人操作。" +
+    "；人工票：https://example.test/issues/60";
+  assert.ok(review.includes(expected));
+  assert.ok(reviewFix.includes(expected));
+});
+
 test("没有取舍选择时 DECISIONS 渲染为无", () => {
   assert.match(renderStage("review.md", { stage: "review", round: 1 }), /Decisions already made in this Flow:\n无/);
   assert.match(renderStage("review-fix.md", { stage: "implement", findingsRound: 1 }), /Decisions already made in this Flow:\n无/);

@@ -306,7 +306,7 @@ export function ticketsFromGraphql(json) {
 }
 
 function tradeoffTicketRound(body) {
-  const match = /^<!-- flow:tradeoff-ticket round=(\d+) -->$/.exec(String(body ?? "").split("\n")[0] ?? "");
+  const match = /^<!-- flow:tradeoff-ticket round=(\d+) -->$/.exec(String(body ?? "").split(/\r?\n/)[0] ?? "");
   return match === null ? {} : { tradeoffRound: Number(match[1]) };
 }
 
@@ -851,11 +851,11 @@ function parseTradeoffBlock(details) {
   if (lean === null) return null;
   const options = [];
   for (const line of lines) {
-    const option = /^(\d+)\s*[.、．]\s*【(改代码|不改|人工)】\s*(.+?)\s*[:：]\s*(.+)$/.exec(line);
-    if (option === null) return null;
-    const index = Number(option[1]);
+    const parsedOption = /^(\d+)\s*[.、．]\s*【(改代码|不改|人工)】\s*(.+?)\s*[:：]\s*(.+)$/.exec(line);
+    if (parsedOption === null) return null;
+    const index = Number(parsedOption[1]);
     if (index !== options.length + 1) return null;
-    options.push({ index, kind: option[2], name: option[3], text: option[4] });
+    options.push({ index, kind: parsedOption[2], name: parsedOption[3], text: parsedOption[4] });
   }
   const leanIndex = Number(lean[1]);
   if (options.length < 2 || !options.some((entry) => entry.index === leanIndex)) return null;
@@ -868,11 +868,15 @@ function parseTradeoffBlock(details) {
 
 export function parseGateMarkers(comments) {
   return (comments ?? []).flatMap((comment) =>
-    [...String(comment?.body ?? "").matchAll(GATE_MARKER_RE)].map((match) => ({
-      round: Number(match[1]),
-      choice: match[2],
-      url: comment?.url ?? null,
-    })),
+    [...String(comment?.body ?? "").matchAll(GATE_MARKER_RE)].map((match) => {
+      const ticketUrl = String(comment?.body ?? "").match(/^人工票：([^\r\n]+)$/m)?.[1] ?? null;
+      return {
+        round: Number(match[1]),
+        choice: match[2],
+        url: comment?.url ?? null,
+        ...(ticketUrl === null ? {} : { ticketUrl }),
+      };
+    }),
   );
 }
 
@@ -1134,6 +1138,30 @@ export function openPrLabel(latest) {
   return minorOnly ? "开 PR（剩下的只是次要问题）" : `开 PR（还有 ${findings} 条没修）`;
 }
 
+function tradeoffTicketPlan(flowId, round, latest, selected) {
+  return {
+    parent: flowId,
+    title: `flow-${flowId} 第 ${round} 轮取舍：${selected.name}`,
+    body: [
+      `<!-- flow:tradeoff-ticket round=${round} -->`,
+      `背景：${latest.tradeoffBlock.background}`,
+      `要做的事：${selected.text}`,
+      "做完后关掉这张票，Flow 会自动再审查一轮。发现的问题请写在这张票的评论里。",
+    ].join("\n"),
+    labels: ["ready-for-human"],
+  };
+}
+
+function isTradeoffChoice(choice) {
+  return /^t\d+$/.test(String(choice ?? ""));
+}
+
+function selectedTradeoffOption(review, choice) {
+  const match = /^t(\d+)$/.exec(String(choice ?? ""));
+  if (match === null) return null;
+  return review?.tradeoffBlock?.options.find((option) => option.index === Number(match[1])) ?? null;
+}
+
 function regularReviewGateOptions(latest) {
   return [option("pr", openPrLabel(latest)), option("fix", "再修一轮"), option("stop", "停止")];
 }
@@ -1346,9 +1374,9 @@ function decideNextCore(snapshot) {
     if (latest === null) return settleUnit(snapshot, roundTasks(1), reviewUnit(1));
     const round = latest.round;
     const roundChoices = (snapshot.gateChoices ?? []).filter((entry) => entry.round === round);
-    const tradeoffChoice = roundChoices.filter((entry) => /^t\d+$/.test(String(entry.choice))).at(-1)?.choice;
+    const tradeoffChoice = roundChoices.filter((entry) => isTradeoffChoice(entry.choice)).at(-1)?.choice;
     const conventionalChoice = roundChoices
-      .filter((entry) => !/^t\d+$/.test(String(entry.choice)))
+      .filter((entry) => !isTradeoffChoice(entry.choice))
       .at(-1)?.choice;
     const nextReview = (reminder) => settleUnit(snapshot, roundTasks(round + 1), reviewUnit(round + 1, reminder));
     const fixRound = () => {
@@ -1391,8 +1419,7 @@ function decideNextCore(snapshot) {
           ],
         );
       }
-      const selected =
-        latest.tradeoffBlock?.options.find((entry) => `t${entry.index}` === tradeoffChoice) ?? null;
+      const selected = selectedTradeoffOption(latest, tradeoffChoice);
       if (selected?.kind === "改代码") return fixRound();
       if (selected?.kind === "人工") {
         const ticket = (snapshot.tickets ?? []).find((entry) => entry.tradeoffRound === round);
@@ -1404,6 +1431,12 @@ function decideNextCore(snapshot) {
           return { type: "await_human", tickets: [ticket.number], blocked };
         }
         if (ticket !== undefined && ticket.state === "closed" && latest.findings === 0) return nextReview();
+        if (ticket === undefined)
+          return {
+            type: "create_human_ticket",
+            round,
+            ticket: tradeoffTicketPlan(flow.id, round, latest, selected),
+          };
       }
     }
     if (conventionalChoice === "pr" || latest.findings === 0) return { type: "set_stage", stage: "pr" };
@@ -1454,10 +1487,9 @@ export function resolveGatePlan(snapshot, choice) {
   }
   if (gate.kind !== "review") return { gate, choice };
   const label = (gate.options ?? []).find((option) => option.id === choice)?.label ?? choice;
-  if (/^t\d+$/.test(choice)) {
+  if (isTradeoffChoice(choice)) {
     const latest = (snapshot.reviews ?? []).find((review) => review.round === gate.round);
-    const selected =
-      latest?.tradeoffBlock?.options.find((option) => `t${option.index}` === choice) ?? null;
+    const selected = selectedTradeoffOption(latest, choice);
     if (selected !== null) {
       const comment = [
         `<!-- flow:gate round=${gate.round} choice=${choice} -->`,
@@ -1466,17 +1498,7 @@ export function resolveGatePlan(snapshot, choice) {
       ].join("\n");
       const ticket =
         selected.kind === "人工"
-          ? {
-              parent: snapshot.flow?.id,
-              title: `flow-${snapshot.flow?.id} 第 ${gate.round} 轮取舍：${selected.name}`,
-              body: [
-                `<!-- flow:tradeoff-ticket round=${gate.round} -->`,
-                `背景：${latest.tradeoffBlock.background}`,
-                `要做的事：${selected.text}`,
-                "做完后关掉这张票，Flow 会自动再审查一轮。发现的问题请写在这张票的评论里。",
-              ].join("\n"),
-              labels: ["ready-for-human"],
-            }
+          ? tradeoffTicketPlan(snapshot.flow?.id, gate.round, latest, selected)
           : undefined;
       return { gate, choice, comment, ...(ticket === undefined ? {} : { ticket }), say: `用户选择：${label}` };
     }
@@ -1598,14 +1620,13 @@ export function renderDispatchSpec(template, values) {
 function renderDecisions(reviews, gateChoices) {
   const decisions = new Map();
   for (const entry of gateChoices ?? []) {
-    const match = /^t(\d+)$/.exec(String(entry?.choice ?? ""));
-    if (match === null) continue;
     const review = (reviews ?? []).find((item) => item.round === entry.round);
-    const selected = review?.tradeoffBlock?.options.find((option) => option.index === Number(match[1]));
-    if (selected === undefined) continue;
+    const selected = selectedTradeoffOption(review, entry?.choice);
+    if (selected === null) continue;
+    const ticketUrl = entry.ticketUrl === undefined ? "" : `；人工票：${entry.ticketUrl}`;
     decisions.set(entry.round, [
       `- 第 ${entry.round} 轮取舍：${review.tradeoffBlock.background}；用户选了：`,
-      `【${selected.kind}】${selected.name}：${selected.text}`,
+      `【${selected.kind}】${selected.name}：${selected.text}${ticketUrl}`,
     ].join(""));
   }
   if (decisions.size === 0) return "无";
@@ -1616,7 +1637,7 @@ export function dispatchTemplateValues(
   flowId,
   issue,
   action,
-  { repo, worktree, skipped, baseBranch = DEFAULT_BASE_BRANCH, decisions },
+  { repo, worktree, skipped, baseBranch = DEFAULT_BASE_BRANCH },
 ) {
   return {
     FLOW_ID: flowId,
@@ -1631,7 +1652,7 @@ export function dispatchTemplateValues(
     BASE_BRANCH: baseBranch,
     SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
     SKIPPED: skipped,
-    DECISIONS: decisions ?? renderDecisions(parseReviewMarkers(issue?.comments), parseGateMarkers(issue?.comments)),
+    DECISIONS: renderDecisions(parseReviewMarkers(issue?.comments), parseGateMarkers(issue?.comments)),
   };
 }
 
@@ -3010,6 +3031,27 @@ async function execOpenGate(flowId, action) {
   return { gateId, say: "已开 Gate，请在本标签页回复" };
 }
 
+async function createIssue(issue) {
+  const issueUrl = (
+    await callGh([
+      "issue",
+      "create",
+      "--parent",
+      String(issue.parent),
+      "--title",
+      issue.title,
+      "--body",
+      issue.body,
+      "--label",
+      issue.labels.join(","),
+    ])
+  ).trim();
+  const ticket = Number(issueUrl.split("/").at(-1));
+  if (!Number.isInteger(ticket) || ticket <= 0)
+    throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+  return { ticket, issueUrl };
+}
+
 async function execResolveGate(flowId, action) {
   const snapshot = await collectSnapshot(flowId);
   const plan = resolveGatePlan(snapshot, action.choice);
@@ -3029,36 +3071,22 @@ async function execResolveGate(flowId, action) {
     choice = plan.choice;
   await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {
+    const created = plan.ticket === undefined ? null : await createIssue(plan.ticket);
+    const ticket = created?.ticket ?? null;
+    const ticketUrl = created?.issueUrl ?? null;
+    const comment = ticketUrl === null ? plan.comment : `${plan.comment}\n人工票：${ticketUrl}`;
     await callGh([
       "issue",
       "comment",
       String(flowId),
       "--body",
-      plan.comment,
+      comment,
     ]);
-    let ticket = null;
-    if (plan.ticket !== undefined) {
-      const issueUrl = (
-        await callGh([
-          "issue",
-          "create",
-          "--parent",
-          String(plan.ticket.parent),
-          "--title",
-          plan.ticket.title,
-          "--body",
-          plan.ticket.body,
-          "--label",
-          plan.ticket.labels.join(","),
-        ])
-      ).trim();
-      ticket = Number(issueUrl.split("/").at(-1));
-      if (!Number.isInteger(ticket) || ticket <= 0)
-        throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+    if (ticket !== null) {
+      return { choice, ticket, say: plan.say };
     }
     if (choice === "pr") await execSetStage(flowId, "pr");
-    if (choice !== "stop")
-      return { choice, ...(ticket === null ? {} : { ticket }), say: plan.say };
+    if (choice !== "stop") return { choice, say: plan.say };
   }
   if (choice === "retry" || choice === "reroute") {
     const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];
@@ -3086,6 +3114,15 @@ async function execResolveGate(flowId, action) {
   }
   await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
   return { choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
+}
+
+async function execCreateHumanTicket(flowId, action) {
+  const snapshot = await collectSnapshot(flowId);
+  const existing = (snapshot.tickets ?? []).find((entry) => entry.tradeoffRound === action.round);
+  if (existing !== undefined)
+    return { ticket: existing.number, say: `人工票已存在：#${existing.number}，Flow 继续等它完成` };
+  const { ticket } = await createIssue(action.ticket);
+  return { ticket, say: `已建人工票 #${ticket}，Flow 会等它完成后再审查一轮` };
 }
 
 async function execNotifyHuman(flowId, action) {
@@ -3172,6 +3209,7 @@ async function executeAction(flowId, action) {
     stop_worker: execStopWorker,
     open_gate: execOpenGate,
     resolve_gate: execResolveGate,
+    create_human_ticket: execCreateHumanTicket,
     notify_human: execNotifyHuman,
     launch_design: execLaunchDesign,
     close_ticket: execCloseTicket,

@@ -206,6 +206,24 @@ function humanTradeoffReview(round, summaries = []) {
   return tradeoffReview(round, summaries, humanTradeoffBlock);
 }
 
+function expectedHumanTicketAction(round = 3) {
+  return {
+    type: "create_human_ticket",
+    round,
+    ticket: {
+      parent: 7,
+      title: `flow-7 第 ${round} 轮取舍：人工复测`,
+      body: [
+        `<!-- flow:tradeoff-ticket round=${round} -->`,
+        "背景：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+        "要做的事：在新机器上照文档走一遍；要人操作。",
+        "做完后关掉这张票，Flow 会自动再审查一轮。发现的问题请写在这张票的评论里。",
+      ].join("\n"),
+      labels: ["ready-for-human"],
+    },
+  };
+}
+
 function tradeoffTicket(round, state) {
   return {
     number: 60,
@@ -291,7 +309,7 @@ test("取舍选择后的走向按选项类型和原有 findings 逻辑分开", (
     reviews: [tradeoffReview(3, [], humanBlock)],
     fixRounds: [1, 2],
     gateChoices: [{ round: 3, choice: "t1" }],
-  })), { type: "set_stage", stage: "pr" });
+  })), expectedHumanTicketAction());
   assert.deepEqual(decideNext(snapshot({
     reviews: [tradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])],
     fixRounds: [1], gateChoices: [{ round: 2, choice: "t2" }],
@@ -513,6 +531,15 @@ test("选人工选项后 resolveGatePlan 算出要建的人工票", () => {
   );
 });
 
+test("选人工选项但人工票缺失时补建人工票，不会直接开 PR", () => {
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [humanTradeoffReview(3)],
+    fixRounds: [1, 2],
+    gateChoices: [{ round: 3, choice: "t1" }],
+    tickets: [],
+  })), expectedHumanTicketAction());
+});
+
 test("取舍人工票开着时先提醒再等人工票，不派任何 Worker", () => {
   const withFindings = {
     reviews: [humanTradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])],
@@ -705,6 +732,22 @@ test("review.md：有取舍人工票时要读它的评论，里面报的问题�
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
   assert.match(spec, /^If this Flow has a tradeoff human ticket, read its comments as well:$/m);
   assert.match(spec, /^problems reported there count as findings\.$/m);
+});
+
+test("review.md：说明如何从 Gate 回写评论找到取舍人工票", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  assert.match(
+    spec,
+    /^Find it from the matching `flow:gate` decision comment; its `人工票：` line has the ticket URL\.$/m,
+  );
+});
+
+test("review.md：多个取舍只写最卡合并的那个，其余留到下一轮", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  assert.match(
+    spec,
+    /^If there are multiple tradeoffs, write only the one that most blocks merging; leave the others for a later round\.$/m,
+  );
 });
 
 test("review.md：一行一语句约定只约束本仓库的预算代码文件", async () => {

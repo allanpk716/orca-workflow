@@ -100,6 +100,29 @@ test("ticketsFromGraphql：取舍人工票按正文首行标记识别轮次，�
   ]);
 });
 
+test("ticketsFromGraphql：网页编辑后带 CRLF 的人工票仍能识别轮次", () => {
+  assert.deepEqual(ticketsFromGraphql({
+    data: { repository: { issue: { subIssues: { nodes: [{
+      number: 60,
+      state: "OPEN",
+      title: "flow-7 第 3 轮取舍：人工复测",
+      body: "<!-- flow:tradeoff-ticket round=3 -->\r\n背景：安装文档待复测。",
+      labels: { nodes: [{ name: "ready-for-human" }] },
+      blockedBy: { nodes: [] },
+    }] } } } },
+  }), [
+    {
+      number: 60,
+      state: "open",
+      title: "flow-7 第 3 轮取舍：人工复测",
+      skipped: false,
+      human: true,
+      blockedBy: [],
+      tradeoffRound: 3,
+    },
+  ]);
+});
+
 test("design：没绑定 Run 时先 bind_run", () => {
   assert.deepEqual(decideNext(snapshot({ run: null })), { type: "bind_run" });
 });

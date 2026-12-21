@@ -197,6 +197,24 @@ hook runs the L0 tests and budget check.
    unclaimed issue. A new Flow worktree should be based on 最新 main.
 5. Finish with `/flow stop watch`, or close the Watch tab.
 
+## Orca panel plugin (optional)
+
+The companion [flow-orca-plugin](https://github.com/allanpk716/flow-orca-plugin)
+adds a sidebar panel to Orca that shows Flow status for **multiple
+repositories** in one place — grouped by project, with stage progress, ticket
+progress and waiting items, and a click that jumps to that project's
+workspace. It is read-only: it renders the same state as `/flow` and never
+runs a Flow command. Install it on the Orca host once its first version is
+tagged:
+
+```sh
+orca plugin install allanpk716/flow-orca-plugin   # first install asks for --approve <fingerprint>
+```
+
+The terminal Watch tab is not replaced by the panel. Mobile Orca cannot show
+plugin panels, so on a phone keep watching progress with `/flow watch` in the
+terminal.
+
 ## Flow commands
 
 | Command | Purpose |

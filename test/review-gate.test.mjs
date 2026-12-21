@@ -7,6 +7,7 @@ import {
   FAILURE_OPTIONS_STAGE,
   MAX_AUTO_FIX_ROUNDS,
   decideNext,
+  execResolveGate,
   execCreateHumanTicket,
   flowTasks,
   humanTicketComment,
@@ -593,6 +594,53 @@ test("补建人工票时写回票链接；已有同名票不重复建票", async
   assert.deepEqual(ghCalls.at(-1), [
     "issue", "comment", "7", "--body",
     "<!-- flow:gate round=3 choice=t1 -->\n人工票：https://example.test/issues/60",
+  ]);
+});
+
+test("Gate 选人工选项时已有同名票不重复建票，并把已有票链接写回", async () => {
+  const ghCalls = [];
+  const orcaCalls = [];
+  const result = await execResolveGate(7, { type: "resolve_gate", choice: "t1" }, {
+    gh: async (args) => {
+      ghCalls.push(args);
+      if (args[0] === "issue" && args[1] === "create") return "https://example.test/issues/61\n";
+      return "";
+    },
+    orca: async (command, args) => {
+      orcaCalls.push([command, ...args]);
+      return {};
+    },
+    collect: async () => snapshot({
+      reviews: [humanTradeoffReview(3)],
+      fixRounds: [1, 2],
+      pendingGate: { id: "gate_9" },
+      tickets: [tradeoffTicket(3, "open")],
+    }),
+  });
+
+  assert.deepEqual(result, {
+    choice: "t1",
+    ticket: 60,
+    say: "用户选择：人工复测",
+  });
+  assert.equal(ghCalls.some((args) => args[1] === "create"), false);
+  assert.deepEqual(orcaCalls, [[
+    "orchestration",
+    "gate-resolve",
+    "--id",
+    "gate_9",
+    "--resolution",
+    "t1",
+    "--json",
+  ]]);
+  assert.deepEqual(ghCalls, [
+    [
+      "issue", "comment", "7", "--body",
+      "<!-- flow:gate round=3 choice=t1 -->\n" +
+        "第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。；" +
+        "你选了：人工复测（人工）——在新机器上照文档走一遍；要人操作。\n" +
+        "人工票：https://example.test/issues/60",
+    ],
   ]);
 });
 

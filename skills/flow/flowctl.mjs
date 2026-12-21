@@ -3064,12 +3064,16 @@ async function createIssue(issue, gh = callGh) {
   return { ticket, issueUrl };
 }
 
-async function execResolveGate(flowId, action) {
-  const snapshot = await collectSnapshot(flowId);
+export async function execResolveGate(
+  flowId,
+  action,
+  { gh = callGh, collect = collectSnapshot, orca = callOrca } = {},
+) {
+  const snapshot = await collect(flowId);
   const plan = resolveGatePlan(snapshot, action.choice);
   if (plan.error !== undefined) throw new Error(plan.error);
   if (plan.stale === true) {
-    await callOrca("orchestration", [
+    await orca("orchestration", [
       "gate-resolve",
       "--id",
       String(plan.gateId),
@@ -3081,13 +3085,16 @@ async function execResolveGate(flowId, action) {
   }
   const gate = plan.gate,
     choice = plan.choice;
-  await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
+  await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {
-    const created = plan.ticket === undefined ? null : await createIssue(plan.ticket);
-    const ticket = created?.ticket ?? null;
-    const ticketUrl = created?.issueUrl ?? null;
+    const tickets = snapshot.tickets ?? [];
+    const existing = plan.ticket === undefined ? undefined : findTradeoffTicket(tickets, flowId, gate.round);
+    const created =
+      plan.ticket === undefined || existing !== undefined ? null : await createIssue(plan.ticket, gh);
+    const ticket = existing?.number ?? created?.ticket ?? null;
+    const ticketUrl = existing?.url ?? created?.issueUrl ?? null;
     const comment = ticketUrl === null ? plan.comment : `${plan.comment}\n人工票：${ticketUrl}`;
-    await callGh([
+    await gh([
       "issue",
       "comment",
       String(flowId),

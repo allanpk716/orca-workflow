@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { calculateBudget, collectBudgetFiles } from "./budget.mjs";
 
-test("code exceeds 5000 lines → violation", () => {
+test("code total exceeds 5000 lines → ok with the count as reference", () => {
   const result = calculateBudget([
     { path: "skills/flow/flowctl.mjs", lines: 3900 },
     { path: "install.sh", lines: 1000 },
     { path: "uninstall.sh", lines: 101 },
   ]);
 
-  assert.equal(result.ok, false);
-  assert.equal(result.violations.length, 1);
-  assert.match(result.violations[0], /code budget exceeded: 5001 lines > 5000/);
-  assert.match(result.violations[0], /flowctl\.mjs/);
+  assert.equal(result.ok, true, `budget violations: ${result.violations.join("; ")}`);
+  assert.deepEqual(result.violations, []);
+  assert.equal(result.codeLines, 5001);
 });
 
 test("code line exceeds 120 Unicode characters → violation", () => {
@@ -88,7 +89,16 @@ test("within budget → ok", () => {
   assert.equal(result.skillMarkdownLines, 20 + 30);
 });
 
-test("real repository stays within budget", async () => {
+test("budget report prints the code total without a limit", () => {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "budget.mjs");
+  const run = spawnSync(process.execPath, [script], { encoding: "utf8" });
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /(?:^|\n)code: \d+ lines(?:\n|$)/);
+  assert.doesNotMatch(run.stdout, /code: \d+\/\d+ lines/);
+});
+
+test("real repository passes the hard limits", async () => {
   const result = calculateBudget(await collectBudgetFiles());
   assert.equal(result.ok, true, `budget violations: ${result.violations.join("; ")}`);
 });

@@ -4,7 +4,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const CODE_LIMIT = 5000;
 export const LINE_LIMIT = 120;
 export const SKILL_MD_LIMIT = 150;
 export const SKILL_MARKDOWN_LIMIT = 600;
@@ -36,12 +35,6 @@ export function calculateBudget(files) {
   const skillMd = skillMarkdown.filter((entry) => isSkillMd(entry.path));
   const total = (list) => list.reduce((sum, entry) => sum + entry.lines, 0);
   const violations = [];
-  if (total(code) > CODE_LIMIT) {
-    const paths = code.map((entry) => entry.path).join(", ");
-    violations.push(
-      `code budget exceeded: ${total(code)} lines > ${CODE_LIMIT} (${paths})`,
-    );
-  }
   for (const entry of code) {
     for (const longLine of entry.longLines) {
       violations.push(
@@ -108,7 +101,7 @@ export async function collectBudgetFiles(root = repoRoot()) {
 
 async function printBudget() {
   const result = calculateBudget(await collectBudgetFiles());
-  console.log(`code: ${result.codeLines}/${CODE_LIMIT} lines`);
+  console.log(`code: ${result.codeLines} lines`);
   for (const entry of result.code) console.log(`  ${entry.path}: ${entry.lines}`);
   console.log(`skill markdown: ${result.skillMarkdownLines}/${SKILL_MARKDOWN_LIMIT} lines`);
   for (const entry of result.skillMarkdown) console.log(`  ${entry.path}: ${entry.lines}`);

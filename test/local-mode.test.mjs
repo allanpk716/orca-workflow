@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -34,7 +35,7 @@ async function git(args, cwd) {
 const runGit = (...args) => git(...args);
 
 async function repository() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-local-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-"));
   await git(["init", "--initial-branch=main"], root);
   await git(["config", "user.name", "Test User"], root);
   await git(["config", "user.email", "test@example.invalid"], root);
@@ -46,7 +47,7 @@ async function repository() {
 }
 
 async function originRepository() {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "flow-local-origin-"));
+  const directory = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-origin-"));
   const origin = path.join(directory, "origin.git");
   const root = path.join(directory, "clone");
   await git(["init", "--bare", "--initial-branch=main", origin], directory);

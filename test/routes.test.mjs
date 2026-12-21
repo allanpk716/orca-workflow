@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -33,7 +34,7 @@ const catalog = normalizeCatalog(installed, [codexModels, claudeModels]);
 const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
 async function orcaPath({ codexModels: customCodexModels = codexModels, installed: customInstalled = installed } = {}) {
-  const root = await mkdtemp(join(tmpdir(), "flow-routes-orca-"));
+  const root = await trackedMkdtemp(join(tmpdir(), "flow-routes-orca-"));
   const bin = join(root, "bin");
   const files = {
     installed: join(root, "installed.json"),
@@ -222,7 +223,7 @@ test("watch_interval parses, validates, defaults, and renders in the menu", () =
 });
 
 test("flowctl routes set updates watch_interval in the Route table", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-")), "routes");
   await writeFile(file, ROUTE_TABLE_TEXT, "utf8");
   const run = spawnSync(process.execPath, [fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url)), "routes", "set", "watch_interval", "1h"], {
     env: { ...process.env, FLOW_ROUTES_FILE: file },
@@ -234,7 +235,7 @@ test("flowctl routes set updates watch_interval in the Route table", async () =>
 });
 
 test("routes init claude writes the Claude Route preset", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["claude"], { file });
 
   assert.equal(result.status, 0, result.stderr);
@@ -256,7 +257,7 @@ test("routes init claude writes the Claude Route preset", async () => {
 });
 
 test("routes init creates the config directory when it is missing", async () => {
-  const root = await mkdtemp(join(tmpdir(), "flow-routes-init-missing-"));
+  const root = await trackedMkdtemp(join(tmpdir(), "flow-routes-init-missing-"));
   const file = join(root, "config", "orca-workflow", "routes");
   const result = await runRoutesInit(["claude"], { file });
 
@@ -266,7 +267,7 @@ test("routes init creates the config directory when it is missing", async () => 
 });
 
 test("routes init codex uses the catalog's default codex model", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["codex"], { file });
 
   assert.equal(result.status, 0, result.stderr);
@@ -287,7 +288,7 @@ test("routes init codex uses the catalog's default codex model", async () => {
 });
 
 test("routes init mixed uses the requested codex model for its codex Stages", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["mixed", "--codex-model", "glm-5.4"], { file });
 
   assert.equal(result.status, 0, result.stderr);
@@ -308,7 +309,7 @@ test("routes init mixed uses the requested codex model for its codex Stages", as
 });
 
 test("routes init claude ignores --codex-model", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["claude", "--codex-model", "glm-5.4"], { file });
 
   assert.equal(result.status, 0, result.stderr);
@@ -317,7 +318,7 @@ test("routes init claude ignores --codex-model", async () => {
 });
 
 test("routes init requires --codex-model when the codex catalog has no default", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const noDefault = { ...codexModels, models: codexModels.models.map((model) => ({ ...model, isDefault: false })) };
   const result = await runRoutesInit(["codex"], { file, codexModels: noDefault });
 
@@ -327,7 +328,7 @@ test("routes init requires --codex-model when the codex catalog has no default",
 });
 
 test("routes init reports a missing codex agent instead of a missing default model", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const installedWithoutCodex = {
     ...installed,
     agents: installed.agents.filter((agent) => agent.id !== "codex"),
@@ -341,7 +342,7 @@ test("routes init reports a missing codex agent instead of a missing default mod
 });
 
 test("routes init omits effort when the codex model does not support it", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const noEfforts = { ...codexModels, models: [{ id: "glm-5-turbo", label: "GLM 5 Turbo", isDefault: true }] };
   const result = await runRoutesInit(["codex"], { file, codexModels: noEfforts });
 
@@ -363,7 +364,7 @@ test("routes init omits effort when the codex model does not support it", async 
 });
 
 test("routes init refuses invalid Routes and never writes a partial table", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["codex", "--codex-model", "unknown"], { file });
 
   assert.equal(result.status, 1);
@@ -372,7 +373,7 @@ test("routes init refuses invalid Routes and never writes a partial table", asyn
 });
 
 test("routes init overwrites an existing Route table only with --force", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   await writeFile(file, "keep\n", "utf8");
   const refused = await runRoutesInit(["codex"], { file });
   assert.equal(refused.status, 1);

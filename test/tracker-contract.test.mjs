@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -37,7 +38,7 @@ async function runGit(cwd, args) {
   return (await execFile("git", args, { cwd, encoding: "utf8" })).stdout;
 }
 
-const repository = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-contract-"));
+const repository = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-contract-"));
 await runGit(repository, ["init", "--initial-branch=main"]);
 const tracker = localTracker({ root: path.join(repository, ".git", "flow") });
 const flow = await tracker.createIssue({
@@ -85,7 +86,7 @@ test.after(async () => {
 });
 
 test("local tracker: file layout and front matter are human-readable", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-"));
   const local = localTracker({ root });
 
   try {
@@ -119,7 +120,7 @@ test("local tracker: file layout and front matter are human-readable", async () 
 });
 
 test("createTracker: local uses the shared git common dir", async () => {
-  const repositoryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-repo-"));
+  const repositoryRoot = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-repo-"));
   const worktree = path.join(repositoryRoot, "worktree");
   await fs.mkdir(path.join(repositoryRoot, ".git"), { recursive: true });
   await fs.mkdir(worktree);
@@ -151,7 +152,7 @@ test("createTracker: local uses the shared git common dir", async () => {
 });
 
 test("local tracker: a stale lock older than 30 seconds is reclaimed", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-"));
   const local = localTracker({ root });
   const lock = path.join(root, "lock");
   await fs.mkdir(root, { recursive: true });
@@ -169,7 +170,7 @@ test("local tracker: a stale lock older than 30 seconds is reclaimed", async () 
 });
 
 test("local tracker: a stale lock that carries a holder token is reclaimed", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-token-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-token-"));
   const local = localTracker({ root });
   const lock = path.join(root, "lock");
   await fs.mkdir(lock);
@@ -187,7 +188,7 @@ test("local tracker: a stale lock that carries a holder token is reclaimed", asy
 });
 
 test("local tracker lock: a reclaimer that grabs a replaced lock puts it back and waits", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-race-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-race-"));
   const lock = path.join(root, "lock");
   const events = [];
   let markAInside;
@@ -231,7 +232,7 @@ test("local tracker lock: a reclaimer that grabs a replaced lock puts it back an
 });
 
 test("local tracker lock: release never removes a lock owned by someone else", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-release-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-release-"));
   const lock = path.join(root, "lock");
 
   try {
@@ -248,7 +249,7 @@ test("local tracker lock: release never removes a lock owned by someone else", a
 });
 
 test("local tracker: the main checkout and a worktree share one root", async () => {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-worktree-"));
+  const base = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-worktree-"));
   const main = path.join(base, "repository");
   const worktree = path.join(base, "worktree");
 
@@ -276,7 +277,7 @@ test("local tracker: the main checkout and a worktree share one root", async () 
 });
 
 test("local tracker: concurrent processes appending comments do not lose data", { timeout: 30_000 }, async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-concurrent-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-concurrent-"));
   const tracker = localTracker({ root });
   const processes = 8;
   const commentsPerProcess = 20;
@@ -305,7 +306,7 @@ test("local tracker: concurrent processes appending comments do not lose data", 
 });
 
 test("local tracker: concurrent processes taking the shared lock do not fail", { timeout: 30_000 }, async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-lock-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-lock-"));
   const tracker = localTracker({ root });
   const processes = 6;
   const issuesPerProcess = 30;

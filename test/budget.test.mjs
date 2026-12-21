@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -34,7 +35,7 @@ test("code line exceeds 120 Unicode characters → violation", () => {
 });
 
 test("a 120 Chinese-character code line is within the line limit", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "orca-budget-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "orca-budget-"));
   const file = path.join(root, "skills/flow/flowctl.mjs");
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, `${"中".repeat(120)}\n`);

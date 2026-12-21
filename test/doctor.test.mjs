@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -31,7 +32,7 @@ function runDoctor(env, cwd) {
 }
 
 async function doctorFixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "flow-doctor-"));
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-doctor-"));
   const home = path.join(root, "home");
   const config = path.join(root, "config");
   const bin = path.join(root, "bin");

@@ -1575,6 +1575,16 @@ export function verifyTestPaths(layers) {
   return [layers.l0 && "test/*.test.mjs", layers.contract && "contract/*.test.mjs"].filter(Boolean);
 }
 
+export function verifyRunnerPrompt(repoRoot, commands) {
+  const numberedCommands = commands.map((command, index) => `${index + 1}. \`${command}\``).join("\n");
+  return [
+    `在 ${repoRoot} 依次运行以下命令：`,
+    numberedCommands,
+    "一条跑完再开始下一条，不要并行，也不要另开终端或 Worker 并行跑。",
+    "某条失败也继续跑后面的；全部完成后逐条报告通过或失败，失败的附上输出末尾。",
+  ].join("\n");
+}
+
 // Adapter layer. All orca/gh calls are collected here.
 
 function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
@@ -3216,13 +3226,13 @@ async function runVerify(base = "HEAD") {
       process.exitCode = 1;
   }
   const route = background.length > 0 ? (await readAndParseRoutes()).routes.routes.coordinator : null;
-  for (const command of background) {
+  if (background.length > 0) {
     await launchTerminal(
       route,
       REPO_ROOT,
-      `在 ${REPO_ROOT} 运行 \`${command}\`，完成后报告通过或失败；失败时附上失败输出的末尾`,
+      verifyRunnerPrompt(REPO_ROOT, background),
     );
-    console.log(`verify: ${command} → 后台 Orca 标签页`);
+    console.log(`verify: ${background.join(" → ")} → 后台 Orca 标签页（逐个运行）`);
   }
   if (local.length + background.length === 0) console.log("verify: nothing to run");
 }

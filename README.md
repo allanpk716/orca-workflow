@@ -114,13 +114,15 @@ Confirm with: `claude --version` prints a version and
 
 Install the GitHub CLI. When the chosen Route preset uses codex, also install
 the codex CLI with `npm install -g @openai/codex` after Node 22 is active. On
-macOS, use Homebrew for `gh` if available. On WSL, install `gh` into
-`~/.local/bin` without `sudo` from GitHub's release tarball. Ubuntu's default
-`~/.profile` puts `~/.local/bin` on the PATH in new login shells; export the
-PATH in the current shell as shown below. Keep the repository and tools in
-WSL, never on `/mnt/c`.
+macOS, run `brew install gh` when Homebrew is available; without Homebrew, use
+the zip block below instead. On WSL, install `gh` into
+`~/.local/bin` without `sudo` from GitHub's release tarball; that tarball
+block is WSL-only. Ubuntu's default `~/.profile` puts `~/.local/bin` on the
+PATH in new login shells; export the PATH in the current shell as shown
+below. Keep the repository and tools in WSL, never on `/mnt/c`.
 
 ```sh
+# WSL only: the Linux tarball does not run on macOS.
 GH_VERSION=2.108.0
 case "$(uname -m)" in
   x86_64) GH_ARCH=amd64 ;;
@@ -138,11 +140,38 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```sh
+# macOS without Homebrew: the release zip needs no sudo.
+GH_VERSION=2.108.0
+case "$(uname -m)" in
+  x86_64) GH_ARCH=amd64 ;;
+  arm64) GH_ARCH=arm64 ;;
+  *) echo "unsupported gh architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "$HOME/.local/bin"
+curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_macOS_${GH_ARCH}.zip" \
+  -o "/tmp/gh_${GH_VERSION}_macOS_${GH_ARCH}.zip"
+unzip -oq "/tmp/gh_${GH_VERSION}_macOS_${GH_ARCH}.zip" -d /tmp
+install -m 0755 "/tmp/gh_${GH_VERSION}_macOS_${GH_ARCH}/bin/gh" "$HOME/.local/bin/gh"
+rm -rf "/tmp/gh_${GH_VERSION}_macOS_${GH_ARCH}" \
+  "/tmp/gh_${GH_VERSION}_macOS_${GH_ARCH}.zip"
+for profile in "$HOME/.zprofile" "$HOME/.profile"; do
+  grep -q '\$HOME/.local/bin' "$profile" 2>/dev/null || \
+    printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$profile"
+done
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+```sh
 node --version    # must print v22 or later
 codex --version   # needed for the codex and mixed Route presets
 gh --version      # on macOS
-~/.local/bin/gh --version  # on WSL
+bash -lc 'command -v gh && gh --version'  # on WSL, in a fresh login shell
 ```
+
+If the agent shell's PATH was fixed before `~/.local/bin` existed (Claude
+Code's shell snapshot does this), restart the agent session or run
+`export PATH="$HOME/.local/bin:$PATH"` before each later command that calls
+`gh` by name (Steps 8, 14, and 15).
 
 ### Step 8. [人工] Authenticate GitHub CLI with the device code
 

@@ -193,7 +193,34 @@ test("README installs gh on WSL without sudo", async () => {
   assert.match(block, /On WSL, install `gh` into\s+`~\/\.local\/bin` without `sudo`/);
   assert.match(block, /cli\/cli\/releases\/download/);
   assert.match(block, /tar -xzf/);
-  assert.match(block, /~\/\.local\/bin\/gh --version/);
+  assert.doesNotMatch(block, /sudo apt/);
+});
+
+test("README confirms gh on PATH in a fresh login shell", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = stepBlock(section, "[agent] Install the command-line tools");
+
+  assert.ok(block, "README must have a command-line tools step");
+  assert.match(block, /bash -lc 'command -v gh && gh --version'/);
+  assert.doesNotMatch(block, /~\/\.local\/bin\/gh --version/);
+  assert.match(
+    block,
+    /PATH was fixed before `~\/\.local\/bin` existed[\s\S]*?restart the agent session or run[\s\S]*?`export PATH="\$HOME\/\.local\/bin:\$PATH"`[\s\S]*?before each later command/,
+  );
+});
+
+test("README labels the WSL-only gh tarball and covers macOS without Homebrew", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = stepBlock(section, "[agent] Install the command-line tools");
+
+  assert.ok(block, "README must have a command-line tools step");
+  assert.match(block, /# WSL only/);
+  assert.match(block, /brew install gh/);
+  assert.match(block, /macOS without Homebrew/);
+  assert.match(block, /gh_\$\{GH_VERSION\}_macOS_\$\{GH_ARCH\}\.zip/);
+  assert.match(block, /arm64\) GH_ARCH=arm64/);
+  assert.match(block, /unzip -oq/);
+  assert.match(block, /for profile in "\$HOME\/\.zprofile" "\$HOME\/\.profile"/);
   assert.doesNotMatch(block, /sudo apt/);
 });
 

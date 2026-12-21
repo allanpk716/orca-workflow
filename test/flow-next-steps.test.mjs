@@ -79,10 +79,23 @@ function makeStatusIo({
     }
     return "";
   };
-  return { calls, orca, gh, git };
+  return { calls, orca, gh, git, trackerSetting: { kind: "github", scope: "global" } };
 }
 
 const flow = { id: 7, kind: "fix", status: "ready", stage: "pr", title: "Fix greeting output" };
+
+test("status 在未选 Tracker 时把 4 项编号菜单排在最前且跳过 Tracker 查询", async () => {
+  const io = makeStatusIo({ unclaimed: [issue(20)] });
+  const lines = await collectStatus({ ...io, trackerSetting: null });
+  assert.deepEqual(lines, [
+    "需要你处理：",
+    "1. 本仓库用本地模式（推荐） → /flow tracker local",
+    "2. 本仓库用 GitHub → /flow tracker github",
+    "3. 所有仓库默认用本地模式（推荐） → /flow tracker local --global",
+    "4. 所有仓库默认用 GitHub → /flow tracker github --global",
+  ]);
+  assert.equal(io.calls.some(({ tool }) => tool === "gh" || tool === "orca"), false);
+});
 
 test("flowState covers every user-visible next-step state", () => {
   const pr = (overrides = {}) => ({

@@ -13,6 +13,7 @@
 - `/flow <description>`：启动一个功能 Flow。示例：`/flow 给 greet 加 --version 参数`。
 - `/flow #<issue>`：认领一个未认领的 issue 作为 Flow issue。示例：`/flow #42`。
 - `/flow fix <symptom>`：从症状启动一个修复 Flow。示例：`/flow fix 登录后偶发白屏`。
+- `/flow tracker`：查看或选择本仓库的 Tracker。示例：`/flow tracker`。
 - `/flow issue new --title 修复登录提示`：新建一个待办 issue。示例：`/flow issue new --title 修复登录提示`。
 - `/flow issue list`：列出 issue。示例：`/flow issue list`。
 - `/flow issue show 42`：查看 issue 正文和评论。示例：`/flow issue show 42`。

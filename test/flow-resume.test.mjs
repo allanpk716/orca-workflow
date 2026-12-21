@@ -239,6 +239,7 @@ function makeIo({
       if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
     },
     calls,
+    trackerSetting: { kind: "github", scope: "global" },
     preflight: async () => {
       record("preflight", "preflight", []);
       return { routes, root: "/repo", text: ROUTE_TABLE_TEXT };
@@ -323,6 +324,32 @@ test("resumeFlow：preflight 未带文本时读取实际 Route table", async () 
     else process.env.FLOW_ROUTES_FILE = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("resumeFlow 未选 Tracker 时拒绝且不产生 Tracker 副作用", async () => {
+  const io = makeIo();
+  const originalLog = console.log;
+  const originalExitCode = process.exitCode;
+  const lines = [];
+  let exitCode;
+  console.log = (line) => lines.push(String(line));
+  try {
+    await resumeFlow(7, { ...io, trackerSetting: null });
+  } finally {
+    exitCode = process.exitCode;
+    console.log = originalLog;
+    process.exitCode = originalExitCode;
+  }
+  assert.equal(exitCode, 1);
+  assert.deepEqual(lines, [
+    "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：",
+    "当前 Tracker：未设置",
+    "1. 本仓库用本地模式（推荐） → /flow tracker local",
+    "2. 本仓库用 GitHub → /flow tracker github",
+    "3. 所有仓库默认用本地模式（推荐） → /flow tracker local --global",
+    "4. 所有仓库默认用 GitHub → /flow tracker github --global",
+  ]);
+  assert.equal(io.calls.some(({ tool }) => tool !== "git"), false);
 });
 
 test("resumeFlow：ready 且 PR 冲突时补查 mergeable 并去掉 flow:ready", async () => {

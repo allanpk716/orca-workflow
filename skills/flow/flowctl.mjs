@@ -6,7 +6,14 @@ import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { createTracker } from "./tracker.mjs";
+import {
+  TRACKER_KINDS,
+  createTracker,
+  hasGithubRemote,
+  readTrackerSetting,
+  trackerMenu,
+  trackerMenuLines,
+} from "./tracker.mjs";
 
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
@@ -1857,6 +1864,7 @@ const ISSUE_EDIT_USAGE = "usage: issue edit <N> --body-file <path|->";
 const ISSUE_CLOSE_USAGE = "usage: issue close <N> [--reason completed|not-planned] [--comment <text>]";
 const ISSUE_TICKETS_USAGE = "usage: issue tickets <N>";
 const PR_USAGE = "usage: pr create --base <B> --head <H> --title <T> --body-file <path|->";
+const TRACKER_USAGE = "usage: tracker [--json] | tracker set <github|local> [--global]";
 const ISSUE_COMMANDS = new Set(["new", "show", "list", "comment", "edit", "close", "tickets"]);
 const ISSUE_STATES = new Set(["open", "closed", "all"]);
 const CLOSE_REASONS = new Set(["completed", "not-planned"]);
@@ -2076,6 +2084,30 @@ export async function runPrCommand(
     body: await readBody(parsed.bodyFile),
   });
   return [`#${pullRequest.number} ${pullRequest.url}`];
+}
+
+export async function runTrackerCommand(args = [], { git = callGit, cwd = process.cwd() } = {}) {
+  if (args.length === 0 || (args.length === 1 && args[0] === "--json")) {
+    const setting = await readTrackerSetting({ cwd, git });
+    const menu = trackerMenu(setting, { recommendGithub: await hasGithubRemote({ cwd, git }) });
+    if (args[0] === "--json") {
+      console.log(JSON.stringify({ setting, recommendGithub: menu.items[1].recommended, menu }, null, 2));
+      return;
+    }
+    for (const line of trackerMenuLines(menu)) console.log(line);
+    return;
+  }
+  const options = args.slice(2);
+  if (
+    args[0] !== "set" ||
+    !TRACKER_KINDS.includes(args[1]) ||
+    options.length > 1 ||
+    options.some((arg) => arg !== "--global")
+  )
+    throw new Error(TRACKER_USAGE);
+  const global = options[0] === "--global";
+  await git(["config", ...(global ? ["--global"] : []), "flow.tracker", args[1]], { cwd });
+  console.log(`Tracker：${args[1]}（${global ? "全局" : "本仓库"}）`);
 }
 
 export const gitEnvironment = () => {
@@ -2567,12 +2599,43 @@ export async function collectStatus({
   git = callGit,
   cleanup = true,
   numbered = true,
+  trackerSetting,
 } = {}) {
-  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup };
+  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup, trackerSetting };
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
-export async function statusModel({ orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
+function trackerMenuActions(recommendGithub) {
+  return trackerMenu(null, { recommendGithub }).items.map((item) => {
+    const text = `${item.text}${item.recommended ? "（推荐）" : ""} → ${item.command}`;
+    return {
+      flowId: null,
+      tier: 1,
+      status: "tracker_unset",
+      text,
+      ...splitActionText(text),
+      command: item.command,
+      link: null,
+      index: null,
+    };
+  });
+}
+
+export async function statusModel(
+  { orca = callOrca, gh = callGh, git = callGit, cleanup = true, trackerSetting } = {},
+) {
+  const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd: process.cwd(), git }) : trackerSetting;
+  if (setting === null) {
+    const actions = trackerMenuActions(await hasGithubRemote({ cwd: process.cwd(), git }));
+    actions.forEach((item, index) => { item.index = index + 1; });
+    return {
+      actions,
+      running: [],
+      unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+      waiting: { items: [], more: 0, error: null },
+      completed: [],
+    };
+  }
   const tracker = trackerFor(gh);
   const [active, ready, open] = await Promise.all([
     ...["flow:active", "flow:ready"].map((label) => tracker.listIssues({ state: "open", label })),
@@ -3000,8 +3063,16 @@ async function resumeRoutesLines(text) {
 
 export async function resumeFlow(
   flowId,
-  { orca = callOrca, gh = callGh, git = callGit, launch = launchCoordinator, preflight: prepare = preflight } = {},
+  {
+    orca = callOrca, gh = callGh, git = callGit, launch = launchCoordinator,
+    preflight: prepare = preflight, trackerSetting,
+  } = {},
 ) {
+  const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd: process.cwd(), git }) : trackerSetting;
+  if (setting === null) {
+    await refuseMissingTracker({ git });
+    return [];
+  }
   const { routes, root, text } = await prepare();
   const tracker = trackerFor(gh);
   const { issue, flow } = await loadFlow(flowId, tracker);
@@ -3704,7 +3775,33 @@ async function installSymlink(source, target) {
   await fs.symlink(source, target);
 }
 
-async function runInstall(args = []) {
+const INSTALL_TRACKER_PROMPT = "选择默认 Tracker：1. GitHub  2. 本地模式  3. 先跳过";
+const INSTALL_TRACKER_REMINDER = "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或本地模式";
+
+async function configureInstallTracker({ stdin = process.stdin, stdout = process.stdout, git = callGit } = {}) {
+  if (stdin.isTTY !== true) {
+    stdout.write(`${INSTALL_TRACKER_REMINDER}\n`);
+    return;
+  }
+  stdout.write(`${INSTALL_TRACKER_PROMPT}\n`);
+  let choice = null;
+  for await (const chunk of stdin) {
+    choice = String(chunk).trim();
+    break;
+  }
+  if (choice === "1" || choice === "2") {
+    const kind = choice === "1" ? "github" : "local";
+    await git(["config", "--global", "flow.tracker", kind]);
+    stdout.write(`Tracker：${kind}（全局）\n`);
+    return;
+  }
+  stdout.write(`${INSTALL_TRACKER_REMINDER}\n`);
+}
+
+export async function runInstall(
+  args = [],
+  { stdin = process.stdin, stdout = process.stdout, git = callGit } = {},
+) {
   if (args.length > 0) throw new Error("usage: flowctl install");
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
   if (!(await isDirectory(flowSource))) throw new Error(`missing skill directory: ${flowSource}`);
@@ -3737,6 +3834,7 @@ async function runInstall(args = []) {
     console.log(`Route table not created: ${routes}`);
     console.log(`[人工] ${routeInitFix()}`);
   }
+  await configureInstallTracker({ stdin, stdout, git });
 }
 
 async function removeOwnedSymlink(target, owned) {
@@ -3853,6 +3951,14 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
 }
 
 const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> [--kind feature|fix]';
+const TRACKER_REFUSAL = "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：";
+
+async function refuseMissingTracker({ git = callGit } = {}) {
+  const menu = trackerMenu(null, { recommendGithub: await hasGithubRemote({ cwd: process.cwd(), git }) });
+  console.log(TRACKER_REFUSAL);
+  for (const line of trackerMenuLines(menu)) console.log(line);
+  process.exitCode = 1;
+}
 
 export async function finishStart(
   flowId,
@@ -3870,7 +3976,19 @@ export async function finishStart(
   console.log("Coordinator 已在 Orca 标签页启动，本会话到此结束");
 }
 
-async function runStart(kind, args = []) {
+export async function runStart(
+  kind,
+  args = [],
+  {
+    trackerSetting,
+    git = callGit,
+    gh = callGh,
+    orca = callOrca,
+    launch = launchCoordinator,
+    preflight: prepare = preflight,
+  } = {},
+) {
+  const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd: process.cwd(), git }) : trackerSetting;
   if (kind === "adopt") {
     const [issueValue, flag, requestedKind, ...extra] = args;
     if (
@@ -3880,7 +3998,8 @@ async function runStart(kind, args = []) {
     )
       throw new Error(START_USAGE);
     const flowId = flowIdArgument(issueValue);
-    const tracker = trackerFor();
+    if (setting === null) return refuseMissingTracker({ git });
+    const tracker = trackerFor(gh);
     const issue = await viewIssue(flowId, tracker);
     const plan = adoptPlan({ issue, kind: requestedKind });
     if (plan.needKind) {
@@ -3889,20 +4008,21 @@ async function runStart(kind, args = []) {
       return;
     }
     if (plan.refuse) throw new Error(plan.refuse);
-    const prepared = await preflight();
+    const prepared = await prepare();
     await tracker.setLabels(flowId, { add: plan.labels.join(",") });
-    return finishStart(flowId, issue.url, plan.kind, prepared);
+    return finishStart(flowId, issue.url, plan.kind, { ...prepared, git, gh, orca, launch });
   }
   const description = args.join(" ").trim();
   if ((kind !== "feature" && kind !== "fix") || !description) throw new Error(START_USAGE);
-  const prepared = await preflight();
+  if (setting === null) return refuseMissingTracker({ git });
+  const prepared = await prepare();
   const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
-  const created = await trackerFor().createIssue({
+  const created = await trackerFor(gh).createIssue({
     title,
     body: description,
     labels: flowLabels(kind),
   });
-  return finishStart(created.number, created.url, kind, prepared);
+  return finishStart(created.number, created.url, kind, { ...prepared, git, gh, orca, launch });
 }
 
 async function runRoutes(command, args = []) {
@@ -3991,6 +4111,7 @@ async function runCli() {
     start: () => runStart(first, rest),
     issue: () => printLines(runIssueCommand(process.argv.slice(3))),
     pr: () => printLines(runPrCommand(process.argv.slice(3))),
+    tracker: () => runTrackerCommand(process.argv.slice(3)),
     next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
     status: () => printLines(collectStatus()),
     stop: () =>

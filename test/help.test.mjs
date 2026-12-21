@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
-const usage = "usage: flowctl <routes|preflight|install|uninstall|start|issue|pr|next|status|stop|watch|merge|resume|switch|exec|wait|verify|version> [args]\n";
+const usage = "usage: flowctl <routes|preflight|install|uninstall|start|issue|pr|tracker|next|status|stop|watch|merge|resume|switch|exec|wait|verify|version> [args]\n";
 
 function runFlowctl(args) {
   return spawnSync(process.execPath, [flowctl, ...args], { encoding: "utf8" });

@@ -5,7 +5,7 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow help`, `/flow routes`, `/flow version`,
+Only `/flow`, `/flow help`, `/flow routes`, `/flow tracker`, `/flow version`,
 `/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`,
 `/flow issue list`, `/flow issue show`, `/flow issue comment`,
 `/flow issue close`, `/flow merge`, `/flow resume`, `/flow stop`,
@@ -13,6 +13,17 @@ Only `/flow`, `/flow help`, `/flow routes`, `/flow version`,
 Every other command below must answer: "not implemented yet".
 
 ## Commands
+
+- `/flow tracker`: view or choose the repository's Tracker.
+  - Run `node <this skill directory>/flowctl.mjs tracker --json` first.
+  - Show the title and the four numbered items exactly; ask the user to reply
+    with a number. Execute the command shown on that exact line, translated to
+    `tracker set <github|local> [--global]`.
+  - `/flow tracker <github|local> [--global]` is a direct form; run the
+    corresponding `tracker set` command immediately.
+  - If this menu appeared because `/flow <description>`, `/flow #<issue>`,
+    `/flow fix`, or `/flow resume <ID>` was refused, rerun that original
+    command once after setting the Tracker.
 
 - `/flow <description>`: start a feature Flow.
   - Run `node <this skill directory>/flowctl.mjs start feature "<description>"`.

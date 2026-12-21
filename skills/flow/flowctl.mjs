@@ -3237,9 +3237,12 @@ function routeInitFix() {
     `node ${flowctl} routes init <preset> [--codex-model <id>]`;
 }
 
-function routeSetFix(stage, route) {
+function routeSetFix(stage, route, { effortUnsupported = false } = {}) {
   const flowctl = path.join(SKILL_DIR, "flowctl.mjs");
-  return `run: node ${flowctl} routes set ${stage} ${route.agent} ${route.model} [effort] ` +
+  const agent = effortUnsupported ? route.agent : "<agent>";
+  const model = effortUnsupported ? route.model : "<model>";
+  const effort = effortUnsupported ? "" : " [effort]";
+  return `run: node ${flowctl} routes set ${stage} ${agent} ${model}${effort} ` +
     `(list choices: node ${flowctl} routes menu --json)`;
 }
 
@@ -3451,7 +3454,12 @@ async function preflight() {
     try {
       validateRoute(route, catalog);
     } catch (error) {
-      throw preflightFailure(`route ${stage}: ${error.message}`, routeSetFix(stage, route));
+      throw preflightFailure(
+        `route ${stage}: ${error.message}`,
+        routeSetFix(stage, route, {
+          effortUnsupported: route.effort !== undefined && error.message.includes("does not support effort"),
+        }),
+      );
     }
   }
   const root = (await callGit(["rev-parse", "--show-toplevel"])).trim();

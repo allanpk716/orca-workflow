@@ -21,8 +21,9 @@ start the Orca app; on Windows, also run `wsl --install -d Ubuntu-24.04`, add
 this distribution as the WSL2 host in Orca for Windows, and bootstrap one
 working agent CLI in the WSL host. Orca 1.4.316 does not deploy an agent CLI,
 and a first codex session needs Node, codex, and its provider configuration.
-In a plain WSL shell, run Step 4's WSL commands, install codex as in Step 5,
-and create the Step 10 config and key by hand before opening the agent. The
+In a plain WSL shell, run Step 4's commands, run
+`npm install -g @openai/codex`, and create the Step 12 config and key by hand
+before opening the agent. The
 human then opens an agent in Orca (on WSL, in a terminal
 belonging to that WSL2 host), hands it this README, and the agent takes over
 from Step 3; it verifies already-completed prerequisites instead of repeating
@@ -71,9 +72,8 @@ git config core.hooksPath .githooks
 
 ### Step 4. [agent] Install Node 22 (macOS and WSL)
 
-macOS: install Node 22 from the official Node.js installer. In WSL, use nvm so
-installation needs no sudo. Do not use Ubuntu's apt `nodejs`, which installs
-Node 18.x.
+Use nvm on macOS and WSL so installation needs no admin password or sudo.
+Do not use Ubuntu's apt `nodejs`, which installs Node 18.x.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
@@ -82,20 +82,48 @@ nvm install 22
 node --version    # must print v22 or later
 ```
 
-### Step 5. [agent] Install the command-line tools
+### Step 5. [人工] Pick the Route preset
 
-Install GitHub CLI and, when the chosen Route preset uses codex, install the
-codex CLI. On macOS, use Homebrew if available; in WSL, use each tool's
-documented Linux installation. Keep the repository and tools in WSL, never on
-`/mnt/c`.
+Agent tells the human: "Please pick a Route preset: claude (all Claude; cheap
+coordinator, Opus for judgment), codex (all codex with one model), or mixed
+(codex coordinator/implement, Claude judgment). If you choose codex or mixed,
+also tell me the codex model id from your catalog; otherwise I will use the
+catalog default."
+
+Human does: choose one of `claude`, `codex`, or `mixed` and, when needed, the
+codex model (cost and preference are the human's decision).
+
+Confirm with: the human repeats the preset (and model); the agent records it
+and uses it in Steps 6, 7, 12, and 13.
+
+### Step 6. [人工] Install and sign in to Claude Code (claude/mixed)
+
+Agent tells the human: "The chosen Route preset uses Claude Code. Please
+install the Claude Code CLI and complete its browser sign-in; I cannot
+complete the browser sign-in for you."
+
+Human does: if Claude Code is not already installed, run
+`npm install -g @anthropic-ai/claude-code@latest` without `sudo`, then run
+`claude` and complete the browser sign-in. Skip this step for the `codex`
+preset.
+
+Confirm with: `claude --version` prints a version and
+`orca agent models --agent claude --json` returns a model catalog.
+
+### Step 7. [agent] Install the command-line tools
+
+Install the GitHub CLI. When the chosen Route preset uses codex, also install
+the codex CLI with `npm install -g @openai/codex` after Node 22 is active. On
+macOS, use Homebrew for `gh` if available. Keep the repository and tools in
+WSL, never on `/mnt/c`.
 
 ```sh
 node --version    # must print v22 or later
-codex --version   # needed for the claude-free Route presets
+codex --version   # needed for the codex and mixed Route presets
 gh --version
 ```
 
-### Step 6. [人工] Authenticate GitHub CLI with the device code
+### Step 8. [人工] Authenticate GitHub CLI with the device code
 
 Agent tells the human: "GitHub authentication must be completed with your
 account; I will start the device-code login and stop while you authorize it."
@@ -106,7 +134,7 @@ it. Afterward run `gh auth setup-git` so HTTPS Git pushes use gh credentials.
 
 Confirm with: `gh auth status` reports the account as logged in.
 
-### Step 7. [人工] Provide git name and email
+### Step 9. [人工] Provide git name and email
 
 Agent tells the human: "Commits need your chosen git identity; please tell me
 the exact name and email to use. I will run the commands and will not invent a
@@ -121,7 +149,7 @@ Agent does: run `git config --global user.name <name>` and
 Confirm with: `git config --global user.name` and
 `git config --global user.email` print the provided values.
 
-### Step 8. [agent] Select and install the mattpocock skills source
+### Step 10. [agent] Select and install the mattpocock skills source
 
 If `~/.claude/plugins/installed_plugins.json` exists, it must list
 `mattpocock-skills@mattpocock`; otherwise use a git checkout. The `UPSTREAM`
@@ -134,7 +162,7 @@ git clone https://github.com/mattpocock/skills ~/.agents/mattpocock-skills
 git -C ~/.agents/mattpocock-skills checkout 5beb35b040e3de97e54fa9e386d7e42d15c295c2
 ```
 
-### Step 9. [人工] Install the Claude Code plugins (macOS)
+### Step 11. [人工] Install the Claude Code plugins (claude/mixed)
 
 Agent tells the human: "If you want the skills installed through Claude Code,
 the two `/plugin` commands must be run interactively in Claude Code; I cannot
@@ -142,19 +170,25 @@ run that UI command for you."
 
 Human does: in Claude Code, run `/plugin marketplace add mattpocock/skills`,
 then `/plugin install mattpocock-skills@mattpocock`. This step is optional
-when the fixed checkout from Step 8 is used, and it is skipped on a
-Claude-free WSL setup.
+when the fixed checkout from Step 10 is used, and it is skipped for the
+`codex` Route preset.
 
 Confirm with: `~/.claude/plugins/installed_plugins.json` lists
 `mattpocock-skills@mattpocock`, or `~/.agents/mattpocock-skills` exists at the
 UPSTREAM sha.
 
-### Step 10. [人工] Configure the codex provider and write the provider API key (macOS/WSL)
+### Step 12. [人工] Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)
 
 Agent tells the human: "Please choose your codex provider and put the API key
 only in `~/.codex/config.toml`; I will write the non-secret configuration with
 a placeholder and stop while you replace it. The example below uses Zhipu GLM,
 but the pattern works for any OpenAI-compatible Responses provider."
+
+Agent does: before the human edits the file, write the non-secret
+`~/.codex/config.toml` with `<ZAI_API_KEY>` as the placeholder and write the
+matching `~/.codex/models.json`; never put a real key in either file. Do this
+only when the chosen Route preset uses codex and codex does not already have
+a working provider.
 
 Human does: choose the provider and model, replace `<ZAI_API_KEY>` in
 `~/.codex/config.toml` with the real key, and run
@@ -167,9 +201,7 @@ Confirm with: in a new Orca terminal (on WSL, one in the WSL host),
 `orca agent models --agent codex --json` returns a catalog containing the
 chosen model.
 
-The agent (or the human during bootstrap) may then write the non-secret
-configuration. In
-`~/.codex/config.toml`, put top-level keys before the first `[table]`:
+In `~/.codex/config.toml`, put top-level keys before the first `[table]`:
 
 ```toml
 model_provider = "zhipu"
@@ -226,12 +258,14 @@ The Zhipu example uses the official Responses endpoint
 `https://open.bigmodel.cn/api/v1` and the full entry shape accepted by codex
 0.164.0. Keep `~/.codex/config.toml` private; it contains the provider key.
 
-### Step 11. [agent] Install the workflow
+### Step 13. [agent] Install the workflow
 
 From the repository root:
 
 ```sh
 ./install.sh
+# Run this only when the Route table is missing:
+node skills/flow/flowctl.mjs routes init <preset> [--codex-model <id>]
 git config core.hooksPath .githooks
 ```
 
@@ -239,23 +273,10 @@ git config core.hooksPath .githooks
 `~/.claude/skills/flow`, `~/.agents/skills/flow`, and the selected
 mattpocock-skills source. It does not create a Route table. When the Route
 table is missing it prints the human decision and `routes init` command shown
-in Step 12, so the agent must stop there and ask.
+in Step 5. The preset is already known by then, so run the `routes init`
+command above; skip it when `routes show` reports an existing table.
 
-### Step 12. [人工] Pick the Route preset
-
-Agent tells the human: "Please pick a Route preset: claude (all Claude; cheap
-coordinator, Opus for judgment), codex (all codex with one model), or mixed
-(codex coordinator/implement, Claude judgment). If you choose codex or mixed,
-also tell me the codex model id from your catalog; otherwise I will use the
-catalog default."
-
-Human does: choose one of `claude`, `codex`, or `mixed` and, when needed, the
-codex model (cost and preference are the human's decision).
-
-Confirm with: the human repeats the preset (and model), and the agent runs
-`node <orca-workflow>/skills/flow/flowctl.mjs routes init <preset> [--codex-model <id>]`.
-
-### Step 13. [agent] Run the environment checks
+### Step 14. [agent] Run the environment checks
 
 The read-only doctor probes Node, git identity, `gh` auth, the Orca CLI, skill
 installs, the Route table, codex model-catalog coverage, and the UPSTREAM pin.
@@ -269,7 +290,7 @@ node skills/flow/flowctl.mjs routes show
 node --test 'test/*.test.mjs'
 ```
 
-### Step 14. [agent] Run repository preflight
+### Step 15. [agent] Run repository preflight
 
 From the target repository (the GitHub repository that will use Flows), run
 the absolute flowctl path:
@@ -284,7 +305,7 @@ prints its own fix. A new agent session is needed before `/flow` appears as a
 skill. In codex, use `$flow …` instead of `/flow …`; codex 0.164.0 does not
 recognize the slash form.
 
-### Step 15. [agent] Keep the repository in WSL (WSL)
+### Step 16. [agent] Keep the repository in WSL (WSL)
 
 Keep the workflow repository, target repositories, toolchain, and agents in
 the WSL home directory. Paths under `/mnt/c` slow Git and can break agent

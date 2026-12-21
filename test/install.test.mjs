@@ -196,8 +196,9 @@ test("preflight rejects a Route model that is not in the Orca catalog", async ()
     assert.match(preflight.stderr, /flowctl: route design: agent "claude" does not have model "unknown"/);
     assert.match(
       preflight.stderr,
-      new RegExp(`fix: run: node ${flowctl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} routes set design claude unknown \\[effort\\] \\(list choices: node .* routes menu --json\\)`),
+      new RegExp(`fix: run: node ${flowctl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} routes set design <agent> <model> \\[effort\\] \\(list choices: node .* routes menu --json\\)`),
     );
+    assert.doesNotMatch(preflight.stderr, /routes set design claude unknown/);
   } finally {
     await fs.rm(env.root, { recursive: true });
   }
@@ -217,7 +218,8 @@ test("preflight rejects an unsupported Route effort", async () => {
 
     assert.equal(preflight.code, 1);
     assert.match(preflight.stderr, /flowctl: route coordinator: claude\/sonnet does not support effort "max"/);
-    assert.match(preflight.stderr, /fix: run: node .* routes set coordinator claude sonnet \[effort\]/);
+    assert.match(preflight.stderr, /fix: run: node .* routes set coordinator claude sonnet \(list choices: node .* routes menu --json\)/);
+    assert.doesNotMatch(preflight.stderr, /routes set coordinator claude sonnet \[effort\]/);
   } finally {
     await fs.rm(env.root, { recursive: true });
   }

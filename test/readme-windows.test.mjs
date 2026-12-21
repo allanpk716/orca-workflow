@@ -26,6 +26,17 @@ function humanBlocks(section, stepTitle) {
     .map((block) => block.split("\n### ")[0]);
 }
 
+function stepBlock(section, stepTitle) {
+  return section
+    .split(/^### Step [0-9]+[.:] /m)
+    .filter((block) => block.startsWith(`${stepTitle}\n`))
+    .map((block) => block.split("\n### ")[0])[0];
+}
+
+function stepNumber(section, stepTitle) {
+  return Number(section.match(new RegExp(`^### Step ([0-9]+)\\. (?:\\[agent\\]|\\[人工\\]) ${stepTitle}$`, "m"))?.[1]);
+}
+
 async function readFile(relativePath) {
   return fsp.readFile(path.join(repoRoot, relativePath), "utf8");
 }
@@ -52,7 +63,8 @@ test("README requires Node 22, recommends nvm in WSL, and rejects apt Node 18", 
   assert.match(nodeRows[0], /Install Node 22 \(macOS and WSL\)/);
   assert.match(section, /Do not use Ubuntu's\s+apt `nodejs`/);
   assert.match(section, /nvm\/v0\.40\.3\/install\.sh \| bash/);
-  assert.match(section, /macOS: install Node 22/);
+  assert.match(stepBlock(section, "[agent] Install Node 22 (macOS and WSL)"), /Use nvm on macOS and WSL/);
+  assert.doesNotMatch(section, /official Node\.js installer/);
   assert.ok(section.includes("node --version"));
   assert.ok(section.includes("must print v22 or later"));
 });
@@ -67,9 +79,9 @@ test("README has a Bootstrap order section with the human-first handoff", async 
   assert.match(block, /add\s+this distribution as the WSL2 host in Orca for Windows/);
   assert.match(block, /bootstrap one\s+working agent CLI in the WSL host/);
   assert.match(block, /plain WSL shell/);
-  assert.match(block, /Step 4's WSL commands/);
-  assert.match(block, /install codex as in Step 5/);
-  assert.match(block, /Step 10 config and key/);
+  assert.match(block, /Step 4's commands/);
+  assert.match(block, /npm install -g @openai\/codex/);
+  assert.match(block, /Step 12 config and key/);
   assert.match(block, /agent takes over\s+from Step 3/);
 });
 
@@ -106,7 +118,7 @@ test("README labels every install step as agent or human", async () => {
   for (const title of steps) {
     assert.match(title, /^### Step [0-9]+[.:] (?:\[agent\]|\[人工\])/);
   }
-  assert.ok(section.includes("(macOS)"));
+  assert.ok(section.includes("macOS and WSL"));
   assert.ok(section.includes("(WSL)"));
   assert.ok(!section.includes("### Windows (WSL2)"));
 });
@@ -118,7 +130,7 @@ test("README human steps all have the agreed prompt, action, and confirmation fi
     .slice(1)
     .map((block) => block.split("\n### ")[0]);
   const humanBlocksList = blocks.filter((block) => block.startsWith("[人工]"));
-  assert.equal(humanBlocksList.length, 7, "README must cover the specified human steps");
+  assert.equal(humanBlocksList.length, 8, "README must cover the specified human steps");
 
   for (const block of humanBlocksList) {
     for (const field of humanStepFields) {
@@ -137,9 +149,10 @@ test("README includes every human step named by Flow #84", async () => {
     "Create the Ubuntu-24.04 WSL2 distribution and add the WSL2 host (WSL)",
     "Authenticate GitHub CLI with the device code",
     "Provide git name and email",
-    "Configure the codex provider and write the provider API key (macOS/WSL)",
-    "Install the Claude Code plugins (macOS)",
+    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
+    "Install the Claude Code plugins (claude/mixed)",
     "Pick the Route preset",
+    "Install and sign in to Claude Code (claude/mixed)",
   ];
 
   for (const step of requiredSteps) {
@@ -148,6 +161,57 @@ test("README includes every human step named by Flow #84", async () => {
       `Install checklist must have a human step for: ${step}`,
     );
   }
+});
+
+test("README chooses the Route preset before steps that depend on it", async () => {
+  const section = installSection(await readFile("README.md"));
+  const preset = stepNumber(section, "Pick the Route preset");
+  const tools = stepNumber(section, "Install the command-line tools");
+  const codexProvider = stepNumber(
+    section,
+    "Configure the codex provider and write the provider API key \\(codex/mixed; macOS/WSL\\)",
+  );
+  assert.ok(preset > 0, "README must have a Route preset step");
+  assert.ok(tools > 0, "README must have a command-line tools step");
+  assert.ok(codexProvider > 0, "README must have a codex provider step");
+  assert.ok(preset < tools, "the human must choose the Route preset before tool installation");
+  assert.ok(preset < codexProvider, "the human must choose the Route preset before provider configuration");
+  assert.match(stepBlock(section, "[agent] Install the command-line tools"), /chosen Route preset/);
+  assert.match(
+    stepBlock(section, "[人工] Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)"),
+    /chosen Route preset uses codex/,
+  );
+  assert.doesNotMatch(stepBlock(section, "[agent] Install the command-line tools"), /claude-free/);
+  assert.match(stepBlock(section, "[agent] Install the command-line tools"), /npm install -g @openai\/codex/);
+});
+
+test("README includes a human Claude Code install and sign-in step", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = humanBlocks(section, "Install and sign in to Claude Code (claude/mixed)")[0];
+  assert.ok(block, "README must have a Claude Code human step");
+  assert.match(block, /claude\/mixed/);
+  assert.match(block, /I cannot\s+complete the browser sign-in/);
+  assert.match(block, /claude --version/);
+  assert.match(block, /orca agent models --agent claude --json/);
+});
+
+test("README writes the codex placeholder config before the human edits it", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = humanBlocks(
+    section,
+    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
+  )[0];
+  assert.ok(block, "README must have a codex provider human step");
+  const agentDoes = block.indexOf("Agent does:");
+  const humanDoes = block.indexOf("Human does:");
+  const confirm = block.indexOf("Confirm with:");
+  assert.ok(agentDoes >= 0, "codex provider step must show what the agent writes first");
+  assert.ok(agentDoes < humanDoes, "the agent must create the placeholder before the human edits it");
+  assert.ok(humanDoes < confirm, "the human must edit the key before confirmation");
+  assert.match(block.slice(agentDoes, humanDoes), /~\/\.codex\/config\.toml/);
+  assert.match(block.slice(agentDoes, humanDoes), /<ZAI_API_KEY>/);
+  assert.match(block.slice(agentDoes, humanDoes), /~\/\.codex\/models\.json/);
+  assert.match(block.slice(humanDoes, confirm), /replace `<ZAI_API_KEY>`/);
 });
 
 test("README documents the generic codex provider configuration and key check", async () => {

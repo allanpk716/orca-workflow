@@ -8,6 +8,7 @@ import {
   judgeFlowSkill,
   judgeRoutes,
   judgeCodexModels,
+  judgeUpstream,
   doctorExitCode,
   renderResults,
 } from "../skills/flow/doctor.mjs";
@@ -31,18 +32,25 @@ test("judgePlatform warns only on native Windows", () => {
   assert.match(win.fix, /WSL2/);
 });
 
-test("judgeHomeEnv only fires on win32 without HOME", () => {
+test("judgeHomeEnv fires on win32 without HOME (USERPROFILE is irrelevant to flowctl)", () => {
   assert.equal(judgeHomeEnv("linux", false), null);
   assert.equal(judgeHomeEnv("win32", true), null);
-  assert.equal(judgeHomeEnv("win32", false).status, "warn");
+  const warnResult = judgeHomeEnv("win32", false);
+  assert.equal(warnResult.status, "warn");
+  assert.match(warnResult.summary, /不识别 USERPROFILE/);
 });
 
-test("judgeFlowSkill distinguishes symlink, copy, drift, and missing", () => {
-  assert.equal(judgeFlowSkill("symlink").status, "ok");
-  assert.equal(judgeFlowSkill("copy", true).status, "warn");
-  assert.match(judgeFlowSkill("copy", true).summary, /一致/);
-  assert.match(judgeFlowSkill("copy", false).summary, /不一致/);
-  assert.equal(judgeFlowSkill("missing").status, "fail");
+test("judgeFlowSkill distinguishes symlink, broken link, copy, drift, and missing, per scope", () => {
+  assert.deepEqual(
+    [judgeFlowSkill(".claude", "symlink").id, judgeFlowSkill(".agents", "symlink").id],
+    ["skill-flow(.claude)", "skill-flow(.agents)"],
+  );
+  assert.equal(judgeFlowSkill(".claude", "broken-symlink").status, "fail");
+  assert.match(judgeFlowSkill(".claude", "broken-symlink").summary, /目标不可达/);
+  assert.equal(judgeFlowSkill(".claude", "copy", true).status, "warn");
+  assert.match(judgeFlowSkill(".claude", "copy", true).summary, /一致/);
+  assert.match(judgeFlowSkill(".claude", "copy", false).summary, /不一致/);
+  assert.equal(judgeFlowSkill(".claude", "missing").status, "fail");
 });
 
 test("judgeRoutes reports parse errors and summarises a healthy table", () => {
@@ -61,6 +69,18 @@ test("judgeCodexModels catches missing models and skips on catalog errors", () =
   assert.match(missing.summary, /glm-5.4/);
   assert.equal(judgeCodexModels(["glm-5.3"], ["glm-5.3"], null).status, "ok");
   assert.equal(judgeCodexModels(["glm-5.3"], [], "boom").status, "skip");
+});
+
+test("judgeUpstream handles missing pin, missing source, and plugin version drift", () => {
+  assert.equal(judgeUpstream({}, { kind: "plugin", sha: "abc", version: "1.3.1" }).status, "warn");
+  const pin = { sha: "5beb35b040e3de97", version: "1.3.1" };
+  assert.equal(judgeUpstream(pin, null).status, "warn");
+  assert.equal(judgeUpstream(pin, { kind: "plugin", sha: pin.sha, version: "1.3.1" }).status, "ok");
+  const versionDrift = judgeUpstream(pin, { kind: "plugin", sha: pin.sha, version: "1.2.0" });
+  assert.equal(versionDrift.status, "warn");
+  assert.match(versionDrift.summary, /version 1\.2\.0/);
+  assert.equal(judgeUpstream(pin, { kind: "checkout", sha: pin.sha, version: null }).status, "ok");
+  assert.equal(judgeUpstream(pin, { kind: "checkout", sha: "deadbeef0000", version: null }).status, "warn");
 });
 
 test("doctorExitCode fails only on fail", () => {

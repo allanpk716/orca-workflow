@@ -185,6 +185,18 @@ test("README chooses the Route preset before steps that depend on it", async () 
   assert.match(stepBlock(section, "[agent] Install the command-line tools"), /npm install -g @openai\/codex/);
 });
 
+test("README installs gh on WSL without sudo", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = stepBlock(section, "[agent] Install the command-line tools");
+
+  assert.ok(block, "README must have a command-line tools step");
+  assert.match(block, /On WSL, install `gh` into\s+`~\/\.local\/bin` without `sudo`/);
+  assert.match(block, /cli\/cli\/releases\/download/);
+  assert.match(block, /tar -xzf/);
+  assert.match(block, /~\/\.local\/bin\/gh --version/);
+  assert.doesNotMatch(block, /sudo apt/);
+});
+
 test("README includes a human Claude Code install and sign-in step", async () => {
   const section = installSection(await readFile("README.md"));
   const block = humanBlocks(section, "Install and sign in to Claude Code (claude/mixed)")[0];

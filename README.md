@@ -114,13 +114,34 @@ Confirm with: `claude --version` prints a version and
 
 Install the GitHub CLI. When the chosen Route preset uses codex, also install
 the codex CLI with `npm install -g @openai/codex` after Node 22 is active. On
-macOS, use Homebrew for `gh` if available. Keep the repository and tools in
+macOS, use Homebrew for `gh` if available. On WSL, install `gh` into
+`~/.local/bin` without `sudo` from GitHub's release tarball. Ubuntu's default
+`~/.profile` puts `~/.local/bin` on the PATH in new login shells; export the
+PATH in the current shell as shown below. Keep the repository and tools in
 WSL, never on `/mnt/c`.
+
+```sh
+GH_VERSION=2.108.0
+case "$(uname -m)" in
+  x86_64) GH_ARCH=amd64 ;;
+  aarch64) GH_ARCH=arm64 ;;
+  *) echo "unsupported gh architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "$HOME/.local/bin"
+curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz" \
+  -o "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz"
+tar -xzf "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz" -C /tmp
+install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}/bin/gh" "$HOME/.local/bin/gh"
+rm -rf "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}" \
+  "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz"
+export PATH="$HOME/.local/bin:$PATH"
+```
 
 ```sh
 node --version    # must print v22 or later
 codex --version   # needed for the codex and mixed Route presets
-gh --version
+gh --version      # on macOS
+~/.local/bin/gh --version  # on WSL
 ```
 
 ### Step 8. [人工] Authenticate GitHub CLI with the device code

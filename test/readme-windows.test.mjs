@@ -201,6 +201,7 @@ test("README confirms gh on PATH in a fresh login shell", async () => {
   const block = stepBlock(section, "[agent] Install the command-line tools");
 
   assert.ok(block, "README must have a command-line tools step");
+  assert.match(block, /zsh -lc 'command -v gh && gh --version'/);
   assert.match(block, /bash -lc 'command -v gh && gh --version'/);
   assert.doesNotMatch(block, /~\/\.local\/bin\/gh --version/);
   assert.match(

@@ -164,7 +164,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 node --version    # must print v22 or later
 codex --version   # needed for the codex and mixed Route presets
-gh --version      # on macOS
+zsh -lc 'command -v gh && gh --version'  # on macOS, in a fresh login shell
 bash -lc 'command -v gh && gh --version'  # on WSL, in a fresh login shell
 ```
 

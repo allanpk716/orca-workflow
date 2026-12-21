@@ -13,8 +13,10 @@ test("createTracker：github 返回 GitHub 适配器", () => {
   assert.equal(tracker.supportsPullRequests, true);
 });
 
-test("createTracker：local 暂未实现，未知类型报错", () => {
-  assert.throws(() => createTracker("local", {}), /local/);
+test("createTracker：local 返回 Local 适配器，未知类型报错", () => {
+  const tracker = createTracker("local", { git: async () => "/tmp/repo/.git" });
+  assert.equal(tracker.kind, "local");
+  assert.equal(tracker.supportsPullRequests, false);
   assert.throws(() => createTracker("gitlab", {}), /gitlab/);
 });
 

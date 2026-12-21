@@ -12,6 +12,7 @@ const CODE_FILES = new Set([
   "skills/flow/flowctl.mjs",
   "skills/flow/tracker.mjs",
   "skills/flow/tracker-github.mjs",
+  "skills/flow/tracker-local.mjs",
   "install.sh",
   "uninstall.sh",
 ]);

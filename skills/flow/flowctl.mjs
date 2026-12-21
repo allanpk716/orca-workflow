@@ -3575,6 +3575,9 @@ async function runRoutes(command, args = []) {
     const model =
       codexModel ??
       (usesCodex ? defaultCodexModel(catalog) : undefined);
+    if (usesCodex && !catalog.agents.some((agent) => agent.id === "codex")) {
+      throw new Error('agent "codex" is not installed');
+    }
     if (model === undefined && usesCodex) {
       throw new Error("codex has no default model; pass --codex-model <id>");
     }

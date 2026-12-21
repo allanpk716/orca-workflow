@@ -32,7 +32,7 @@ const failedModels = fixture("orca-agent-models-error.json");
 const catalog = normalizeCatalog(installed, [codexModels, claudeModels]);
 const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
-async function orcaPath({ codexModels: customCodexModels = codexModels } = {}) {
+async function orcaPath({ codexModels: customCodexModels = codexModels, installed: customInstalled = installed } = {}) {
   const root = await mkdtemp(join(tmpdir(), "flow-routes-orca-"));
   const bin = join(root, "bin");
   const files = {
@@ -41,7 +41,7 @@ async function orcaPath({ codexModels: customCodexModels = codexModels } = {}) {
     claude: join(root, "claude.json"),
   };
   await fs.mkdir(bin, { recursive: true });
-  await writeFile(files.installed, JSON.stringify({ ok: true, result: installed }), "utf8");
+  await writeFile(files.installed, JSON.stringify({ ok: true, result: customInstalled }), "utf8");
   await writeFile(files.codex, JSON.stringify({ ok: true, result: customCodexModels }), "utf8");
   await writeFile(files.claude, JSON.stringify({ ok: true, result: claudeModels }), "utf8");
   await writeFile(join(bin, "orca"), [
@@ -59,8 +59,8 @@ async function orcaPath({ codexModels: customCodexModels = codexModels } = {}) {
   return { bin, files };
 }
 
-async function runRoutesInit(args, { file, codexModels: customCodexModels } = {}) {
-  const { bin, files } = await orcaPath({ codexModels: customCodexModels });
+async function runRoutesInit(args, { file, codexModels: customCodexModels, installed: customInstalled } = {}) {
+  const { bin, files } = await orcaPath({ codexModels: customCodexModels, installed: customInstalled });
   return spawnSync(process.execPath, [flowctl, "routes", "init", ...args], {
     env: {
       ...process.env,
@@ -323,6 +323,20 @@ test("routes init requires --codex-model when the codex catalog has no default",
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /codex has no default model; pass --codex-model <id>/);
+  await assert.rejects(readFile(file));
+});
+
+test("routes init reports a missing codex agent instead of a missing default model", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
+  const installedWithoutCodex = {
+    ...installed,
+    agents: installed.agents.filter((agent) => agent.id !== "codex"),
+  };
+  const result = await runRoutesInit(["codex"], { file, installed: installedWithoutCodex });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /agent "codex" is not installed/);
+  assert.doesNotMatch(result.stderr, /codex has no default model/);
   await assert.rejects(readFile(file));
 });
 

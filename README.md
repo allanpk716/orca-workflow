@@ -8,26 +8,191 @@ Gates. The vocabulary is in `GLOSSARY.md`; the design decisions are in
 
 ## Install
 
-Written so an agent can run it top to bottom. macOS and Windows + WSL2
-(Ubuntu 24.04); native PowerShell/cmd is unsupported. Stop at the first failing
-check and apply its fix before going on. On Windows, go directly to
-“Windows (WSL2)” below; that section has the complete Claude-free setup.
+The install checklist below is the public interface for a fresh machine. It
+covers macOS and Windows + WSL2 (Ubuntu 24.04); native PowerShell/cmd is
+unsupported. Every step says whether the agent may run it or a human must act.
+An agent running this README stops at every `[人工]` step and follows the three
+fixed fields, then resumes from the next step.
 
-### 1. Prerequisites
+#### Bootstrap order
 
-| Check | Fix |
-|---|---|
-| `node --version` prints v22 or later | install Node.js 22 or later |
-| `orca agent installed --json` succeeds | install the Orca app and start it |
-| `gh auth status` succeeds | `gh auth login`, then `gh auth setup-git` |
-| mattpocock-skills source: if `~/.claude/plugins/installed_plugins.json` exists it must list `mattpocock-skills@mattpocock`; otherwise `~/.agents/mattpocock-skills` must be a checkout | registry file exists without the entry: in Claude Code `/plugin marketplace add mattpocock/skills`, then `/plugin install mattpocock-skills@mattpocock`; registry file absent: clone `https://github.com/mattpocock/skills` to `~/.agents/mattpocock-skills` and checkout the sha in `UPSTREAM` |
-| default Routes only: `orca agent models --agent codex --json` lists `glm-5.3` | install the codex CLI and configure that model, or change the codex Routes after install (step 3) |
+The human first completes the step-0 group of `[人工]` actions: install and
+start the Orca app; on Windows, also run `wsl --install -d Ubuntu-24.04` and
+add this distribution as the WSL2 host in Orca for Windows. The human then
+opens an agent in Orca (on WSL, in a terminal belonging to that WSL2 host),
+hands it this README, and the agent takes over from Step 3. Every command after
+Step 2 runs in that agent's shell.
 
-Nothing here uses `codex exec` or any wrapper script: every Stage runs as an
-Orca agent in an Orca terminal tab. The `UPSTREAM` file pins the tested
-mattpocock-skills version; a different version only prints a warning.
+### Step 1. [人工] Install and start the Orca app
 
-### 2. Install
+Agent tells the human: "Install and start Orca, because orca-workflow launches
+its agents through Orca terminals; I cannot install or sign in to the desktop
+app for you."
+
+Human does: download and install Orca for the machine's platform, sign in when
+Orca asks, and leave the app running.
+
+Confirm with: in a new terminal, `orca --version` prints a version.
+
+### Step 2. [人工] Create the Ubuntu-24.04 WSL2 distribution and add the WSL2 host (WSL)
+
+Agent tells the human: "I need an Ubuntu 24.04 WSL2 host before I can run any
+command; Orca for Windows 1.4.316 has no CLI command that can create it or add
+the host."
+
+Human does: in an administrator PowerShell window, run
+`wsl --install -d Ubuntu-24.04`; let Windows restart if it asks. Start Ubuntu
+from the Windows Start menu, create the default Linux user when Ubuntu asks
+for it, and if another distribution is the default run
+`wsl --set-default Ubuntu-24.04`. Then add this distribution as the WSL2 host
+in Orca for Windows.
+
+Confirm with: `wsl -d Ubuntu-24.04 -- uname -m` prints an architecture, and
+Orca's host list shows the Ubuntu-24.04 WSL2 host.
+
+### Step 3. [agent] Clone orca-workflow and set the repository hook (WSL)
+
+Use the WSL home directory; do not clone or move the repository under `/mnt/c`.
+On macOS, run the same commands from the intended repository location.
+
+```sh
+cd ~
+git clone https://github.com/allanpk716/orca-workflow.git
+cd ~/orca-workflow
+git config core.hooksPath .githooks
+```
+
+### Step 4. [agent] Install Node 22 (WSL nvm)
+
+Use nvm in WSL so installation needs no sudo. Do not use Ubuntu's apt `nodejs`,
+which installs Node 18.x.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | sh
+. "$HOME/.nvm/nvm.sh"
+nvm install 22
+node --version    # must print v22 or later
+```
+
+### Step 5. [agent] Install the command-line tools
+
+Install GitHub CLI and, when the chosen Route preset uses codex, install the
+codex CLI. On macOS, use Homebrew if available; in WSL, use each tool's
+documented Linux installation. Keep the repository and tools in WSL, never on
+`/mnt/c`.
+
+```sh
+node --version    # must print v22 or later
+codex --version   # needed for the claude-free Route presets
+gh --version
+```
+
+### Step 6. [人工] Authenticate GitHub CLI with the device code
+
+Agent tells the human: "GitHub authentication must be completed with your
+account; I will start the device-code login and stop while you authorize it."
+
+Human does: run `gh auth login`; choose GitHub.com, HTTPS, and Login with a web
+browser, then open the printed URL, enter the printed device code, and approve
+it. Afterward run `gh auth setup-git` so HTTPS Git pushes use gh credentials.
+
+Confirm with: `gh auth status` reports the account as logged in.
+
+### Step 7. [人工] Provide git name and email
+
+Agent tells the human: "Commits need your chosen git identity; please tell me
+the exact name and email to use. I will run the commands and will not invent a
+value."
+
+Human does: provide the git `user.name` and `user.email` values (normally your
+GitHub login name and the address associated with the account).
+
+Confirm with: `git config --global user.name` and
+`git config --global user.email` print the provided values, then the agent runs
+`git config --global user.name <name>` and
+`git config --global user.email <email>` if they were not already set.
+
+### Step 8. [agent] Select and install the mattpocock skills source
+
+If `~/.claude/plugins/installed_plugins.json` exists, it must list
+`mattpocock-skills@mattpocock`; otherwise use a git checkout. The `UPSTREAM`
+file pins the tested commit. `install.sh` accepts either source and refuses to
+overwrite a real file at a symlink target; move such a file away and rerun.
+
+```sh
+mkdir -p ~/.agents
+git clone https://github.com/mattpocock/skills ~/.agents/mattpocock-skills
+git -C ~/.agents/mattpocock-skills checkout 5beb35b040e3de97e54fa9e386d7e42d15c295c2
+```
+
+### Step 9. [人工] Install the Claude Code plugins (macOS)
+
+Agent tells the human: "If you want the skills installed through Claude Code,
+the two `/plugin` commands must be run interactively in Claude Code; I cannot
+run that UI command for you."
+
+Human does: in Claude Code, run `/plugin marketplace add mattpocock/skills`,
+then `/plugin install mattpocock-skills@mattpocock`. This step is optional
+when the fixed checkout from Step 8 is used, and it is skipped on a
+Claude-free WSL setup.
+
+Confirm with: `~/.claude/plugins/installed_plugins.json` lists
+`mattpocock-skills@mattpocock`, or `~/.agents/mattpocock-skills` exists at the
+UPSTREAM sha.
+
+### Step 10. [人工] Configure the codex provider and write the provider API key (macOS/WSL)
+
+Agent tells the human: "Please choose your codex provider and give the API key
+only to your shell startup file; I will configure the files that do not contain
+the key and then ask you to confirm. The example below uses Zhipu GLM, but the
+pattern works for any OpenAI-compatible Responses provider."
+
+Human does: choose the provider and model, then put
+`export ZAI_API_KEY=<key>` in the login-shell startup file: `~/.zprofile` on
+macOS or `~/.profile` in WSL. Do not put a real key in the repository, config
+file, or models.json. Open a new Orca terminal (on WSL, one in the WSL host)
+and run `printenv ZAI_API_KEY >/dev/null && echo set`.
+
+Confirm with: the new Orca terminal prints `set`.
+
+The agent may then write the non-secret configuration. In
+`~/.codex/config.toml`, put top-level keys before the first `[table]`:
+
+```toml
+model_provider = "zhipu"
+model_catalog_json = "~/.codex/models.json"
+check_for_update_on_startup = false
+
+[model_providers.zhipu]
+base_url = "https://open.bigmodel.cn/api/v1"
+wire_api = "responses"
+env_key = "ZAI_API_KEY"
+```
+
+Use the same `[model_providers.<id>]` shape for another provider: choose `<id>`,
+set `base_url` to its Responses endpoint, set `wire_api = "responses"`, and set
+`env_key` to the variable name holding its API key. In
+`~/.codex/models.json`, define the catalog entries used by Routes:
+
+```json
+{
+  "models": [
+    {
+      "slug": "glm-5.3",
+      "display_name": "GLM 5.3",
+      "supported_reasoning_levels": ["low", "high", "max"]
+    }
+  ]
+}
+```
+
+The Zhipu example uses the official Responses endpoint
+`https://open.bigmodel.cn/api/v1`. Codex requires the catalog file to contain a
+`models` array; include each model's `slug`, `display_name`, and
+`supported_reasoning_levels`, plus any other fields required by the installed
+codex version.
+
+### Step 11. [agent] Install the workflow
 
 From the repository root:
 
@@ -36,133 +201,72 @@ From the repository root:
 git config core.hooksPath .githooks
 ```
 
-`install.sh` is idempotent and creates user-level skill symlinks plus the
-default Route table:
+`install.sh` is idempotent and creates user-level skill symlinks for
+`~/.claude/skills/flow`, `~/.agents/skills/flow`, and the selected
+mattpocock-skills source. It does not create a Route table. When the Route
+table is missing it prints the human decision and `routes init` command shown
+in Step 12, so the agent must stop there and ask.
 
-- `~/.claude/skills/flow` and `~/.agents/skills/flow` → `skills/flow`
-- `~/.agents/skills/<name>` → the selected mattpocock source's skills
-- `~/.config/orca-workflow/routes` (or `$XDG_CONFIG_HOME/orca-workflow/routes`;
-  `FLOW_ROUTES_FILE` overrides it), written only if absent
+### Step 12. [人工] Pick the Route preset
 
-It refuses to overwrite a real file or directory at a symlink target; move it
-away and rerun.
+Agent tells the human: "Please pick a Route preset: claude (all Claude; cheap
+coordinator, Opus for judgment), codex (all codex with one model), or mixed
+(codex coordinator/implement, Claude judgment). If you choose codex or mixed,
+also tell me the codex model id from your catalog; otherwise I will use the
+catalog default."
 
-### 3. Verify
+Human does: choose one of `claude`, `codex`, or `mixed` and, when needed, the
+codex model (cost and preference are the human's decision).
 
-On a fresh machine (especially Windows), start with the read-only environment
-doctor: it probes Node, git identity, `gh` auth, the Orca CLI, the skill
-installs (symlink or copy), the Route table, codex model-catalog coverage, and
-the UPSTREAM pin, and prints a per-item fix for everything missing. It changes
-nothing. Each check reports `ok`, `warn`, or `skip` (safe to continue, exit 0)
-or `fail` (must be fixed first, exit 1):
+Confirm with: the human repeats the preset (and model), and the agent runs
+`node <orca-workflow>/skills/flow/flowctl.mjs routes init <preset> [--codex-model <id>]`.
+
+### Step 13. [agent] Run the environment checks
+
+The read-only doctor probes Node, git identity, `gh` auth, the Orca CLI, skill
+installs, the Route table, codex model-catalog coverage, and the UPSTREAM pin.
+It changes nothing and prints a per-item fix. `ok`, `warn`, and `skip` are safe
+to continue; `fail` must be fixed first.
 
 ```sh
-node skills/flow/doctor.mjs          # add --json for machine-readable output
-```
-
-```sh
+node skills/flow/doctor.mjs
 node skills/flow/flowctl.mjs version
 node skills/flow/flowctl.mjs routes show
 node --test 'test/*.test.mjs'
 ```
 
-Then, inside the target repository (any GitHub repo you want Flows in), run
-`node <orca-workflow>/skills/flow/flowctl.mjs preflight`. It rechecks Orca,
-`gh`, the symlinks and the Route table, registers the repo with Orca, and
-creates the Flow labels. Every failure prints its own fix. A new agent session
-is needed before `/flow` shows up as a skill.
+### Step 14. [agent] Run repository preflight
 
-To run without codex, set each codex Stage to claude, for example
-`node skills/flow/flowctl.mjs routes set implement claude opus high` (same for `coordinator`), or
-use `/flow routes`.
-Change the Watch redraw interval with
-`node skills/flow/flowctl.mjs routes set watch_interval 1m`.
-
-### Windows (WSL2)
-
-Use Orca for Windows with an Ubuntu 24.04 WSL2 distribution as the host. Add
-the WSL2 host in Orca for Windows, then run every command below in that host's
-WSL terminal. The repository, toolchain, and agents all stay inside WSL;
-Claude Code is not required.
-
-Last verified: 2026-12-20, Ubuntu 24.04, Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 67592f6 (Flow #77 branch, merged into main as Flow #77).
-
-When this README shows a `/flow …` command, use `$flow …` in codex instead.
-For example, check the version with `$flow version`, or merge a completed Flow
-with `$flow merge <ID>`. codex 0.164.0 does not recognize the `/flow …` form.
-
-On a Windows machine without an Ubuntu distribution, install one from
-PowerShell with `wsl --install -d Ubuntu-24.04`. On first launch, create the
-default Linux user when Ubuntu asks for it. If another WSL distribution is
-already the default, run `wsl --set-default Ubuntu-24.04`, then add this
-distribution as the host in Orca for Windows. Machines that already have WSL2
-enabled, for example through Docker Desktop, usually do not need a restart.
-
-| Check | Fix |
-|---|---|
-| Orca for Windows lists the WSL2 host | add the WSL2 host in Orca for Windows |
-| in WSL: `node --version` prints v22 or later | install Node 22+ LTS in WSL with NodeSource or nvm; do not use Ubuntu's apt `nodejs` (18.x) |
-| in WSL: `gh auth status` succeeds | run `gh auth login` in WSL, then `gh auth setup-git` so Git HTTPS pushes use gh credentials |
-| in WSL: `orca --version` prints a version | add `~/.orca/cli/bin` to `PATH`; Orca for Windows installs the CLI there but does not put it on the default `PATH` |
-| in WSL: `git config user.name` and `git config user.email` print values | run `git config --global user.name <name>` and `git config --global user.email <email>` so worktree commits succeed |
-| in WSL: `codex --version` prints a version | install the codex CLI in WSL |
-| in WSL: `codex` starts without an update prompt | set `check_for_update_on_startup = false` in `~/.codex/config.toml`; like `model_provider` and `model_catalog_json`, it is a top-level key and must be placed before the first `[table]` in that file—appending it at the end puts it in the last table, where it does not take effect; an update prompt blocks unattended agent sessions |
-| `orca agent models --agent codex --json` lists `glm-5.3` and `glm-5.3-flash` | configure the codex GLM models in WSL as described below |
-
-For the codex GLM models, use a provider ID of your choice and configure:
-
-- Top-level keys in `~/.codex/config.toml`, before the first `[table]`:
-  `model_provider = "<id>"` and `model_catalog_json = "~/.codex/models.json"`.
-- In the `[model_providers.<id>]` table, set `base_url` to the Zhipu official
-  Responses endpoint, `wire_api = "responses"`, and
-  `env_key = "ZAI_API_KEY"` (the placeholder variable name).
-- In `~/.codex/models.json`, list both `glm-5.3` and `glm-5.3-flash`.
-- Provide the API key only through the environment variable named by
-  `env_key`, such as `ZAI_API_KEY`; do not put a real key in these files.
-
-Keep the repository in the WSL home directory; do not clone or move it under
-`/mnt/c`:
-
-```sh
-cd ~
-git clone https://github.com/allanpk716/orca-workflow.git
-cd ~/orca-workflow
-```
-
-Clone the mattpocock skills checkout used when Claude Code is absent, and pin
-it to the sha in `UPSTREAM`:
-
-```sh
-mkdir -p ~/.agents
-git clone https://github.com/mattpocock/skills ~/.agents/mattpocock-skills
-git -C ~/.agents/mattpocock-skills checkout 5beb35b040e3de97e54fa9e386d7e42d15c295c2
-```
-
-Install and verify from the repository root:
-
-```sh
-./install.sh
-git config core.hooksPath .githooks
-node skills/flow/flowctl.mjs version
-node skills/flow/flowctl.mjs routes show
-node --test 'test/*.test.mjs'
-```
-
-For an all-codex Route table, run:
-
-```sh
-node skills/flow/flowctl.mjs routes set coordinator codex glm-5.3-flash low
-node skills/flow/flowctl.mjs routes set design codex glm-5.3 high
-node skills/flow/flowctl.mjs routes set review codex glm-5.3 high
-node skills/flow/flowctl.mjs routes set diagnose codex glm-5.3 high
-node skills/flow/flowctl.mjs routes set implement codex glm-5.3 high
-```
-
-Finally, from a target repository, run:
+From the target repository (the GitHub repository that will use Flows), run
+the absolute flowctl path:
 
 ```sh
 node ~/orca-workflow/skills/flow/flowctl.mjs preflight
 ```
+
+It rechecks Orca, `gh`, symlinks, and every Route against the model catalog,
+registers the repository with Orca, and creates Flow labels. Every failure
+prints its own fix. A new agent session is needed before `/flow` appears as a
+skill. In codex, use `$flow …` instead of `/flow …`; codex 0.164.0 does not
+recognize the slash form.
+
+### Step 15. [agent] Keep the repository in WSL (WSL)
+
+Keep the workflow repository, target repositories, toolchain, and agents in
+the WSL home directory. Paths under `/mnt/c` slow Git and can break agent
+processes.
+
+#### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Orca for Windows upgrades, but WSL still has old `orcad`/CLI versions | Orca does not automatically update the WSL-side deployment; manually deploy the Orca CLI/runtime into WSL and restart the WSL runtime |
+| Orca for Windows `/S` silent install does not take effect the first time | end the `Orca.exe` and `orca-sidecar.exe` processes, then rerun the installer with `/S` |
+| non-interactive shell cannot find `orca` (`~/.orca/cli/bin` is not on PATH) | run through the Orca WSL terminal where Orca adds `~/.orca/cli/bin`, or add it to the login-shell startup file |
+| doctor or preflight reports a Route model or effort unavailable | choose a different preset/model or run `routes set` from `routes menu --json` |
+| `check_for_update_on_startup` does not take effect | it is a top-level TOML key and must stay before the first `[table]` |
+
+Last verified: 2026-12-20, Ubuntu 24.04, Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 67592f6 (Flow #77 branch, merged into main as Flow #77).
 
 ### Uninstall
 

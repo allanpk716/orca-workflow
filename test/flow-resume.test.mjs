@@ -67,10 +67,31 @@ test("resumePlan：ready 且 PR 待合并或已合并 → 拒绝恢复", () => {
   }
 });
 
+test("resumePlan：本地 ready 可合并或已合并 → 拒绝恢复并指向本地合并", () => {
+  for (const [state, mergeable] of [["OPEN", "MERGEABLE"], ["MERGED", "MERGEABLE"]]) {
+    const plan = resumePlan(planInput({
+      flow: flow({ status: "ready", stage: "pr" }),
+      pr: { url: "/flow issue show 7", state, mergeable, local: true },
+      supportsPullRequests: false,
+    }));
+    assert.equal(plan.refuse, "Flow #7 已可合并/已合并，不需要恢复；下一步：/flow merge 7");
+  }
+});
+
 test("resumePlan：ready 且 PR OPEN 冲突 → 去掉 flow:ready 恢复", () => {
   assert.deepEqual(resumePlan(planInput({
     flow: flow({ status: "ready", stage: "pr" }),
     pr: { url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
+  })), {
+    labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
+  });
+});
+
+test("resumePlan：本地 ready 在 stage:pr 再次冲突 → 保留 stage:pr", () => {
+  assert.deepEqual(resumePlan(planInput({
+    flow: flow({ status: "ready", stage: "pr" }),
+    pr: { state: "OPEN", mergeable: "CONFLICTING", local: true },
+    supportsPullRequests: false,
   })), {
     labels: { add: ["flow:active"], remove: ["flow:ready"] }, worktree: "keep",
   });

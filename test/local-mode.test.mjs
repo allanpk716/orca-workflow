@@ -137,14 +137,14 @@ async function preflightEnvironment(root, { oldGit = false } = {}) {
   };
 }
 
-async function readyRepository(conflict) {
+async function readyRepository(conflict, stage = "review") {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
   const tracker = localTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
     title: "本地模式",
     body: "<!-- flow:base-branch=main -->",
-    labels: ["flow:feature", "flow:ready", "stage:review"],
+    labels: ["flow:feature", "flow:ready", `stage:${stage}`],
   });
   await git(["switch", "-c", "flow-1"], root);
   await fs.writeFile(path.join(root, "README.md"), conflict ? "# branch\n" : "# branch\nnew\n");
@@ -770,6 +770,48 @@ test("local conflict resume activates the rebase path without remote operations"
     else process.env.FLOW_ROUTES_FILE = previousRoutes;
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("local conflict resume at stage:pr keeps the stage label", async () => {
+  const root = await readyRepository(true, "pr");
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitIo = async (args, options = {}) => runGit(args, options.cwd ?? root);
+  await resumeFlow(1, {
+    trackerSetting: { kind: "local", scope: "local" },
+    tracker,
+    git: gitIo,
+    gh: async () => {
+      throw new Error("unexpected gh call");
+    },
+    orca: async (command, args) => {
+      if (command === "worktree" && args[0] === "create") {
+        await runGit(["worktree", "add", path.join(root, "flow-1"), "flow-1"], root);
+        return { worktree: path.join(root, "flow-1") };
+      }
+      if (command === "orchestration" && args[0] === "run-current") return { runId: null };
+      if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
+      return {};
+    },
+    launch: async () => {},
+    preflight: async () => ({ routes: parseRoutes(DEFAULT_ROUTES_TEXT), root, text: DEFAULT_ROUTES_TEXT }),
+  });
+  const snapshot = await collectSnapshot(1, {
+    tracker,
+    git: gitIo,
+    gh: async () => {
+      throw new Error("unexpected gh call");
+    },
+    orca: async (command, args) =>
+      command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+  });
+  const action = decideNext(snapshot);
+  const issue = await tracker.getIssue(1);
+
+  assert.deepEqual(issue.labels, ["flow:feature", "stage:pr", "flow:active"]);
+  assert.equal(action.type, "dispatch");
+  assert.equal(action.rebase, true);
+  assert.equal(action.stage, "pr");
 });
 
 test("local preflight succeeds without calling gh", async () => {

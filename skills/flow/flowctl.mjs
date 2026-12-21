@@ -564,7 +564,9 @@ export function resumePlan({
         refuse:
           pr === null
             ? `Flow #${flow.id} 未找到 PR，不能恢复`
-            : `Flow #${flow.id} PR 待合并/已合并，不需要恢复：${pr.url ?? "PR URL 未找到"}`,
+            : pr.local === true
+              ? `Flow #${flow.id} 已可合并/已合并，不需要恢复；下一步：/flow merge ${flow.id}`
+              : `Flow #${flow.id} PR 待合并/已合并，不需要恢复：${pr.url ?? "PR URL 未找到"}`,
       };
     }
   }
@@ -578,7 +580,8 @@ export function resumePlan({
   }
   const remove = flow.status === "stopped" ? ["flow:stopped"] : flow.status === "ready" ? ["flow:ready"] : [];
   const add = ["flow:active"];
-  if (!supportsPullRequests && flow.status === "ready" && flow.stage !== null) {
+  // stage:pr 上再次冲突时不能再删 stage:pr：Local tracker 先合并 add 再按 remove 过滤，会把它删掉。
+  if (!supportsPullRequests && flow.status === "ready" && flow.stage !== null && flow.stage !== "pr") {
     add.push("stage:pr");
     remove.push(`stage:${flow.stage}`);
   }

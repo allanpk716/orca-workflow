@@ -49,8 +49,10 @@ test("README requires Node 22, recommends nvm in WSL, and rejects apt Node 18", 
     .filter((line) => line.startsWith("### Step 4. [agent] Install Node 22"));
 
   assert.equal(nodeRows.length, 1);
-  assert.match(nodeRows[0], /Install Node 22 \(WSL nvm\)/);
-  assert.match(section, /Do not use Ubuntu's apt `nodejs`/);
+  assert.match(nodeRows[0], /Install Node 22 \(macOS and WSL\)/);
+  assert.match(section, /Do not use Ubuntu's\s+apt `nodejs`/);
+  assert.match(section, /nvm\/v0\.40\.3\/install\.sh \| bash/);
+  assert.match(section, /macOS: install Node 22/);
   assert.ok(section.includes("node --version"));
   assert.ok(section.includes("must print v22 or later"));
 });
@@ -62,8 +64,36 @@ test("README has a Bootstrap order section with the human-first handoff", async 
   assert.match(block, /step-0 group of `\[人工\]`/);
   assert.match(block, /install and\s+start the Orca app/);
   assert.match(block, /wsl --install -d Ubuntu-24\.04/);
-  assert.match(block, /add this distribution as the WSL2 host in Orca for Windows/);
-  assert.match(block, /agent takes over from Step 3/);
+  assert.match(block, /add\s+this distribution as the WSL2 host in Orca for Windows/);
+  assert.match(block, /bootstrap one\s+working agent CLI in the WSL host/);
+  assert.match(block, /plain WSL shell/);
+  assert.match(block, /Step 4's WSL commands/);
+  assert.match(block, /install codex as in Step 5/);
+  assert.match(block, /Step 10 config and key/);
+  assert.match(block, /agent takes over\s+from Step 3/);
+});
+
+test("README gives platform-specific confirmation for installing Orca", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = humanBlocks(section, "Install and start the Orca app")[0];
+
+  assert.ok(block, "README must have an Orca installation step");
+  assert.match(block, /macOS: `orca --version` prints a version/);
+  assert.match(block, /Windows: the Orca app window is open and signed in/);
+  assert.match(block, /recheck `orca --version`\s+after Step 2/);
+  assert.doesNotMatch(block, /in a new terminal, `orca --version` prints a version\./);
+});
+
+test("README sets the git identity before confirming it", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = humanBlocks(section, "Provide git name and email")[0];
+
+  assert.ok(block, "README must have a git identity step");
+  const confirmIndex = block.indexOf("Confirm with:");
+  const setNameIndex = block.indexOf("git config --global user.name <name>");
+  assert.ok(confirmIndex >= 0, "git identity step must have a confirmation");
+  assert.ok(setNameIndex >= 0, "git identity step must show the set command");
+  assert.ok(setNameIndex < confirmIndex, "the agent must set the identity before confirming it");
 });
 
 test("README labels every install step as agent or human", async () => {
@@ -132,21 +162,30 @@ test("README documents the generic codex provider configuration and key check", 
     "base_url",
     'wire_api = "responses"',
     "env_key",
+    "experimental_bearer_token",
+    "not started from a login shell",
     "https://open.bigmodel.cn/api/v1",
-    "ZAI_API_KEY",
-    "printenv ZAI_API_KEY >/dev/null && echo set",
-    "~/.zprofile",
-    "~/.profile",
+    "chmod 600 ~/.codex/config.toml",
+    "orca agent models --agent codex --json",
   ]) {
     assert.ok(section.includes(text), `Install section must document: ${text}`);
   }
+  assert.doesNotMatch(section, /printenv ZAI_API_KEY/);
 
   const modelsJson = section.match(/```json\n(.*?)\n```/s)?.[1];
   assert.ok(modelsJson, "README must show a models.json example");
-  assert.match(modelsJson, /"models"\s*:/);
-  for (const field of ["slug", "display_name", "supported_reasoning_levels"]) {
-    assert.ok(modelsJson.includes(field), `models.json example must include ${field}`);
+  const parsedModels = JSON.parse(modelsJson);
+  const model = parsedModels.models.find((entry) => entry.slug === "glm-5.3");
+  assert.ok(model, "models.json example must include glm-5.3");
+  assert.ok(Array.isArray(model.supported_reasoning_levels));
+  assert.ok(model.supported_reasoning_levels.length >= 3);
+  for (const level of model.supported_reasoning_levels) {
+    assert.equal(typeof level, "object");
+    assert.match(level.effort, /^(low|high|max)$/);
+    assert.equal(typeof level.description, "string");
   }
+  assert.equal(typeof model.context_window, "number");
+  assert.equal(typeof model.max_context_window, "number");
   assert.doesNotMatch(
     section,
     /(?:api[-_ ]?key|token)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["']/i,

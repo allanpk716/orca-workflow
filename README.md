@@ -17,11 +17,16 @@ fixed fields, then resumes from the next step.
 #### Bootstrap order
 
 The human first completes the step-0 group of `[人工]` actions: install and
-start the Orca app; on Windows, also run `wsl --install -d Ubuntu-24.04` and
-add this distribution as the WSL2 host in Orca for Windows. The human then
-opens an agent in Orca (on WSL, in a terminal belonging to that WSL2 host),
-hands it this README, and the agent takes over from Step 3. Every command after
-Step 2 runs in that agent's shell.
+start the Orca app; on Windows, also run `wsl --install -d Ubuntu-24.04`, add
+this distribution as the WSL2 host in Orca for Windows, and bootstrap one
+working agent CLI in the WSL host. Orca 1.4.316 does not deploy an agent CLI,
+and a first codex session needs Node, codex, and its provider configuration.
+In a plain WSL shell, run Step 4's WSL commands, install codex as in Step 5,
+and create the Step 10 config and key by hand before opening the agent. The
+human then opens an agent in Orca (on WSL, in a terminal
+belonging to that WSL2 host), hands it this README, and the agent takes over
+from Step 3; it verifies already-completed prerequisites instead of repeating
+them. Every command after Step 2 runs in that agent's shell.
 
 ### Step 1. [人工] Install and start the Orca app
 
@@ -32,7 +37,9 @@ app for you."
 Human does: download and install Orca for the machine's platform, sign in when
 Orca asks, and leave the app running.
 
-Confirm with: in a new terminal, `orca --version` prints a version.
+Confirm with: macOS: `orca --version` prints a version in a new terminal.
+Windows: the Orca app window is open and signed in; recheck `orca --version`
+after Step 2 in a terminal belonging to the WSL2 host.
 
 ### Step 2. [人工] Create the Ubuntu-24.04 WSL2 distribution and add the WSL2 host (WSL)
 
@@ -62,13 +69,14 @@ cd ~/orca-workflow
 git config core.hooksPath .githooks
 ```
 
-### Step 4. [agent] Install Node 22 (WSL nvm)
+### Step 4. [agent] Install Node 22 (macOS and WSL)
 
-Use nvm in WSL so installation needs no sudo. Do not use Ubuntu's apt `nodejs`,
-which installs Node 18.x.
+macOS: install Node 22 from the official Node.js installer. In WSL, use nvm so
+installation needs no sudo. Do not use Ubuntu's apt `nodejs`, which installs
+Node 18.x.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
 . "$HOME/.nvm/nvm.sh"
 nvm install 22
 node --version    # must print v22 or later
@@ -107,10 +115,11 @@ value."
 Human does: provide the git `user.name` and `user.email` values (normally your
 GitHub login name and the address associated with the account).
 
-Confirm with: `git config --global user.name` and
-`git config --global user.email` print the provided values, then the agent runs
-`git config --global user.name <name>` and
+Agent does: run `git config --global user.name <name>` and
 `git config --global user.email <email>` if they were not already set.
+
+Confirm with: `git config --global user.name` and
+`git config --global user.email` print the provided values.
 
 ### Step 8. [agent] Select and install the mattpocock skills source
 
@@ -142,20 +151,24 @@ UPSTREAM sha.
 
 ### Step 10. [人工] Configure the codex provider and write the provider API key (macOS/WSL)
 
-Agent tells the human: "Please choose your codex provider and give the API key
-only to your shell startup file; I will configure the files that do not contain
-the key and then ask you to confirm. The example below uses Zhipu GLM, but the
-pattern works for any OpenAI-compatible Responses provider."
+Agent tells the human: "Please choose your codex provider and put the API key
+only in `~/.codex/config.toml`; I will write the non-secret configuration with
+a placeholder and stop while you replace it. The example below uses Zhipu GLM,
+but the pattern works for any OpenAI-compatible Responses provider."
 
-Human does: choose the provider and model, then put
-`export ZAI_API_KEY=<key>` in the login-shell startup file: `~/.zprofile` on
-macOS or `~/.profile` in WSL. Do not put a real key in the repository, config
-file, or models.json. Open a new Orca terminal (on WSL, one in the WSL host)
-and run `printenv ZAI_API_KEY >/dev/null && echo set`.
+Human does: choose the provider and model, replace `<ZAI_API_KEY>` in
+`~/.codex/config.toml` with the real key, and run
+`chmod 600 ~/.codex/config.toml`. Do not put a real key in the repository or
+models.json. Codex also supports `env_key`, but Orca 1.4.316's `orcad` is
+not started from a login shell, so `~/.profile`/`~/.zprofile` do not reach its
+model probe; this checklist uses `experimental_bearer_token` instead.
 
-Confirm with: the new Orca terminal prints `set`.
+Confirm with: in a new Orca terminal (on WSL, one in the WSL host),
+`orca agent models --agent codex --json` returns a catalog containing the
+chosen model.
 
-The agent may then write the non-secret configuration. In
+The agent (or the human during bootstrap) may then write the non-secret
+configuration. In
 `~/.codex/config.toml`, put top-level keys before the first `[table]`:
 
 ```toml
@@ -164,33 +177,54 @@ model_catalog_json = "~/.codex/models.json"
 check_for_update_on_startup = false
 
 [model_providers.zhipu]
+name = "ZAI"
 base_url = "https://open.bigmodel.cn/api/v1"
 wire_api = "responses"
-env_key = "ZAI_API_KEY"
+experimental_bearer_token = "<ZAI_API_KEY>"
 ```
 
 Use the same `[model_providers.<id>]` shape for another provider: choose `<id>`,
 set `base_url` to its Responses endpoint, set `wire_api = "responses"`, and set
-`env_key` to the variable name holding its API key. In
-`~/.codex/models.json`, define the catalog entries used by Routes:
+`experimental_bearer_token` to that provider's key. In `~/.codex/models.json`,
+define the catalog entries used by Routes:
 
 ```json
 {
   "models": [
     {
       "slug": "glm-5.3",
-      "display_name": "GLM 5.3",
-      "supported_reasoning_levels": ["low", "high", "max"]
+      "display_name": "glm-5.3",
+      "description": "Z.ai's latest flagship model",
+      "default_reasoning_level": "max",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light reasoning" },
+        { "effort": "high", "description": "Enhanced reasoning" },
+        { "effort": "max", "description": "Deep reasoning" }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "base_instructions": "",
+      "supports_reasoning_summaries": true,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": { "mode": "bytes", "limit": 10000 },
+      "context_window": 1048576,
+      "max_context_window": 1048576,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text"]
     }
   ]
 }
 ```
 
 The Zhipu example uses the official Responses endpoint
-`https://open.bigmodel.cn/api/v1`. Codex requires the catalog file to contain a
-`models` array; include each model's `slug`, `display_name`, and
-`supported_reasoning_levels`, plus any other fields required by the installed
-codex version.
+`https://open.bigmodel.cn/api/v1` and the full entry shape accepted by codex
+0.164.0. Keep `~/.codex/config.toml` private; it contains the provider key.
 
 ### Step 11. [agent] Install the workflow
 

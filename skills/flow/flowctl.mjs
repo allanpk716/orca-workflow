@@ -3573,6 +3573,7 @@ async function runRoutes(command, args = []) {
     const routes = instantiateRoutePreset(preset, model, catalog);
     for (const stage of ROUTE_STAGES) validateRoute(routes[stage], catalog);
     const text = formatRoutesText(preset, routes);
+    await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, text, "utf8");
     process.stdout.write(text);
     return;

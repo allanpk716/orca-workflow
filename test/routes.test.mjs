@@ -255,6 +255,16 @@ test("routes init claude writes the Claude Route preset", async () => {
   assert.equal(result.stdout, await readFile(file, "utf8"));
 });
 
+test("routes init creates the config directory when it is missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "flow-routes-init-missing-"));
+  const file = join(root, "config", "orca-workflow", "routes");
+  const result = await runRoutesInit(["claude"], { file });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(file, "utf8"), /# Route preset: claude/);
+  assert.match(await readFile(file, "utf8"), /coordinator = claude \/ sonnet \/ low/);
+});
+
 test("routes init codex uses the catalog's default codex model", async () => {
   const file = join(await mkdtemp(join(tmpdir(), "flow-routes-init-")), "routes");
   const result = await runRoutesInit(["codex"], { file });

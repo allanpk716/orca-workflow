@@ -301,7 +301,13 @@ export function ticketsFromGraphql(json) {
     skipped: (node.labels?.nodes ?? []).some((label) => label?.name === "flow:skipped"),
     human: (node.labels?.nodes ?? []).some((label) => label?.name === "ready-for-human"),
     blockedBy: (node.blockedBy?.nodes ?? []).map((entry) => entry.number),
+    ...tradeoffTicketRound(node.body),
   }));
+}
+
+function tradeoffTicketRound(body) {
+  const match = /^<!-- flow:tradeoff-ticket round=(\d+) -->$/.exec(String(body ?? "").split("\n")[0] ?? "");
+  return match === null ? {} : { tradeoffRound: Number(match[1]) };
 }
 
 export function ticketOrder(tickets) {
@@ -1388,6 +1394,17 @@ function decideNextCore(snapshot) {
       const selected =
         latest.tradeoffBlock?.options.find((entry) => `t${entry.index}` === tradeoffChoice) ?? null;
       if (selected?.kind === "改代码") return fixRound();
+      if (selected?.kind === "人工") {
+        const ticket = (snapshot.tickets ?? []).find((entry) => entry.tradeoffRound === round);
+        if (ticket !== undefined && ticket.state === "open" && !ticket.skipped) {
+          const known = (snapshot.awaitHumans ?? []).at(-1)?.tickets ?? [];
+          const blocked = blockedByHumans(snapshot.tickets ?? [], [ticket]);
+          if (!known.includes(ticket.number))
+            return { type: "notify_human", tickets: [ticket.number], blocked };
+          return { type: "await_human", tickets: [ticket.number], blocked };
+        }
+        if (ticket !== undefined && ticket.state === "closed" && latest.findings === 0) return nextReview();
+      }
     }
     if (conventionalChoice === "pr" || latest.findings === 0) return { type: "set_stage", stage: "pr" };
     if (conventionalChoice === "fix" || (latest.findings > 0 && round < MAX_AUTO_FIX_ROUNDS)) return fixRound();
@@ -1447,7 +1464,21 @@ export function resolveGatePlan(snapshot, choice) {
         `第 ${gate.round} 轮取舍：${latest.tradeoffBlock.background}；你选了：` +
           `${selected.name}（${selected.kind}）——${selected.text}`,
       ].join("\n");
-      return { gate, choice, comment, say: `用户选择：${label}` };
+      const ticket =
+        selected.kind === "人工"
+          ? {
+              parent: snapshot.flow?.id,
+              title: `flow-${snapshot.flow?.id} 第 ${gate.round} 轮取舍：${selected.name}`,
+              body: [
+                `<!-- flow:tradeoff-ticket round=${gate.round} -->`,
+                `背景：${latest.tradeoffBlock.background}`,
+                `要做的事：${selected.text}`,
+                "做完后关掉这张票，Flow 会自动再审查一轮。发现的问题请写在这张票的评论里。",
+              ].join("\n"),
+              labels: ["ready-for-human"],
+            }
+          : undefined;
+      return { gate, choice, comment, ...(ticket === undefined ? {} : { ticket }), say: `用户选择：${label}` };
     }
   }
   return {
@@ -1906,7 +1937,7 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
   const [{ routes }, current, tickets, log, listedPr] = await Promise.all([
     readAndParseRoutes(),
     orca("orchestration", ["run-current", "--json"]),
-    flow.kind === "feature" ? fetchFlowTickets(flowId, gh) : [],
+    fetchFlowTickets(flowId, gh, { body: true }),
     flowLog(flowId, baseBranch, git),
     flowPullRequest(flowId, gh),
   ]);
@@ -1991,11 +2022,11 @@ async function ghGraphql(query, variables, gh = callGh) {
   return JSON.parse(await gh(args));
 }
 
-async function fetchFlowTickets(flowId, gh = callGh) {
+async function fetchFlowTickets(flowId, gh = callGh, { body = false } = {}) {
   const query =
     "query($owner:String!,$name:String!,$number:Int!){" +
     "repository(owner:$owner,name:$name){issue(number:$number){" +
-    "subIssues(first:100){nodes{number state url title " +
+    `subIssues(first:100){nodes{number state url title ${body ? "body " : ""}` +
     "labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
   return ticketsFromGraphql(await ghGraphql(query, { number: flowId }, gh));
 }
@@ -3005,8 +3036,29 @@ async function execResolveGate(flowId, action) {
       "--body",
       plan.comment,
     ]);
+    let ticket = null;
+    if (plan.ticket !== undefined) {
+      const issueUrl = (
+        await callGh([
+          "issue",
+          "create",
+          "--parent",
+          String(plan.ticket.parent),
+          "--title",
+          plan.ticket.title,
+          "--body",
+          plan.ticket.body,
+          "--label",
+          plan.ticket.labels.join(","),
+        ])
+      ).trim();
+      ticket = Number(issueUrl.split("/").at(-1));
+      if (!Number.isInteger(ticket) || ticket <= 0)
+        throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
+    }
     if (choice === "pr") await execSetStage(flowId, "pr");
-    if (choice !== "stop") return { choice, say: plan.say };
+    if (choice !== "stop")
+      return { choice, ...(ticket === null ? {} : { ticket }), say: plan.say };
   }
   if (choice === "retry" || choice === "reroute") {
     const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];

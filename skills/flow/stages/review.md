@@ -16,6 +16,9 @@ Decisions already made in this Flow:
 
 Those decisions are settled. Do not raise them again as findings or tradeoffs.
 
+If this Flow has a tradeoff human ticket, read its comments as well:
+problems reported there count as findings.
+
 Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
 `install.sh`, `uninstall.sh`, report any line within 120 characters that
 contains multiple statements, except short guards such as `if (...) return x;`,

@@ -194,6 +194,31 @@ function tradeoffReview(round, summaries, block = tradeoffBlock) {
   return { ...reviewed(round, summaries, true), tradeoffBlock: block };
 }
 
+const humanTradeoffBlock = {
+  ...tradeoffBlock,
+  options: [
+    { index: 1, kind: "人工", name: "人工复测", text: "在新机器上照文档走一遍；要人操作。" },
+    { ...tradeoffBlock.options[1] },
+  ],
+};
+
+function humanTradeoffReview(round, summaries = []) {
+  return tradeoffReview(round, summaries, humanTradeoffBlock);
+}
+
+function tradeoffTicket(round, state) {
+  return {
+    number: 60,
+    state,
+    url: "https://example.test/issues/60",
+    title: `flow-7 第 ${round} 轮取舍：人工复测`,
+    skipped: false,
+    human: true,
+    blockedBy: [],
+    tradeoffRound: round,
+  };
+}
+
 test("findings=0 且取舍块合法 → 五段式取舍 Gate，不贴原文", () => {
   const action = decideNext(snapshot({
     reviews: [tradeoffReview(3, [])], fixRounds: [1, 2],
@@ -463,6 +488,80 @@ test("选 tK 后的回写评论符合共享约定", () => {
   ].join("\n"));
 });
 
+test("选人工选项后 resolveGatePlan 算出要建的人工票", () => {
+  const plan = resolveGatePlan(snapshot({
+    reviews: [humanTradeoffReview(3)],
+    fixRounds: [1, 2],
+    pendingGate: { id: "gate_9" },
+  }), "t1");
+  assert.deepEqual(plan.ticket, {
+    parent: 7,
+    title: "flow-7 第 3 轮取舍：人工复测",
+    body: [
+      "<!-- flow:tradeoff-ticket round=3 -->",
+      "背景：安装文档改过后，还没在干净机器上照新文档走过一遍。",
+      "要做的事：在新机器上照文档走一遍；要人操作。",
+      "做完后关掉这张票，Flow 会自动再审查一轮。发现的问题请写在这张票的评论里。",
+    ].join("\n"),
+    labels: ["ready-for-human"],
+  });
+  assert.equal(
+    plan.comment,
+    "<!-- flow:gate round=3 choice=t1 -->\n" +
+      "第 3 轮取舍：安装文档改过后，还没在干净机器上照新文档走过一遍。；" +
+      "你选了：人工复测（人工）——在新机器上照文档走一遍；要人操作。",
+  );
+});
+
+test("取舍人工票开着时先提醒再等人工票，不派任何 Worker", () => {
+  const withFindings = {
+    reviews: [humanTradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])],
+    fixRounds: [1],
+    gateChoices: [{ round: 2, choice: "t1" }],
+    tickets: [tradeoffTicket(2, "open")],
+  };
+  assert.deepEqual(decideNext(snapshot(withFindings)), {
+    type: "notify_human",
+    tickets: [60],
+    blocked: [],
+  });
+  const waiting = snapshot({
+    ...withFindings,
+    awaitHumans: [{ tickets: [60], createdAt: 1, url: "https://example.test/c/20" }],
+  });
+  assert.deepEqual(decideNext(waiting), { type: "await_human", tickets: [60], blocked: [] });
+  assert.deepEqual(decideNext(snapshot({
+    ...withFindings,
+    reviews: [humanTradeoffReview(3)],
+    fixRounds: [1, 2],
+    gateChoices: [{ round: 3, choice: "t1" }],
+    tickets: [tradeoffTicket(3, "open")],
+    awaitHumans: [{ tickets: [60], createdAt: 1, url: "https://example.test/c/20" }],
+  })), { type: "await_human", tickets: [60], blocked: [] });
+});
+
+test("取舍人工票关闭后按不改逻辑走，findings=0 改派下一轮审查", () => {
+  const chosen = (round, summaries, fixRounds) => snapshot({
+    reviews: [humanTradeoffReview(round, summaries)],
+    fixRounds,
+    gateChoices: [{ round, choice: "t1" }],
+    tickets: [tradeoffTicket(round, "closed")],
+  });
+  assert.deepEqual(decideNext(chosen(3, [], [1, 2])), {
+    type: "dispatch", stage: "review", attempt: 1, round: 4,
+    route: { agent: "claude", model: "opus", effort: "high" },
+  });
+  assert.deepEqual(decideNext(chosen(2, ["[重要] 安装步骤会配错 key（修复：小）"], [1])), {
+    type: "dispatch", stage: "implement", attempt: 1, findingsRound: 2,
+    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+  });
+  const atLimit = decideNext(chosen(5, ["[重要] 安装步骤会配错 key（修复：小）"], [1, 2, 3, 4]));
+  assert.equal(atLimit.type, "open_gate");
+  assert.equal(atLimit.round, 5);
+  assert.deepEqual(atLimit.options, gateOptions("开 PR（还有 1 条没修）"));
+  assert.doesNotMatch(atLimit.question, /你要选一个/);
+});
+
 test("系统建议：tradeoff=yes 时不再出现系统建议行", () => {
   const action = decideNext(snapshot({ reviews: [
     reviewed(1, ["[次要] 两个做法各有取舍（修复：小）"], true),
@@ -600,6 +699,12 @@ test("pr.md：开 PR 时按 findings 数量决定正文是否列出摘要行", a
 test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆标识符", async () => {
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
   assert.match(spec, /The summary is Chinese, about 40 characters at most, readable by the user,\s*without piling up identifiers\./);
+});
+
+test("review.md：有取舍人工票时要读它的评论，里面报的问题算作 findings", async () => {
+  const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
+  assert.match(spec, /^If this Flow has a tradeoff human ticket, read its comments as well:$/m);
+  assert.match(spec, /^problems reported there count as findings\.$/m);
 });
 
 test("review.md：一行一语句约定只约束本仓库的预算代码文件", async () => {

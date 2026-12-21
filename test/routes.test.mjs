@@ -86,6 +86,7 @@ test("Route table text parses every Stage and interval", () => {
     },
     reportInterval: "30m",
     watchInterval: "30s",
+    maxWorkers: null,
   });
 });
 
@@ -232,6 +233,28 @@ test("flowctl routes set updates watch_interval in the Route table", async () =>
   assert.equal(run.status, 0);
   assert.equal(run.stdout, "watch_interval = 1h\n");
   assert.match(await readFile(file, "utf8"), /watch_interval = 1h/);
+});
+
+test("routes set accepts only a positive integer for max_workers", async () => {
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-")), "routes");
+  await writeFile(file, ROUTE_TABLE_TEXT, "utf8");
+  const run = (value) =>
+    spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url)), "routes", "set", "max_workers", value],
+      { env: { ...process.env, FLOW_ROUTES_FILE: file }, encoding: "utf8" },
+    );
+
+  const accepted = run("2");
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(accepted.stdout, "max_workers = 2\n");
+  assert.match(await readFile(file, "utf8"), /max_workers = 2\n/);
+
+  for (const value of ["0", "-1", "1.5", "two"]) {
+    const rejected = run(value);
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /invalid max_workers: /);
+  }
 });
 
 test("routes init claude writes the Claude Route preset", async () => {

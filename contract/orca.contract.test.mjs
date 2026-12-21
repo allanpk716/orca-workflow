@@ -131,3 +131,24 @@ test("real Orca keeps the snapshot query and inbox message fields", async (t) =>
     assert.equal(typeof (message.body ?? message.subject), "string");
   }
 });
+
+test("real Orca keeps the global active worker-list fields", async () => {
+  const env = { ...process.env };
+  delete env.ORCA_TERMINAL_HANDLE;
+  const result = await callOrca("orchestration", [
+    "worker-list",
+    "--terminal-state",
+    "active",
+    "--json",
+  ], { env });
+
+  assert.ok(Array.isArray(result.workers));
+  for (const worker of result.workers) {
+    assert.equal(worker.terminalState, "active");
+  }
+  assert.equal(result.scope?.source, "all");
+  if (Object.hasOwn(result, "nextCursor")) {
+    assert.equal(typeof result.nextCursor, "string");
+    assert.ok(result.nextCursor.length > 0);
+  }
+});

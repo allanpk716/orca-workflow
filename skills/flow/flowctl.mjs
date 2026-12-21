@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import fs from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -54,7 +55,9 @@ export const MATTPCCOCK_SKILLS = [
   "pr",
 ];
 const INTERVALS = { report_interval: "reportInterval", watch_interval: "watchInterval" };
-const ROUTE_KEYS = new Set([...ROUTE_STAGES, ...Object.keys(INTERVALS)]);
+const MAX_WORKERS_KEY = "max_workers";
+const MAX_WORKERS_RE = /^[1-9]\d*$/;
+const ROUTE_KEYS = new Set([...ROUTE_STAGES, ...Object.keys(INTERVALS), MAX_WORKERS_KEY]);
 const DURATION_RE = /^([1-9][0-9]*)([smh])$/;
 function routeEntries(text) {
   if (typeof text !== "string") throw new TypeError("parseRoutes expects route table text");
@@ -74,9 +77,16 @@ function routeEntries(text) {
   return entries;
 }
 export function parseRoutes(text, { complete = true } = {}) {
-  const parsed = { routes: {}, reportInterval: null, watchInterval: null };
+  const parsed = { routes: {}, reportInterval: null, watchInterval: null, maxWorkers: null };
   for (const { index, key, value } of routeEntries(text)) {
     const line = index + 1;
+    if (key === MAX_WORKERS_KEY) {
+      if (parsed.maxWorkers !== null) throw new Error(`duplicate ${key} on line ${line}`);
+      if (!MAX_WORKERS_RE.test(value))
+        throw new Error(`invalid ${key} on line ${line}: ${value} (expected a positive integer)`);
+      parsed.maxWorkers = Number(value);
+      continue;
+    }
     if (INTERVALS[key]) {
       const field = INTERVALS[key];
       if (parsed[field] !== null) throw new Error(`duplicate ${key} on line ${line}`);
@@ -174,6 +184,11 @@ const routeArgs = (route) => {
 
 export function setRoutesText(text, key, value) {
   parseRoutes(text, { complete: false });
+  if (key === MAX_WORKERS_KEY) {
+    if (typeof value !== "string" || !MAX_WORKERS_RE.test(value))
+      throw new Error(`invalid ${key}: ${value} (expected a positive integer)`);
+    return replaceRouteLine(text, key, `${key} = ${value}`);
+  }
   if (INTERVALS[key]) {
     if (!isReportInterval(value)) throw new Error(`invalid ${key}: ${value} (expected <positive-number>s, m, or h)`);
     return replaceRouteLine(text, key, `${key} = ${value}`);
@@ -1326,6 +1341,15 @@ export function decideNext(snapshot) {
   ) {
     return { type: "resolve_gate", choice: "stale", ...staleGatePlan(snapshot) };
   }
+  if (action.type === "dispatch" && snapshot.globalWorkers?.full === true) {
+    return {
+      type: "wait",
+      reason: "global_worker_limit",
+      running: snapshot.globalWorkers.running ?? null,
+      limit: snapshot.globalWorkers.limit ?? null,
+      retryAfterMs: 15_000,
+    };
+  }
   return action;
 }
 
@@ -1648,6 +1672,34 @@ export async function waitWithHumanTickets({
     await sleep(Math.max(0, segmentMs - consumed));
   }
   return { type: "timeout" };
+}
+
+async function waitGlobalQueue({
+  flowId,
+  worktree,
+  intervalMs,
+  previous,
+  globalUsage,
+  check,
+  markQueue,
+  random,
+  sleep,
+  now,
+}) {
+  for (;;) {
+    await markQueue(flowId, worktree);
+    const usage = await globalUsage();
+    if (!usage.full) return { type: "timeout" };
+    const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
+    const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
+    const segmentMs = Math.min(pollMs, remaining);
+    const startedAt = now();
+    const result = await check(segmentMs);
+    if (result.type !== "timeout") return result;
+    const consumed = now() - startedAt;
+    await sleep(Math.max(0, segmentMs - consumed));
+    if (reportWaitMs(previous?.reportedAt, intervalMs, now()) <= 0) return { type: "report_due" };
+  }
 }
 
 export function normalizeCheckResult(result) {
@@ -2316,6 +2368,160 @@ async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
   return { text, routes: parseRoutes(text, options) };
 }
 
+export function flowStateDir() {
+  const stateHome = process.env.XDG_STATE_HOME ?? `${process.env.HOME ?? ""}/.local/state`;
+  return path.join(stateHome, "orca-workflow");
+}
+
+const QUEUE_TTL_MS = 60_000;
+
+function queuedWorktree(worktree) {
+  return path.resolve(String(worktree));
+}
+
+function queuedMarkerFile(worktree) {
+  const digest = createHash("sha1").update(queuedWorktree(worktree)).digest("hex");
+  return path.join(flowStateDir(), "queue", `${digest}.json`);
+}
+
+function queueMarkerValue(flowId, worktree, since) {
+  return { flowId, worktree: queuedWorktree(worktree), since };
+}
+
+export async function markQueued(flowId, worktree, { now = Date.now } = {}) {
+  flowIdArgument(flowId);
+  const timestamp = Number(now());
+  const existing = readQueued(worktree, { now: () => timestamp });
+  const value = queueMarkerValue(flowId, worktree, existing?.since ?? new Date(timestamp).toISOString());
+  const file = queuedMarkerFile(worktree);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, `${JSON.stringify(value)}\n`, "utf8");
+  await fs.utimes(file, timestamp / 1000, timestamp / 1000);
+  return true;
+}
+
+export async function clearQueued(worktree) {
+  const file = queuedMarkerFile(worktree);
+  const exists = await fs.stat(file).then(() => true).catch(() => false);
+  if (!exists) return false;
+  await fs.rm(file, { force: true });
+  return true;
+}
+
+export function readQueued(worktree, { now = Date.now } = {}) {
+  const file = queuedMarkerFile(worktree);
+  let stats;
+  try {
+    stats = statSync(file);
+  } catch {
+    return null;
+  }
+  if (Number(now()) - stats.mtimeMs > QUEUE_TTL_MS) {
+    rmSync(file, { force: true });
+    return null;
+  }
+  try {
+    const value = JSON.parse(readFileSync(file, "utf8"));
+    if (value?.flowId === undefined || value.worktree !== queuedWorktree(worktree) || typeof value.since !== "string")
+      return null;
+    return queueMarkerValue(Number(value.flowId), worktree, value.since);
+  } catch {
+    return null;
+  }
+}
+
+const DISPATCH_LOCK_TTL_MS = 180_000;
+
+async function dispatchLockIdentity(lock) {
+  const stats = await fs.stat(lock).catch(() => null);
+  if (stats === null) return null;
+  const token = await fs.readFile(path.join(lock, "token"), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return { mtimeMs: stats.mtimeMs, token };
+}
+
+const sameDispatchLock = (held, taken) =>
+  held.token !== null
+    ? held.token === taken?.token
+    : taken?.token === null && held.mtimeMs === taken?.mtimeMs;
+
+async function claimDispatchLock(lock) {
+  const token = randomUUID();
+  try {
+    await fs.mkdir(lock);
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    await fs.writeFile(path.join(lock, "token"), token, "utf8");
+    return true;
+  } catch (error) {
+    await fs.rm(lock, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function acquireDispatchLock({ stateDir = flowStateDir(), now = Date.now } = {}) {
+  const lock = path.join(stateDir, "dispatch.lock");
+  await fs.mkdir(path.dirname(lock), { recursive: true });
+  if (await claimDispatchLock(lock)) return true;
+  const held = await dispatchLockIdentity(lock);
+  if (held === null) return claimDispatchLock(lock);
+  if (Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS) return false;
+  const abandoned = `${lock}.abandoned-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+  } catch (error) {
+    if (error.code === "ENOENT") return claimDispatchLock(lock);
+    throw error;
+  }
+  const taken = await dispatchLockIdentity(abandoned);
+  if (!sameDispatchLock(held, taken)) {
+    await fs.rename(abandoned, lock).catch(() => {});
+    return false;
+  }
+  await fs.rm(abandoned, { recursive: true, force: true });
+  return claimDispatchLock(lock);
+}
+
+async function releaseDispatchLock({ stateDir = flowStateDir() } = {}) {
+  await fs.rm(path.join(stateDir, "dispatch.lock"), { recursive: true, force: true });
+}
+
+function globalOrcaEnv() {
+  const env = { ...process.env };
+  delete env.ORCA_TERMINAL_HANDLE;
+  return env;
+}
+
+export async function globalWorkerUsage({
+  orca = callOrca,
+  readRoutes = readAndParseRoutes,
+} = {}) {
+  const { routes } = await readRoutes();
+  const limit = routes.maxWorkers ?? null;
+  if (limit === null) return { running: null, limit: null, full: false };
+
+  let cursor = null;
+  let running = 0;
+  do {
+    const args = [
+      "worker-list",
+      "--terminal-state",
+      "active",
+      "--json",
+      ...(cursor === null ? [] : ["--cursor", cursor]),
+    ];
+    const result = await orca("orchestration", args, { env: globalOrcaEnv() });
+    running += (result?.workers ?? []).filter((worker) => worker?.terminalState === "active").length;
+    cursor = typeof result?.nextCursor === "string" && result.nextCursor !== "" ? result.nextCursor : null;
+  } while (cursor !== null);
+  return { running, limit, full: running >= limit };
+}
+
 export async function fetchRoutesCatalog(call = callOrca, { strict = false, requiredAgents = null } = {}) {
   const installed = await call("agent", ["installed", "--json"]);
   const results = await Promise.all(
@@ -2398,7 +2604,14 @@ async function flowBranchLocation(flowId, git = callGit, mode) {
 
 export async function collectSnapshot(
   flowId,
-  { gh = callGh, orca = callOrca, git = callGit, tracker, readRoutes = readAndParseRoutes } = {},
+  {
+    gh = callGh,
+    orca = callOrca,
+    git = callGit,
+    tracker,
+    readRoutes = readAndParseRoutes,
+    globalUsage = globalWorkerUsage,
+  } = {},
 ) {
   const selectedTracker = tracker ?? trackerFor(gh);
   const { issue, flow } = await loadFlow(flowId, selectedTracker);
@@ -2414,8 +2627,9 @@ export async function collectSnapshot(
   );
   const sessions = await liveDesignSessions(flow, state.designSessions, flowId, { orca, git });
   const baseRevision = mode.baseRevision(baseBranch);
-  const [{ routes }, current, tickets, log, pr] = await Promise.all([
-    readRoutes(),
+  const routeResult = await readRoutes();
+  const [globalWorkers, current, tickets, log, pr] = await Promise.all([
+    globalUsage({ orca, readRoutes: async () => routeResult }),
     orca("orchestration", ["run-current", "--json"]),
     fetchFlowTickets(flowId, selectedTracker, { body: true }),
     flowLog(flowId, baseBranch, git, baseRevision),
@@ -2450,7 +2664,8 @@ export async function collectSnapshot(
     ...state,
     designSessions: sessions,
     lastEvent: null,
-    routes,
+    routes: routeResult.routes,
+    globalWorkers,
     run,
     tasks,
     baseBranch,
@@ -3434,10 +3649,40 @@ async function execDispatch(flowId, action) {
   const baseRevision = mode.baseRevision(baseBranch);
   if (action.rebase === true && !mode.pullRequests && mode.origin)
     await syncBaseBranch(mode, { git: callGit, root: await mainCheckout(callGit), baseBranch });
-  const route = action.route ?? (await readAndParseRoutes()).routes.routes[action.stage];
+  const { routes: configuredRoutes } = await readAndParseRoutes();
+  const route = action.route ?? configuredRoutes.routes[action.stage];
   if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
   const runId = await boundRunId();
   const worktree = await requiredFlowWorktree(flowId);
+  const workerLimit = configuredRoutes.maxWorkers ?? null;
+  const queuedResult = async (usage) => {
+    await markQueued(flowId, worktree);
+    const running = usage?.running ?? null;
+    const limit = usage?.limit ?? workerLimit;
+    return {
+      queued: true,
+      reason: "global_worker_limit",
+      running,
+      limit,
+      say: `全局排队中（Worker ${running ?? "?"}/${limit}）`,
+    };
+  };
+  const locked = workerLimit === null ? false : await acquireDispatchLock();
+  if (workerLimit !== null && !locked) {
+    return queuedResult(await globalWorkerUsage().catch(() => null));
+  }
+  if (workerLimit !== null) {
+    try {
+      const usage = await globalWorkerUsage();
+      if (usage.full) {
+        await releaseDispatchLock();
+        return queuedResult(usage);
+      }
+    } catch (error) {
+      await releaseDispatchLock();
+      throw error;
+    }
+  }
   const template = dispatchTemplate(action);
   const skipped =
     action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
@@ -3478,7 +3723,10 @@ async function execDispatch(flowId, action) {
   } catch (error) {
     if (/timed out/i.test(error.message)) throw error;
     return rejectDispatch(runId, title, error, route);
+  } finally {
+    if (workerLimit !== null && locked) await releaseDispatchLock();
   }
+  if (workerLimit !== null) await clearQueued(worktree);
   return {
     runId: receipt.runId,
     taskId: receipt.taskId,
@@ -3882,6 +4130,13 @@ export async function runWait(
     wait = waitWithHumanTickets,
     print = console.log,
     now = Date.now,
+    check = null,
+    globalUsage = globalWorkerUsage,
+    readQueue = readQueued,
+    markQueue = markQueued,
+    worktree = null,
+    random = Math.random,
+    sleep = delay,
   } = {},
 ) {
   flowIdArgument(flowId);
@@ -3893,10 +4148,14 @@ export async function runWait(
     print(JSON.stringify({ type: "report_due", report: await progress(flowId) }));
   const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
   if (remaining <= 0) return reportDue();
+  const queueWorktree = worktree ?? await flowWorktree(flowId);
+  const globallyQueued = queueWorktree !== null && readQueue(queueWorktree) !== null;
   const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
-  const watchTickets = marker === undefined ? [] : await awaitedHumanTickets(flowId, marker.tickets);
+  const watchTickets = globallyQueued || marker === undefined
+    ? []
+    : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const check = async (segmentMs) => {
+  const waitCheck = check ?? (async (segmentMs) => {
     const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
     const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
     if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
@@ -3906,14 +4165,28 @@ export async function runWait(
       );
     const result = parseCheckOutput(run.stdout);
     return result.type === "messages" ? result : { type: "timeout" };
-  };
-  const result = await wait({
-    humanTickets: watchTickets,
-    timeoutMs,
-    check,
-    checkTickets: async (tickets) => (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
-    sleep: delay,
   });
+  const result = globallyQueued
+    ? await waitGlobalQueue({
+        flowId,
+        worktree: queueWorktree,
+        intervalMs,
+        previous,
+        globalUsage,
+        check: waitCheck,
+        markQueue,
+        random,
+        sleep,
+        now,
+      })
+    : await wait({
+        humanTickets: watchTickets,
+        timeoutMs,
+        check: waitCheck,
+        checkTickets: async (tickets) =>
+          (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+        sleep,
+      });
   if (result.type === "messages") {
     return print(
       JSON.stringify({ type: "messages", messages: result.messages, report: await progress(flowId) }),
@@ -4438,6 +4711,12 @@ async function runRoutes(command, args = []) {
   if (command === "set") {
     const { text } = await readAndParseRoutes(routesFilePath(), { complete: false });
     const [key, ...values] = args;
+    if (key === MAX_WORKERS_KEY) {
+      if (values.length !== 1) throw new Error(`usage: routes set ${key} <positive-integer>`);
+      await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
+      console.log(`${key} = ${values[0]}`);
+      return;
+    }
     if (INTERVALS[key]) {
       if (values.length !== 1) throw new Error(`usage: routes set ${key} <duration>`);
       await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
@@ -4478,7 +4757,15 @@ async function runCli() {
     issue: () => printLines(runIssueCommand(process.argv.slice(3))),
     pr: () => printLines(runPrCommand(process.argv.slice(3))),
     tracker: () => runTrackerCommand(process.argv.slice(3)),
-    next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
+    next: async () => {
+      const flowId = flowIdArgument(first);
+      const action = decideNext(await collectSnapshot(flowId));
+      if (action.type === "wait" && action.reason === "global_worker_limit") {
+        const worktree = await flowWorktree(flowId);
+        if (worktree !== null) await markQueued(flowId, worktree);
+      }
+      console.log(JSON.stringify(action));
+    },
     status: () => printLines(collectStatus()),
     stop: () =>
       printLines(first === "watch" ? stopWatch() : stopFlows(first === undefined ? null : flowIdArgument(first))),

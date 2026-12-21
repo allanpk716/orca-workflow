@@ -12,7 +12,9 @@ Loop:
 
 1. Run `flowctl next <ID>`.
 2. Act on the returned action:
-   - `wait` → run `flowctl wait <ID>`, then handle its result below.
+   - `wait` → run `flowctl wait <ID>`, then handle its result below. If the
+     reason is `global_worker_limit`, this is normal global queueing: it is not
+     a Gate and not a failure, so do not tell the user.
    - `await_human` → treat it exactly like `wait`: run `flowctl wait <ID>`,
      then handle its result below and restart the loop. It is not a Gate and
      not a failure; the user must finish the human `tickets` themselves, and
@@ -40,6 +42,8 @@ Loop:
    - any other action → run `flowctl exec <ID> '<action JSON verbatim>'`.
      Never rewrite the action JSON. If the output is an `error`, show it
      verbatim and stop for user instructions.
+     If `exec` returns `queued` for `global_worker_limit`, treat it as a
+     successful execution and restart the loop.
 3. After each successful `exec`, restart the loop.
 
 `flowctl wait <ID>` result:

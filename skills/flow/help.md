@@ -29,3 +29,12 @@
 - `/flow switch <handle>`：切换到下一步清单指定的标签页。示例：`/flow switch term_7f3c2a`。
 - `/flow merge <ID>`：预检、squash-merge 并清理就绪的 Flow。示例：`/flow merge 40`。
 - `/flow help`：显示本帮助。示例：`/flow help`。
+
+## Worker 上限
+
+用 `/flow routes set max_workers <N>` 限制本机同时运行的 supervised Worker 数，`N`
+必须是正整数；不写 `max_workers` 这一行时默认不限。要取消限制，编辑 Route table，
+删掉这一行。上限跨 Flow、跨仓库共用，Local tracker 下同样生效。
+
+已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
+也可能来自请求速率或 token 速率限制，并发上限只能削峰。

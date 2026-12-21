@@ -2396,7 +2396,10 @@ async function flowBranchLocation(flowId, git = callGit, mode) {
   return String(remote).trim() === "" ? null : "remote";
 }
 
-export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, git = callGit, tracker } = {}) {
+export async function collectSnapshot(
+  flowId,
+  { gh = callGh, orca = callOrca, git = callGit, tracker, readRoutes = readAndParseRoutes } = {},
+) {
   const selectedTracker = tracker ?? trackerFor(gh);
   const { issue, flow } = await loadFlow(flowId, selectedTracker);
   const baseBranch = await resolveBaseBranch(flow, issue, { git, tracker: selectedTracker });
@@ -2412,7 +2415,7 @@ export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, gi
   const sessions = await liveDesignSessions(flow, state.designSessions, flowId, { orca, git });
   const baseRevision = mode.baseRevision(baseBranch);
   const [{ routes }, current, tickets, log, pr] = await Promise.all([
-    readAndParseRoutes(),
+    readRoutes(),
     orca("orchestration", ["run-current", "--json"]),
     fetchFlowTickets(flowId, selectedTracker, { body: true }),
     flowLog(flowId, baseBranch, git, baseRevision),

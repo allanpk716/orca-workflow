@@ -1005,6 +1005,7 @@ test("local conflict resume at stage:pr keeps the stage label", async () => {
     },
     orca: async (command, args) =>
       command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+    readRoutes: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT) }),
   });
   const action = decideNext(snapshot);
   const issue = await tracker.getIssue(1);
@@ -1146,6 +1147,7 @@ test("local snapshot uses the local base as the shared revision with an origin",
       },
       orca: async (command, args) =>
         command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+      readRoutes: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT) }),
     });
 
     assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), true);

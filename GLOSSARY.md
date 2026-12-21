@@ -24,7 +24,7 @@ _Avoid_: task, 任务
 _Avoid_: 命名约定, naming spec
 
 **Human ticket**（人工票）:
-必须由人在实现中途完成的票，例如拿凭证、对中间产物做真机验收；Coordinator 不会把它派给 Worker。等人完成人工票不属于 Gate，也不算失败。能在设计时拍板的事不开人工票；合并后才能做的事不建成票。
+必须由人在实现中途完成的票，例如拿凭证、对中间产物做真机验收；Coordinator 不会把它派给 Worker。大多数在设计时建；审查阶段用户在取舍里选了人工选项时，也会自动建一张。等人完成人工票不属于 Gate，也不算失败。能在设计时拍板的事不开人工票；合并后才能做的事不建成票。
 _Avoid_: 手工票, manual ticket
 
 **Ready ticket**（就绪票）:
@@ -87,3 +87,7 @@ _Avoid_: issue, 问题单, comment
 **回归**（Regression）:
 由本 Flow 上一轮 review-fix 引入的 Finding。第 1 轮审查不会有回归。
 _Avoid_: 退化
+
+**取舍**（Tradeoff）:
+审查 Worker 提出、必须由人拍板的一个问题：先交代背景，再给出几个选项，每个选项注明类型（改代码 / 不改 / 人工）、要做什么和代价，最后写审查者倾向哪个。它不是 Finding，修复 Worker 不能自己决定。用户选定后，同一件事在本 Flow 的后续轮次里不再提出。
+_Avoid_: tradeoff question, 权衡项, 待决事项

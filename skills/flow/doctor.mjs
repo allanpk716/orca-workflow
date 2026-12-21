@@ -81,18 +81,45 @@ export function judgeRoutes({ error, routes } = {}) {
   return ok("routes", lines.join("，"));
 }
 
-export function judgeCodexModels(routeModels, catalogIds, catalogError = null) {
-  const wanted = [...new Set(routeModels)];
-  if (catalogError !== null)
-    return skip("codex-models", `无法查询 codex 模型目录（${catalogError}），跳过核对`);
-  const missing = wanted.filter((model) => !catalogIds.includes(model));
+// routeModels: { agent: [model...] }；catalogs: { agent: [id...] }；errors: { agent: 原因 }。
+// Route 表用到的每个 agent 的每个模型，都应在 orca 的该 agent 模型目录里（codex 查 models.json，
+// claude 查订阅目录——两边同一口径，flowctl routes set 校验用的也是这份目录）。
+export function judgeRouteModels(routeModels, catalogs, errors = {}) {
+  const entries = Object.entries(routeModels ?? {});
+  const missing = [];
+  for (const [agent, models] of entries) {
+    if (errors[agent] !== undefined) continue;
+    for (const model of models) if (!(catalogs[agent] ?? []).includes(model)) missing.push(`${agent}/${model}`);
+  }
   if (missing.length > 0)
     return fail(
-      "codex-models",
-      `Route 表用到的模型不在 codex 目录：${missing.join("、")}`,
-      "在 ~/.codex/models.json 补对应条目（参照已装机器），或 flowctl routes set 换成已有模型",
+      "route-models",
+      `Route 表用到的模型不在对应 agent 目录：${missing.join("、")}`,
+      "codex 侧在 ~/.codex/models.json 补条目，claude 侧检查订阅/登录后重试；或 flowctl routes set 换成已有模型",
     );
-  return ok("codex-models", `Route 用到的模型齐全：${wanted.join("、")}`);
+  const listed = entries.flatMap(([agent, models]) => models.map((model) => `${agent}/${model}`)).join("、");
+  const unverified = entries.filter(([agent]) => errors[agent] !== undefined).map(([agent]) => agent);
+  if (unverified.length === entries.length)
+    return skip("route-models", `模型目录均未能查询（${unverified.map((agent) => errors[agent]).join("；")}），跳过核对`);
+  const note = unverified.length > 0 ? `（${unverified.join("、")} 的目录未能查询，未核对）` : "";
+  return ok("route-models", `Route 用到的模型齐全：${listed}${note}`);
+}
+
+// 对齐 flowctl preflight 的 HTTPS 凭证检查：https origin 且 URL 不自带凭证时必须有 credential
+// helper（preflight 在目标仓库查；doctor 在 orca-workflow 仓库的 origin 上近似机器状态——helper
+// 通常由 gh auth setup-git 配成全局）。SSH remote 或带凭证的 URL 不适用，返回 null。
+export function judgeCredentialHelper({ origin, helper } = {}) {
+  const trimmed = String(origin ?? "").trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    parsed = null;
+  }
+  if (!trimmed.startsWith("https://") || parsed?.password) return null;
+  return String(helper ?? "").trim()
+    ? ok("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 有 credential helper`)
+    : warn("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 没有 credential helper`, "run: gh auth setup-git");
 }
 
 // upstream 是 UPSTREAM 文件解析出的 { sha, version }；source 为 null 表示两条来源路线都没找到。
@@ -217,6 +244,13 @@ async function collectResults() {
     if (missing.length > 0)
       results.push(fail("git", `git 身份未配置：缺 ${missing.join("、")}`, "git config --global user.name <名字>；user.email 同理"));
     else results.push(ok("git", `身份 ${name} <${email}>`));
+    const origin = run("git", ["remote", "get-url", "origin"], { cwd: REPO_ROOT })?.stdout ?? "";
+    const helper =
+      origin.trim() === ""
+        ? ""
+        : run("git", ["config", "--get-urlmatch", "credential.helper", origin.trim()], { cwd: REPO_ROOT })?.stdout ?? "";
+    const credential = judgeCredentialHelper({ origin, helper });
+    if (credential !== null) results.push(credential);
   }
 
   if (run("gh", ["--version"]) === null)
@@ -262,24 +296,29 @@ async function collectResults() {
 
   if (routes === null) {
     // Route 表读不到时无法知道要核对哪些模型。
-  } else if (!orcaOk) {
-    results.push(skip("codex-models", "orca 不可用，跳过模型目录核对"));
   } else {
-    const codexModels = Object.values(routes.routes).filter((route) => route.agent === "codex").map((route) => route.model);
-    if (codexModels.length === 0) results.push(skip("codex-models", "Route 表没有 codex 条目，跳过核对"));
+    const byAgent = {};
+    for (const route of Object.values(routes.routes))
+      byAgent[route.agent] = [...new Set([...(byAgent[route.agent] ?? []), route.model])];
+    const agents = Object.keys(byAgent);
+    if (agents.length === 0) results.push(skip("route-models", "Route 表没有条目，跳过核对"));
+    else if (!orcaOk) results.push(skip("route-models", "orca 不可用，跳过模型目录核对"));
     else {
-      const catalog = run("orca", ["agent", "models", "--agent", "codex", "--json"]);
-      let ids = null;
-      let catalogError = "orca agent models 失败";
-      if (catalog !== null && catalog.code === 0) {
+      const catalogs = {};
+      const errors = {};
+      for (const agent of agents) {
+        const catalog = run("orca", ["agent", "models", "--agent", agent, "--json"]);
+        if (catalog === null || catalog.code !== 0) {
+          errors[agent] = "查询失败";
+          continue;
+        }
         try {
-          ids = JSON.parse(catalog.stdout).result.models.map((model) => model.id);
-          catalogError = null;
+          catalogs[agent] = JSON.parse(catalog.stdout).result.models.map((model) => model.id);
         } catch (error) {
-          catalogError = `无法解析输出：${error.message}`;
+          errors[agent] = `无法解析输出：${error.message}`;
         }
       }
-      results.push(judgeCodexModels(codexModels, ids ?? [], catalogError));
+      results.push(judgeRouteModels(byAgent, catalogs, errors));
     }
   }
 

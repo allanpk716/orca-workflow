@@ -7,7 +7,8 @@ import {
   judgeHomeEnv,
   judgeFlowSkill,
   judgeRoutes,
-  judgeCodexModels,
+  judgeRouteModels,
+  judgeCredentialHelper,
   judgeUpstream,
   doctorExitCode,
   renderResults,
@@ -68,15 +69,30 @@ test("judgeRoutes reports parse errors and summarises a healthy table", () => {
   assert.equal(empty.summary, "");
 });
 
-test("judgeCodexModels catches missing models and skips on catalog errors", () => {
-  const missing = judgeCodexModels(["glm-5.4", "glm-5.3-flash"], ["glm-5.3"]);
+test("judgeRouteModels checks every agent's catalog and degrades on query errors", () => {
+  const missing = judgeRouteModels({ codex: ["glm-5.4", "glm-5.3-flash"], claude: ["opus"] }, { codex: ["glm-5.3"], claude: ["opus", "sonnet"] }, {});
   assert.equal(missing.status, "fail");
-  assert.match(missing.summary, /glm-5.4/);
-  assert.equal(judgeCodexModels(["glm-5.3"], ["glm-5.3"], null).status, "ok");
-  assert.equal(judgeCodexModels(["glm-5.3"], [], "boom").status, "skip");
-  const empty = judgeCodexModels([], [], null);
+  assert.match(missing.summary, /codex\/glm-5\.4/);
+  assert.doesNotMatch(missing.summary, /claude\/opus/);
+  const good = judgeRouteModels({ codex: ["glm-5.3"], claude: ["opus"] }, { codex: ["glm-5.3"], claude: ["opus"] }, {});
+  assert.equal(good.status, "ok");
+  assert.match(good.summary, /claude\/opus/);
+  const partial = judgeRouteModels({ codex: ["glm-5.3"], claude: ["opus"] }, { codex: ["glm-5.3"] }, { claude: "查询失败" });
+  assert.equal(partial.status, "ok");
+  assert.match(partial.summary, /claude 的目录未能查询，未核对/);
+  assert.equal(judgeRouteModels({ codex: ["glm-5.3"] }, {}, { codex: "查询失败" }).status, "skip");
+  const empty = judgeRouteModels({ codex: [] }, { codex: [] }, {});
   assert.equal(empty.status, "ok");
-  assert.match(empty.summary, /齐全：$/);
+});
+
+test("judgeCredentialHelper mirrors preflight for https origins only", () => {
+  assert.equal(judgeCredentialHelper({ origin: "git@github.com:o/r.git", helper: "" }), null);
+  assert.equal(judgeCredentialHelper({ origin: "", helper: "" }), null);
+  assert.equal(judgeCredentialHelper({ origin: "https://user:pass@github.com/o/r", helper: "" }), null);
+  const noHelper = judgeCredentialHelper({ origin: "https://github.com/o/r.git", helper: "" });
+  assert.equal(noHelper.status, "warn");
+  assert.match(noHelper.fix, /gh auth setup-git/);
+  assert.equal(judgeCredentialHelper({ origin: "https://github.com/o/r.git", helper: "gh  \n" }).status, "ok");
 });
 
 test("judgeUpstream handles missing pin, missing source, and plugin version drift", () => {

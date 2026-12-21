@@ -8,7 +8,13 @@ export const LINE_LIMIT = 120;
 export const SKILL_MD_LIMIT = 150;
 export const SKILL_MARKDOWN_LIMIT = 600;
 
-const CODE_FILES = new Set(["skills/flow/flowctl.mjs", "install.sh", "uninstall.sh"]);
+const CODE_FILES = new Set([
+  "skills/flow/flowctl.mjs",
+  "skills/flow/tracker.mjs",
+  "skills/flow/tracker-github.mjs",
+  "install.sh",
+  "uninstall.sh",
+]);
 
 function normalizeRepoPath(value) {
   return String(value).replaceAll("\\", "/").replace(/^\.\//, "");

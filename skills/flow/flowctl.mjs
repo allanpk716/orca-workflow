@@ -6,6 +6,8 @@ import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { createTracker } from "./tracker.mjs";
+
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
@@ -304,8 +306,8 @@ function baseBranchMarker(baseBranch) {
   return `<!-- flow:base-branch=${baseBranch} -->`;
 }
 
-async function rememberBase(id, branch, gh = callGh) {
-  await gh(["issue", "comment", String(id), "--body", baseBranchMarker(branch)]);
+async function rememberBase(id, branch, tracker = trackerFor()) {
+  await tracker.addComment(id, baseBranchMarker(branch));
   return branch;
 }
 
@@ -823,45 +825,13 @@ function stageStartTime(flow, info) {
   return Number.isFinite(at) ? at : null;
 }
 
-async function dependencyStates(numbers, gh = callGh) {
+async function dependencyStates(numbers, tracker = trackerFor()) {
   if (numbers.length === 0) return { states: new Map(), error: null };
-  const variables = numbers.map((_, index) => `$number${index}:Int!`).join(",");
-  const aliases = numbers
-    .map(
-      (_, index) =>
-        `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ` +
-        `... on PullRequest { number state } }`,
-    )
-    .join(" ");
-  const query =
-    `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`;
-  const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
   try {
-    const repository = (await ghGraphql(query, values, gh))?.data?.repository ?? {};
-    return { states: dependencyStatesFrom(repository, numbers), error: null };
+    return { states: await tracker.issueStates(numbers), error: null };
   } catch (error) {
-    const repository = partialGraphqlRepository(error.message);
-    if (repository === null) return { states: new Map(), error: String(error.message).split("\n")[0] };
-    return { states: dependencyStatesFrom(repository, numbers), error: null };
+    return { states: new Map(), error: String(error.message).split("\n")[0] };
   }
-}
-
-function dependencyStatesFrom(repository, numbers) {
-  const states = new Map();
-  for (const [index, number] of numbers.entries()) {
-    const entry = repository[`n${index}`];
-    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
-  }
-  return states;
-}
-
-function partialGraphqlRepository(message) {
-  const text = String(message ?? "");
-  const start = text.indexOf('{"data"');
-  if (start === -1) return null;
-  const parsed = parseJson(text.slice(start));
-  const repository = parsed?.data?.repository;
-  return repository && typeof repository === "object" ? repository : null;
 }
 
 
@@ -1756,11 +1726,13 @@ export function dispatchTitle(flowId, action) {
 
 export function verifyLayers(paths, flowctlDiff = "") {
   const has = (re) => paths.some((file) => re.test(file));
+  const adapterDiff = /^[+-](?![+-]{2}).*\b(callOrca|callGh|callGit|captureTool|runProcess)\b/m.test(flowctlDiff);
   return {
-    l0: has(/^(skills\/flow\/flowctl\.mjs|install\.sh|uninstall\.sh|test\/)/),
+    l0: has(/^(skills\/flow\/(flowctl|tracker|tracker-github)\.mjs|install\.sh|uninstall\.sh|test\/)/),
     contract:
       has(/^(contract|test\/fixtures)\//) ||
-      /^[+-](?![+-]{2}).*\b(callOrca|callGh|callGit|captureTool|runProcess)\b/m.test(flowctlDiff),
+      has(/^skills\/flow\/tracker(-github)?\.mjs$/) ||
+      adapterDiff,
     tryStages: [
       ...new Set(paths.map((file) => /^skills\/flow\/stages\/(.+)\.md$/.exec(file)?.[1]).filter(Boolean)),
     ].sort(),
@@ -1869,6 +1841,8 @@ const captureTool =
   async (args, options = {}) =>
     capture(file, args, options);
 export const callGh = captureTool("gh");
+// Flow #91：flowctl 内部固定用 GitHub Tracker；后续票再接入选择逻辑。
+const trackerFor = (gh = callGh) => createTracker("github", { gh });
 const callGit = captureTool("git");
 export const gitEnvironment = () => {
   const env = { ...process.env };
@@ -1903,11 +1877,11 @@ export async function detectDefaultBranch(git = callGit, options = {}) {
   return DEFAULT_BASE_BRANCH;
 }
 
-async function resolveBaseBranch(flow, issue, { root, git = callGit, gh = callGh } = {}) {
+async function resolveBaseBranch(flow, issue, { root, git = callGit, tracker = trackerFor() } = {}) {
   const stored = flow?.baseBranch ?? issueBaseBranch(issue);
   if (stored) return stored;
   const baseBranch = await detectDefaultBranch(git, root === undefined ? {} : { cwd: root });
-  return rememberBase(flow?.id ?? issue?.number, baseBranch, gh);
+  return rememberBase(flow?.id ?? issue?.number, baseBranch, tracker);
 }
 
 export async function versionLabel(root = REPO_ROOT) {
@@ -1959,25 +1933,13 @@ export async function fetchRoutesCatalog(call = callOrca, { strict = false, requ
   return normalizeCatalog(installed, results.filter(Boolean));
 }
 
-async function viewIssue(flowId, gh = callGh) {
-  return JSON.parse(await gh(["issue", "view", String(flowId), "--json", "labels,state,body,title,url,comments"]));
+async function viewIssue(flowId, tracker = trackerFor()) {
+  return tracker.getIssue(flowId);
 }
 
-async function loadFlow(flowId, gh = callGh) {
-  const issue = await viewIssue(flowId, gh);
+async function loadFlow(flowId, tracker = trackerFor()) {
+  const issue = await viewIssue(flowId, tracker);
   return { issue, flow: flowFromIssue(flowId, issue) };
-}
-
-function issueEditArgs(id, add, remove = []) {
-  const labels = Array.isArray(add) ? add : [add];
-  return [
-    "issue",
-    "edit",
-    String(id),
-    "--add-label",
-    ...labels,
-    ...(remove.length > 0 ? ["--remove-label", remove.join(",")] : []),
-  ];
 }
 
 async function worktreeEntries(git = callGit) {
@@ -2039,19 +2001,19 @@ async function flowBranchLocation(flowId, git = callGit) {
 }
 
 export async function collectSnapshot(flowId, { gh = callGh, orca = callOrca, git = callGit } = {}) {
-  const { issue, flow } = await loadFlow(flowId, gh);
-  const baseBranch = await resolveBaseBranch(flow, issue, { git, gh });
+  const tracker = trackerFor(gh);
+  const { issue, flow } = await loadFlow(flowId, tracker);
+  const baseBranch = await resolveBaseBranch(flow, issue, { git, tracker });
   const state = designState(issue.comments);
   const sessions = await liveDesignSessions(flow, state.designSessions, flowId, { orca, git });
-  const [{ routes }, current, tickets, log, listedPr] = await Promise.all([
+  const [{ routes }, current, tickets, log, pr] = await Promise.all([
     readAndParseRoutes(),
     orca("orchestration", ["run-current", "--json"]),
-    fetchFlowTickets(flowId, gh, { body: true }),
+    fetchFlowTickets(flowId, tracker, { body: true }),
     flowLog(flowId, baseBranch, git),
-    flowPullRequest(flowId, gh),
+    tracker.findPullRequest(`flow-${flowId}`),
   ]);
-  const run = current?.runId ? { id: current.runId } : null,
-    pr = await openPrDetail(listedPr, gh);
+  const run = current?.runId ? { id: current.runId } : null;
   const worktree = await flowWorktree(flowId, git);
   const [pendingGate, taskResult, workerList, terminalList] = await Promise.all([
     run === null
@@ -2124,20 +2086,21 @@ export function parseWorkerCommits(log, flowId) {
   };
 }
 
-async function ghGraphql(query, variables, gh = callGh) {
-  const args = ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", `query=${query}`];
-  for (const [key, value] of Object.entries(variables ?? {}))
-    if (value !== null && value !== undefined) args.push("-F", `${key}=${value}`);
-  return JSON.parse(await gh(args));
+function ticketsFromTracker(rows) {
+  return (rows ?? []).map((row) => ({
+    number: row.number,
+    state: String(row.state ?? "").toLowerCase() === "closed" ? "closed" : "open",
+    ...(row.url ? { url: row.url } : {}),
+    ...(row.title ? { title: row.title } : {}),
+    skipped: (row.labels ?? []).includes("flow:skipped"),
+    human: (row.labels ?? []).includes("ready-for-human"),
+    blockedBy: row.blockedBy ?? [],
+    ...tradeoffTicketRound(row.body),
+  }));
 }
 
-async function fetchFlowTickets(flowId, gh = callGh, { body = false } = {}) {
-  const query =
-    "query($owner:String!,$name:String!,$number:Int!){" +
-    "repository(owner:$owner,name:$name){issue(number:$number){" +
-    `subIssues(first:100){nodes{number state url title ${body ? "body " : ""}` +
-    "labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
-  return ticketsFromGraphql(await ghGraphql(query, { number: flowId }, gh));
+async function fetchFlowTickets(flowId, tracker = trackerFor(), { body = false } = {}) {
+  return ticketsFromTracker(await tracker.listTickets(flowId, { body }));
 }
 
 function logNumbers(text, pattern) {
@@ -2148,40 +2111,7 @@ function countFlowCommits(log, flowId) {
   return log.split("\0").filter((body) => new RegExp(`#${flowId}([^0-9]|$)`).test(body)).length;
 }
 
-async function flowPullRequest(flowId, gh = callGh) {
-  const prs = JSON.parse(
-    await gh([
-      "pr",
-      "list",
-      "--head",
-      `flow-${flowId}`,
-      "--state",
-      "all",
-      "--json",
-      "number,url,state",
-      "--limit",
-      "1",
-    ]),
-  );
-  return prs[0] ?? null;
-}
 
-async function openPrDetail(listed, gh = callGh) {
-  return listed !== null && listed !== undefined && String(listed.state).toUpperCase() === "OPEN"
-    ? JSON.parse(await gh(["pr", "view", String(listed.number), "--json", PR_FIELDS]))
-    : listed;
-}
-
-async function listFlowIssues(label, gh = callGh) {
-  return JSON.parse(
-    await gh(["issue", "list", "--state", "open", "--label", label, "--json", "number,title,labels,url"]),
-  );
-}
-
-async function ticketSummary(flowId, gh = callGh) {
-  const value = parseJson(await gh(["api", `repos/{owner}/{repo}/issues/${flowId}`, "--jq", ".sub_issues_summary"]));
-  return { completed: Number(value?.completed ?? 0), total: Number(value?.total ?? 0) };
-}
 
 async function flowRunState(flowId, runList, worktree, orca) {
   if (worktree === null) return { handles: [], live: new Set(), liveRunIds: [] };
@@ -2245,7 +2175,7 @@ async function createWorktree(
   );
 }
 
-async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
+async function cleanupMergedFlow(flow, worktree, { orca, tracker, git }) {
   const branch = `flow-${flow.id}`;
   const steps = [
     [
@@ -2274,13 +2204,13 @@ async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
     [
       "更新标签",
       async () => {
-        await gh(issueEditArgs(flow.id, "flow:done", ["flow:ready"]));
+        await tracker.setLabels(flow.id, { add: "flow:done", remove: ["flow:ready"] });
       },
     ],
     [
       "关闭 issue",
       async () => {
-        await gh(["issue", "close", String(flow.id)]);
+        await tracker.closeIssue(flow.id);
       },
     ],
   ];
@@ -2294,23 +2224,23 @@ async function cleanupMergedFlow(flow, worktree, { orca, gh, git }) {
   return { ok: true };
 }
 
-async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
+async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit, cleanup = true } = {}) {
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
   const rows = [];
   for (const flow of flows)
     try {
-      const [tickets, worktree] = await Promise.all([ticketSummary(flow.id, gh), flowWorktree(flow.id, git)]);
+      const [tickets, worktree] = await Promise.all([tracker.ticketSummary(flow.id), flowWorktree(flow.id, git)]);
       const info = { tickets };
       if (flow.status === "active") {
-        const issue = await viewIssue(flow.id, gh),
+        const issue = await viewIssue(flow.id, tracker),
           state = designState(issue.comments);
         info.progress = parseProgress(issue.comments);
         const runState = await flowRunState(flow.id, runList, worktree, orca);
         const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
         const humans = marker
-          ? (await fetchFlowTickets(flow.id, gh)).filter(
+          ? (await fetchFlowTickets(flow.id, tracker)).filter(
               (ticket) => marker.tickets.includes(ticket.number) && String(ticket.state).toLowerCase() !== "closed",
             )
           : [];
@@ -2321,9 +2251,9 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
         info.designSessionHandle =
           state.designSessions.filter((session) => runState.live.has(session.handle)).at(-1)?.handle ?? null;
       } else {
-        info.pr = await openPrDetail(await flowPullRequest(flow.id, gh), gh);
+        info.pr = await tracker.findPullRequest(`flow-${flow.id}`);
         if (cleanup && flow.status === "ready" && String(info.pr?.state ?? "").toUpperCase() === "MERGED")
-          info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
+          info.cleanup = await cleanupMergedFlow(flow, worktree, { orca, tracker, git });
       }
       const state = flowState(flow, info);
       rows.push({ flow, info, steps: state.steps, status: state.status, state });
@@ -2348,21 +2278,24 @@ async function collectFlowRows(flows, { orca = callOrca, gh = callGh, git = call
 }
 
 export async function statusFlows(issues, io = {}) {
-  const rows = await collectFlowRows(issues.map((issue) => flowFromIssue(issue.number, issue)), io);
+  const rows = await collectFlowRows(issues.map((issue) => flowFromIssue(issue.number, issue)), {
+    ...io,
+    tracker: trackerFor(io.gh ?? callGh),
+  });
   return rows.map(({ flow, info, error }) =>
     error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
   );
 }
 
 export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
-  const { issue, flow } = await loadFlow(flowId, gh);
+  const tracker = trackerFor(gh);
+  const { issue, flow } = await loadFlow(flowId, tracker);
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
   if (flow.status === "active")
     throw new Error(`Flow #${flowId} 仍在运行，不能合并；下一步：等它到 flow:ready 后用 /flow merge ${flowId}`);
   if (flow.status !== "ready") throw new Error(`Flow #${flowId} 是 ${flow.status ?? "未知状态"}，不能合并`);
-  const listed = await flowPullRequest(flowId, gh);
-  if (listed === null) throw new Error(`Flow #${flowId} 未找到 PR，不能合并`);
-  const pr = await openPrDetail(listed, gh);
+  const pr = await tracker.findPullRequest(`flow-${flowId}`);
+  if (pr === null) throw new Error(`Flow #${flowId} 未找到 PR，不能合并`);
   const { state, draft, mergeable, ci } = prPrecheck(pr);
   if (state !== "OPEN")
     throw new Error(
@@ -2370,7 +2303,7 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
         ? `PR #${pr.number} 已合并；下一步：运行 /flow 完成清理：${pr.url}`
         : state === "CLOSED"
           ? `PR #${pr.number} 已关闭未合并；下一步：/flow resume ${flowId}：${pr.url}`
-          : `PR #${pr?.number ?? listed.number} 不是 OPEN（${state || "未知"}）；下一步：查看 ${pr?.url ?? listed.url}`,
+          : `PR #${pr.number} 不是 OPEN（${state || "未知"}）；下一步：查看 ${pr.url}`,
     );
   if (draft) throw new Error(`PR #${pr.number} 是 draft；下一步：先标记 ready，再 /flow merge ${flowId}：${pr.url}`);
   if (mergeable !== "MERGEABLE")
@@ -2385,9 +2318,9 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
         ? `CI 失败；下一步：查看 ${ci.url}`
         : `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`,
     );
-  await gh(["pr", "merge", String(pr.number), "--squash"]);
-  const [tickets, worktree] = await Promise.all([ticketSummary(flowId, gh), flowWorktree(flowId, git)]);
-  const cleanup = await cleanupMergedFlow(flow, worktree, { orca, gh, git });
+  await tracker.mergePullRequest(pr.number);
+  const [tickets, worktree] = await Promise.all([tracker.ticketSummary(flowId), flowWorktree(flowId, git)]);
+  const cleanup = await cleanupMergedFlow(flow, worktree, { orca, tracker, git });
   return [
     ...((pr?.statusCheckRollup ?? []).length === 0 ? [`PR #${pr.number} 无 CI，已通过前置检查`] : []),
     flowStatusLine(flow, { tickets, pr: { ...pr, state: "MERGED" }, cleanup }),
@@ -2406,15 +2339,18 @@ export async function collectStatus({
 }
 
 export async function statusModel({ orca = callOrca, gh = callGh, git = callGit, cleanup = true } = {}) {
+  const tracker = trackerFor(gh);
   const [active, ready, open] = await Promise.all([
-    ...["flow:active", "flow:ready"].map((label) => listFlowIssues(label, gh)),
-    openIssues(gh).catch((error) => ({ error: String(error.message).split("\n")[0] })),
+    ...["flow:active", "flow:ready"].map((label) => tracker.listIssues({ state: "open", label })),
+    tracker
+      .listIssues({ state: "open", withComments: true })
+      .catch((error) => ({ error: String(error.message).split("\n")[0] })),
   ]);
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()].sort(
     (left, right) => left.number - right.number,
   );
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
-  const rows = await collectFlowRows(flows, { orca, gh, git, cleanup });
+  const rows = await collectFlowRows(flows, { orca, tracker, git, cleanup });
   const actions = [],
     running = [],
     completed = [];
@@ -2471,7 +2407,7 @@ export async function statusModel({ orca = callOrca, gh = callGh, git = callGit,
     entry.body, ...(entry.comments ?? []).map((comment) => comment?.body ?? comment ?? ""),
   ])]));
   const dependencyNumbers = [...new Set([...dependenciesByNumber.values()].flat())].sort((left, right) => left - right);
-  const { states: dependencyStatus, error: waitingError } = await dependencyStates(dependencyNumbers, gh);
+  const { states: dependencyStatus, error: waitingError } = await dependencyStates(dependencyNumbers, tracker);
   const unresolvedDependency = (number) => {
     const state = dependencyStatus?.get(number);
     return state === undefined || state === null || state === "OPEN";
@@ -2561,48 +2497,7 @@ export function renderStatusText(model, { numbered = true } = {}) {
   return lines;
 }
 
-async function openIssues(gh = callGh) {
-  const query = `query($owner:String!,$name:String!,$after:String){
-    repository(owner:$owner,name:$name){
-      issues(first:100,states:OPEN,after:$after){
-        pageInfo{hasNextPage endCursor}
-        nodes{number title url body
-          comments(first:100){nodes{body}pageInfo{hasNextPage endCursor}}
-          labels(first:20){nodes{name}} parent{number}}
-      }
-    }
-  }`;
-  let cursor = null, nodes = [];
-  do {
-    const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;
-    nodes.push(...await Promise.all((page?.nodes ?? []).map((node) => completeIssueComments(node, gh))));
-    cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
-  } while (cursor !== null);
-  return nodes;
-}
-
-async function completeIssueComments(issue, gh = callGh) {
-  if (issue?.comments === undefined || issue?.comments === null || Array.isArray(issue.comments)) return issue;
-  let comments = issue.comments;
-  while (comments.pageInfo?.hasNextPage === true) {
-    const query = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
-      repository(owner:$owner,name:$name){issue(number:$number){
-        comments(first:100,after:$after){nodes{body}pageInfo{hasNextPage endCursor}}
-      }}
-    }`;
-    const next = (await ghGraphql(query, { number: issue.number, after: comments.pageInfo.endCursor }, gh))
-      ?.data?.repository?.issue?.comments;
-    comments = {
-      nodes: [...(comments.nodes ?? []), ...(next?.nodes ?? [])],
-      pageInfo: next?.pageInfo ?? { hasNextPage: false, endCursor: null },
-    };
-  }
-  return { ...issue, comments: comments.nodes ?? [] };
-}
-
 const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE", { hour12: false });
-
-const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
 
 const WATCH_WIDTH_LIMIT = 40;
 const WIDE_CHARACTER_RE = new RegExp(
@@ -2813,7 +2708,8 @@ export async function watchStatus({
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
-  const { issue, flow } = await loadFlow(flowId, gh);
+  const tracker = trackerFor(gh);
+  const { issue, flow } = await loadFlow(flowId, tracker);
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
   if (flow.status !== "active" && flow.status !== "ready")
     throw new Error(`Flow #${flowId} 是 ${flow.status ?? "未知状态"}，不能 stop`);
@@ -2826,7 +2722,7 @@ async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } 
   const remove = ["flow:active", "flow:ready"].filter((label) =>
     (issue.labels ?? []).some((entry) => (entry.name ?? entry) === label),
   );
-  await gh(issueEditArgs(flowId, "flow:stopped", remove));
+  await tracker.setLabels(flowId, { add: "flow:stopped", remove });
   const coordinator = handles.length > 0 ? "已关闭 Coordinator" : "Coordinator 不在线";
   return (
     `Flow #${flowId} 已停止：停了 ${workers} 个 Worker，${coordinator}，` +
@@ -2852,7 +2748,7 @@ async function flowWorkers(flowId, runList, worktree, orca) {
 
 export async function stopFlows(flowId, io = {}) {
   if (flowId !== null && flowId !== undefined) return [await stopFlow(flowId, io)];
-  const issues = await listFlowIssues("flow:active", io.gh ?? callGh);
+  const issues = await trackerFor(io.gh ?? callGh).listIssues({ state: "open", label: "flow:active" });
   if (issues.length === 0) return ["没有进行中的 Flow"];
   if (issues.length === 1) return [await stopFlow(issues[0].number, io)];
   return [...(await statusFlows(issues, io)), "有多个进行中的 Flow，请用 /flow stop <ID> 指定"];
@@ -2873,15 +2769,16 @@ export async function resumeFlow(
   { orca = callOrca, gh = callGh, git = callGit, launch = launchCoordinator, preflight: prepare = preflight } = {},
 ) {
   const { routes, root, text } = await prepare();
-  const { issue, flow } = await loadFlow(flowId, gh);
+  const tracker = trackerFor(gh);
+  const { issue, flow } = await loadFlow(flowId, tracker);
   const worktree = await flowWorktree(flowId, git);
   const branch = await flowBranchLocation(flowId, git);
-  const pr = await openPrDetail(flow.status === "ready" ? await flowPullRequest(flowId, gh) : null, gh);
+  const pr = flow.status === "ready" ? await tracker.findPullRequest(`flow-${flowId}`) : null;
   const { runList, state } = await flowRunContext(flowId, worktree, orca);
   const handles = state.handles;
   const refused = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch: flow.baseBranch });
   if (refused.refuse) throw new Error(refused.refuse);
-  const baseBranch = await resolveBaseBranch(flow, issue, { root, git, gh });
+  const baseBranch = await resolveBaseBranch(flow, issue, { root, git, tracker });
   const plan = resumePlan({ flow, pr, coordinatorHandles: handles, worktree, branch, baseBranch });
 
   if (plan.worktree === "remote")
@@ -2891,7 +2788,7 @@ export async function resumeFlow(
   const nextWorktree = await requiredFlowWorktree(flowId, git);
   const workers = await stopFlowWorkers(flowId, runList, nextWorktree, orca);
 
-  await gh(issueEditArgs(flowId, plan.labels.add, plan.labels.remove));
+  await tracker.setLabels(flowId, { add: plan.labels.add, remove: plan.labels.remove });
   await launch(flowId, issue.url, nextWorktree, routes);
   const origin =
     { keep: "保留", branch: "从本地分支重建", remote: "从远程分支重建" }[plan.worktree] ?? `从 ${baseBranch} 重建`;
@@ -3025,13 +2922,10 @@ async function execLaunchDesign(flowId, action) {
   const spec = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", "design.md"), "utf8"), values);
   const handle = (await launchTerminal(route, worktree, spec))?.outcome?.handle;
   if (!handle) throw new Error("agent launch receipt has no result.outcome.handle");
-  await callGh([
-    "issue",
-    "comment",
-    String(flowId),
-    "--body",
+  await trackerFor().addComment(
+    flowId,
     `<!-- flow:design-session handle=${handle} reason=${action.reason} -->\nDesign session 已启动（${action.reason}）`,
-  ]);
+  );
   return { handle, say: `Design session 已在 Orca 标签页启动（${formatRoute(route)}），请到该标签页参与讨论` };
 }
 
@@ -3051,13 +2945,9 @@ async function execCloseTicket(flowId, action) {
     .split("\n")
     .filter(Boolean)[0];
   if (commit === undefined) throw new Error(`flow-${flowId} 上没有引用 #${action.ticket} 的提交，按 Worker 失败处理`);
-  await callGh([
-    "issue",
-    "close",
-    String(action.ticket),
-    "--comment",
-    `已由 flow-${flowId} 的提交 ${commit.slice(0, 10)} 完成（Flow #${flowId}）`,
-  ]);
+  await trackerFor().closeIssue(action.ticket, {
+    comment: `已由 flow-${flowId} 的提交 ${commit.slice(0, 10)} 完成（Flow #${flowId}）`,
+  });
   return { ticket: action.ticket, commit, say: `票 #${action.ticket} 已关闭（${commit.slice(0, 10)}）` };
 }
 
@@ -3129,31 +3019,10 @@ async function execOpenGate(flowId, action) {
   return { gateId, say: "已开 Gate，请在本标签页回复" };
 }
 
-async function createIssue(issue, gh = callGh) {
-  const issueUrl = (
-    await gh([
-      "issue",
-      "create",
-      "--parent",
-      String(issue.parent),
-      "--title",
-      issue.title,
-      "--body",
-      issue.body,
-      "--label",
-      issue.labels.join(","),
-    ])
-  ).trim();
-  const ticket = Number(issueUrl.split("/").at(-1));
-  if (!Number.isInteger(ticket) || ticket <= 0)
-    throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
-  return { ticket, issueUrl };
-}
-
 export async function execResolveGate(
   flowId,
   action,
-  { gh = callGh, collect = collectSnapshot, orca = callOrca } = {},
+  { gh = callGh, tracker = trackerFor(gh), collect = collectSnapshot, orca = callOrca } = {},
 ) {
   const snapshot = await collect(flowId);
   const plan = resolveGatePlan(snapshot, action.choice);
@@ -3176,17 +3045,11 @@ export async function execResolveGate(
     const tickets = snapshot.tickets ?? [];
     const existing = plan.ticket === undefined ? undefined : findTradeoffTicket(tickets, flowId, gate.round);
     const created =
-      plan.ticket === undefined || existing !== undefined ? null : await createIssue(plan.ticket, gh);
-    const ticket = existing?.number ?? created?.ticket ?? null;
-    const ticketUrl = existing?.url ?? created?.issueUrl ?? null;
+      plan.ticket === undefined || existing !== undefined ? null : await tracker.createIssue(plan.ticket);
+    const ticket = existing?.number ?? created?.number ?? null;
+    const ticketUrl = existing?.url ?? created?.url ?? null;
     const comment = ticketUrl === null ? plan.comment : `${plan.comment}\n人工票：${ticketUrl}`;
-    await gh([
-      "issue",
-      "comment",
-      String(flowId),
-      "--body",
-      comment,
-    ]);
+    await tracker.addComment(flowId, comment);
     if (ticket !== null) {
       return { choice, ticket, say: plan.say };
     }
@@ -3204,7 +3067,7 @@ export async function execResolveGate(
   }
   if (choice === "skip") {
     const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
-    for (const number of numbers) await callGh(issueEditArgs(number, "flow:skipped"));
+    for (const number of numbers) await tracker.setLabels(number, { add: "flow:skipped" });
     return {
       choice,
       say: `已放下票 #${numbers[0]}${
@@ -3217,20 +3080,23 @@ export async function execResolveGate(
       }，其他票继续`,
     };
   }
-  await callGh(issueEditArgs(flowId, "flow:stopped", ["flow:active"]));
+  await tracker.setLabels(flowId, { add: "flow:stopped", remove: ["flow:active"] });
   return { choice, say: `用户选择：停止，Flow #${flowId} 已停止` };
 }
 
-export async function execCreateHumanTicket(flowId, action, { gh = callGh, collect = collectSnapshot } = {}) {
+export async function execCreateHumanTicket(
+  flowId,
+  action,
+  { gh = callGh, tracker = trackerFor(gh), collect = collectSnapshot } = {},
+) {
   const snapshot = await collect(flowId);
   const existing = findTradeoffTicket(snapshot.tickets ?? [], flowId, action.round);
-  const created = existing === undefined ? await createIssue(action.ticket, gh) : null;
-  const ticketUrl = existing?.url ?? created?.issueUrl;
-  if (ticketUrl !== undefined)
-    await gh(["issue", "comment", String(flowId), "--body", humanTicketComment(action, ticketUrl)]);
+  const created = existing === undefined ? await tracker.createIssue(action.ticket) : null;
+  const ticketUrl = existing?.url ?? created?.url;
+  if (ticketUrl !== undefined) await tracker.addComment(flowId, humanTicketComment(action, ticketUrl));
   if (existing !== undefined)
     return { ticket: existing.number, say: `人工票已存在：#${existing.number}，Flow 继续等它完成` };
-  return { ticket: created.ticket, say: `已建人工票 #${created.ticket}，Flow 会等它完成后再审查一轮` };
+  return { ticket: created.number, say: `已建人工票 #${created.number}，Flow 会等它完成后再审查一轮` };
 }
 
 async function execNotifyHuman(flowId, action) {
@@ -3240,14 +3106,14 @@ async function execNotifyHuman(flowId, action) {
     (action.tickets ?? []).map((number) => [number, blockedByHumans(tickets, [{ number }])]),
   );
   const body = renderAwaitHumanComment({ tickets: action.tickets, blockedBy });
-  await callGh(["issue", "comment", String(flowId), "--body", body]);
+  await trackerFor().addComment(flowId, body);
   return { tickets: action.tickets, say: `已在 Flow #${flowId} 提醒你完成人工票` };
 }
 
 async function execSetStage(flowId, stage) {
   const issue = await viewIssue(flowId);
   const remove = labelNames(issue).filter((name) => name.startsWith("stage:") && name !== `stage:${stage}`);
-  await callGh(issueEditArgs(flowId, `stage:${stage}`, remove));
+  await trackerFor().setLabels(flowId, { add: `stage:${stage}`, remove });
   // Design is over once implement starts; a tab the user already closed is fine.
   if (stage === "implement")
     for (const { handle } of designState(issue.comments).designSessions) {
@@ -3263,24 +3129,22 @@ async function execChangeRequest(flowId, action) {
   }
   const text = String(action?.text ?? "").trim();
   if (!text) throw new Error("change_request 需要 text");
-  await callGh([
-    "issue",
-    "comment",
-    String(flowId),
-    "--body",
+  await trackerFor().addComment(
+    flowId,
     `${CHANGE_REQUEST_MARKER}\n用户原话：\n\n${text
       .split("\n")
       .map((line) => `> ${line}`)
       .join("\n")}`,
-  ]);
+  );
   const { report } = await execSetStage(flowId, "design");
   return { stage: "design", say: "已记下新需求，Flow 回到 stage:design，将重开 Design session 修订规格和票", report };
 }
 
 async function execFinish(flowId) {
-  const pr = await flowPullRequest(flowId);
+  const tracker = trackerFor();
+  const pr = await tracker.findPullRequest(`flow-${flowId}`);
   const report = await writeProgress(flowId, { done: true }); // before flow:ready, which observers treat as final
-  await callGh(issueEditArgs(flowId, "flow:ready", ["flow:active"]));
+  await tracker.setLabels(flowId, { add: "flow:ready", remove: ["flow:active"] });
   // The PR Worker's tab outlives its report, and worker-stop is a no-op once settled: close the tab.
   await callOrca("orchestration", ["run-list", "--limit", "100", "--json"])
     .then(async (runList) => {
@@ -3341,11 +3205,9 @@ async function writeProgress(flowId, { done = false } = {}) {
   const commentId = Number(
     String(snapshot.progress?.commentUrl ?? "").match(/(?:issues\/comments\/|issuecomment-)(\d+)/)?.[1],
   );
-  const args =
-    commentId > 0
-      ? ["api", "-X", "PATCH", `repos/{owner}/{repo}/issues/comments/${commentId}`, "-f", `body=${body}`]
-      : ["issue", "comment", String(flowId), "--body", body];
-  await callGh(args);
+  const tracker = trackerFor();
+  if (commentId > 0) await tracker.editComment(commentId, body);
+  else await tracker.addComment(flowId, body);
   return text;
 }
 
@@ -3676,9 +3538,9 @@ async function preflight() {
     throw preflightFailure(`orca is unavailable or not running: ${error.message}`, "install/start Orca and retry");
   }
   try {
-    await capture("gh", ["auth", "status"], { timeout: 15_000 });
+    await trackerFor().check();
   } catch (error) {
-    throw preflightFailure(`gh auth status failed: ${error.message}`, "run: gh auth login, then gh auth setup-git");
+    throw preflightFailure(error.message, error.fix);
   }
   const home = process.env.HOME ?? "";
   await assertSymlink(path.join(home, ".claude", "skills", "flow"), "Claude flow skill");
@@ -3738,14 +3600,8 @@ async function preflight() {
     await callOrca("repo", ["add", "--path", root, "--json"]);
     console.log(`preflight: registered Orca repo ${root}`);
   }
-  const existing = new Set(
-    JSON.parse(await callGh(["label", "list", "--json", "name", "--limit", "200"])).map((label) => label.name),
-  );
-  for (const name of FLOW_LABELS)
-    if (!existing.has(name)) {
-      await callGh(["label", "create", name]);
-      console.log(`preflight: created label ${name}`);
-    }
+  for (const name of await trackerFor().ensureLabels(FLOW_LABELS))
+    console.log(`preflight: created label ${name}`);
   const warning = await upstreamWarning();
   if (warning) console.error(`warning: ${warning}`);
   return { routes, root, text };
@@ -3771,7 +3627,7 @@ export async function finishStart(
   { routes, root, text, git = callGit, gh = callGh, orca = callOrca, launch = launchCoordinator } = {},
 ) {
   const baseBranch = await detectDefaultBranch(git, { cwd: root });
-  await rememberBase(flowId, baseBranch, gh);
+  await rememberBase(flowId, baseBranch, trackerFor(gh));
   await createWorktree(flowId, root, { fromMain: true, baseBranch, orca, git });
   const worktree = await requiredFlowWorktree(flowId, git);
   await launch(flowId, issueUrl, worktree, routes);
@@ -3790,7 +3646,8 @@ async function runStart(kind, args = []) {
     )
       throw new Error(START_USAGE);
     const flowId = flowIdArgument(issueValue);
-    const issue = await viewIssue(flowId);
+    const tracker = trackerFor();
+    const issue = await viewIssue(flowId, tracker);
     const plan = adoptPlan({ issue, kind: requestedKind });
     if (plan.needKind) {
       console.log(`需要类型：#${flowId} 是功能还是修复？用 start adopt ${flowId} --kind feature|fix 重跑`);
@@ -3799,21 +3656,19 @@ async function runStart(kind, args = []) {
     }
     if (plan.refuse) throw new Error(plan.refuse);
     const prepared = await preflight();
-    await callGh(issueEditArgs(flowId, plan.labels.join(",")));
+    await tracker.setLabels(flowId, { add: plan.labels.join(",") });
     return finishStart(flowId, issue.url, plan.kind, prepared);
   }
   const description = args.join(" ").trim();
   if ((kind !== "feature" && kind !== "fix") || !description) throw new Error(START_USAGE);
   const prepared = await preflight();
   const title = description.length > 80 ? `${description.slice(0, 77)}…` : description;
-  const labels = flowLabels(kind).join(",");
-  const issueUrl = (
-    await callGh(["issue", "create", "--title", title, "--body", description, "--label", labels])
-  ).trim();
-  const flowId = Number(issueUrl.split("/").at(-1));
-  if (!Number.isInteger(flowId) || flowId <= 0)
-    throw new Error(`gh issue create returned an unexpected URL: ${issueUrl}`);
-  return finishStart(flowId, issueUrl, kind, prepared);
+  const created = await trackerFor().createIssue({
+    title,
+    body: description,
+    labels: flowLabels(kind),
+  });
+  return finishStart(created.number, created.url, kind, prepared);
 }
 
 async function runRoutes(command, args = []) {

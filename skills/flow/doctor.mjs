@@ -17,7 +17,7 @@ const REPO_ROOT = path.resolve(SKILL_DIR, "../..");
 
 // ---- 纯判断函数（test/doctor.test.mjs 覆盖；I/O 只在下面 collect 段出现） ----
 
-export const ok = (id, summary, extra = {}) => ({ id, status: "ok", summary, ...extra });
+export const ok = (id, summary) => ({ id, status: "ok", summary });
 export const warn = (id, summary, fix) => ({ id, status: "warn", summary, fix });
 export const fail = (id, summary, fix) => ({ id, status: "fail", summary, fix });
 export const skip = (id, summary) => ({ id, status: "skip", summary });
@@ -209,7 +209,7 @@ async function collectResults() {
 
   const gitVersion = run("git", ["--version"]);
   if (gitVersion === null || gitVersion.code !== 0)
-    results.push(fail("git", "git 不可用", "安装 git 并加入 PATH"));
+    results.push(fail("git", "git 不可用（未安装或查询超时）", "安装 git 并加入 PATH"));
   else {
     const name = run("git", ["config", "user.name"], { cwd: REPO_ROOT })?.stdout.trim() ?? "";
     const email = run("git", ["config", "user.email"], { cwd: REPO_ROOT })?.stdout.trim() ?? "";
@@ -220,7 +220,7 @@ async function collectResults() {
   }
 
   if (run("gh", ["--version"]) === null)
-    results.push(fail("gh", "gh CLI 不可用", "安装 GitHub CLI 后 gh auth login"));
+    results.push(fail("gh", "gh CLI 不可用（未安装或查询超时）", "安装 GitHub CLI 后 gh auth login"));
   else {
     const auth = run("gh", ["auth", "status"]);
     results.push(

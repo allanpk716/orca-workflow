@@ -21,7 +21,9 @@ test("parseVersionTag accepts v-prefixed and bare versions", () => {
 
 test("judgeNodeVersion flags old, broken, and current Node", () => {
   assert.equal(judgeNodeVersion("v18.20.4").status, "fail");
-  assert.equal(judgeNodeVersion("v22.1.0").status, "ok");
+  const good = judgeNodeVersion("v22.1.0");
+  assert.equal(good.status, "ok");
+  assert.match(good.summary, /v22\.1\.0（要求 >= v22）/);
   assert.equal(judgeNodeVersion("garbage").status, "fail");
 });
 
@@ -61,6 +63,9 @@ test("judgeRoutes reports parse errors and summarises a healthy table", () => {
   });
   assert.equal(good.status, "ok");
   assert.match(good.summary, /design=codex\/glm-5.4/);
+  const empty = judgeRoutes({ routes: { routes: {} } });
+  assert.equal(empty.status, "ok");
+  assert.equal(empty.summary, "");
 });
 
 test("judgeCodexModels catches missing models and skips on catalog errors", () => {
@@ -69,6 +74,9 @@ test("judgeCodexModels catches missing models and skips on catalog errors", () =
   assert.match(missing.summary, /glm-5.4/);
   assert.equal(judgeCodexModels(["glm-5.3"], ["glm-5.3"], null).status, "ok");
   assert.equal(judgeCodexModels(["glm-5.3"], [], "boom").status, "skip");
+  const empty = judgeCodexModels([], [], null);
+  assert.equal(empty.status, "ok");
+  assert.match(empty.summary, /齐全：$/);
 });
 
 test("judgeUpstream handles missing pin, missing source, and plugin version drift", () => {
@@ -92,8 +100,12 @@ test("renderResults prints fix hints and a tally", () => {
   const text = renderResults([
     { id: "node", status: "ok", summary: "v26.13.0" },
     { id: "gh", status: "fail", summary: "未登录", fix: "gh auth login" },
+    { id: "orca", status: "warn", summary: "不在 PATH", fix: "export PATH" },
+    { id: "codex-models", status: "skip", summary: "跳过" },
   ]);
   assert.match(text, /\[fail\] gh：未登录/);
   assert.match(text, /fix: gh auth login/);
-  assert.match(text, /checks: 2（1 ok \/ 1 fail）/);
+  assert.match(text, /\[warn\] orca：不在 PATH/);
+  assert.match(text, /\[skip\] codex-models：跳过/);
+  assert.match(text, /checks: 4（1 ok \/ 1 warn \/ 1 fail \/ 1 skip）/);
 });

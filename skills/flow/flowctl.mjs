@@ -2706,20 +2706,31 @@ async function mergeLocalFlow(flow, tracker, { orca, git }) {
         `主 checkout 有未提交或未跟踪改动，不能合并 Flow #${flow.id}；` +
           `下一步：先处理这些改动，再 /flow merge ${flow.id}`,
       );
+    const message = localMergeMessage(flow, await fetchFlowTickets(flow.id, tracker));
     await git(["switch", baseBranch], { cwd: root });
     await git(["merge", "--squash", `flow-${flow.id}`], { cwd: root });
     const staged = (await git(["diff", "--cached", "--name-only"], { cwd: root })).trim();
     if (staged !== "") {
       try {
-        await git(["commit", "--message", localMergeMessage(flow, await fetchFlowTickets(flow.id, tracker))], {
-          cwd: root,
-        });
+        await git(["commit", "--message", message], { cwd: root });
       } catch (error) {
-        await git(["reset", "--merge"], { cwd: root });
-        if (originalBranch !== "" && originalBranch !== baseBranch)
-          await git(["switch", originalBranch], { cwd: root });
+        const commitError = String(error.message).split("\n")[0];
+        const restoreErrors = [];
+        try {
+          await git(["reset", "--hard", "HEAD"], { cwd: root });
+        } catch (restoreError) {
+          restoreErrors.push(`reset：${String(restoreError.message).split("\n")[0]}`);
+        }
+        if (originalBranch !== "" && originalBranch !== baseBranch) {
+          try {
+            await git(["switch", originalBranch], { cwd: root });
+          } catch (restoreError) {
+            restoreErrors.push(`switch：${String(restoreError.message).split("\n")[0]}`);
+          }
+        }
+        const restoreDetail = restoreErrors.length === 0 ? "" : `；恢复原状失败：${restoreErrors.join("；")}`;
         throw new Error(
-          `提交被拒绝：${String(error.message).split("\n")[0]}；处理后重跑 /flow merge ${flow.id}`,
+          `提交被拒绝：${commitError}；处理后重跑 /flow merge ${flow.id}${restoreDetail}`,
         );
       }
     }

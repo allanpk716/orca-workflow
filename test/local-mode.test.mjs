@@ -806,6 +806,109 @@ test("local merge restores the checkout when the commit is rejected", async () =
   }
 });
 
+test("local merge restores the checkout when a hook edits files before rejecting", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(
+      path.join(root, ".git/hooks/pre-commit"),
+      "#!/bin/sh\nprintf 'hook\\n' > local.txt\necho 'hook rejected' >&2\nexit 1\n",
+    );
+    await fs.chmod(path.join(root, ".git/hooks/pre-commit"), 0o755);
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      try {
+        return await git(args, options.cwd ?? root);
+      } catch (error) {
+        throw new Error([error.stderr, error.stdout].filter(Boolean).join("\n").trim() || error.message);
+      }
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+    assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8").catch(() => "missing"), "missing");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge reports tracker read failures as themselves", async () => {
+  const { root, tracker } = await mergeableRepository();
+  const failingTracker = {
+    ...tracker,
+    listTickets: async () => {
+      throw new Error("tracker read failed");
+    },
+  };
+  try {
+    await git(["switch", "-c", "topic"], root);
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker: failingTracker,
+          git: async (args, options = {}) => git(args, options.cwd ?? root),
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /^Error: tracker read failed$/,
+    );
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal((await git(["status", "--porcelain"], root)).trim(), "");
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge keeps the commit failure when restoring fails", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await git(["switch", "-c", "topic"], root);
+    const gitIo = async (args, options = {}) => {
+      if (args[0] === "commit") throw new Error("hook rejected");
+      if (args[0] === "reset") throw new Error("reset failed");
+      return git(args, options.cwd ?? root);
+    };
+
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: gitIo,
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /提交被拒绝：hook rejected；处理后重跑 \/flow merge 1；恢复原状失败：reset：reset failed/,
+    );
+
+    assert.equal((await git(["rev-list", "--count", "main"], root)).trim(), "1");
+    assert.equal((await tracker.getIssue(1)).state, "OPEN");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("local conflict resume activates the rebase path without remote operations", async () => {
   const root = await readyRepository(true);
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());

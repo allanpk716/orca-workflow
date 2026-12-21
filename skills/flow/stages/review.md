@@ -16,9 +16,9 @@ Decisions already made in this Flow:
 
 Those decisions are settled. Do not raise them again as findings or tradeoffs.
 
-If this Flow has a tradeoff human ticket, read its comments as well:
-Find it from the matching `flow:gate` decision comment; its `人工票：` line has the ticket URL.
-problems reported there count as findings.
+If this Flow has a tradeoff human ticket, read its comments; problems reported
+there count as findings. Its URL is on the `人工票：` line of the matching
+`flow:gate` decision comment, and in the decision list above.
 
 Only when reviewing orca-workflow itself: in `skills/flow/flowctl.mjs`,
 `install.sh`, `uninstall.sh`, report any line within 120 characters that

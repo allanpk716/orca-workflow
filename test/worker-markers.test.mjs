@@ -194,6 +194,31 @@ test("parseReviewMarkers 宽容解析合法取舍块", () => {
   assert.deepEqual(marker.tradeoffBlock.lean, { index: 1, reason: "理由是复测能挡住新用户的问题。" });
 });
 
+test("parseReviewMarkers 宽容解析倾向行的自然写法", () => {
+  for (const leanLine of [
+    "倾向：选 1，理由是复测能挡住新用户的问题。",
+    "倾向：1。理由是复测能挡住新用户的问题。",
+    "倾向：选 1；理由是复测能挡住新用户的问题。",
+    "倾向：1；理由是复测能挡住新用户的问题。",
+  ]) {
+    const body = [
+      "<!-- flow:review round=1 findings=0 tradeoff=yes -->",
+      "<!-- flow:tradeoff -->",
+      "背景：安装文档还没在新机器复测。",
+      "1. 【改代码】补自动复测：把复测自动化。",
+      "2. 【不改】先直接合并：合并更快。",
+      leanLine,
+      "<!-- /flow:tradeoff -->",
+    ].join("\n");
+    const [marker] = parseReviewMarkers([{ body }]);
+    assert.deepEqual(
+      marker.tradeoffBlock.lean,
+      { index: 1, reason: "理由是复测能挡住新用户的问题。" },
+      leanLine,
+    );
+  }
+});
+
 test("parseReviewMarkers 遇到非法取舍块或 tradeoff=no 时返回 null", () => {
   const legal = [
     "<!-- flow:tradeoff -->",

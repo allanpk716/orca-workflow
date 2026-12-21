@@ -7,7 +7,9 @@ import {
   FAILURE_OPTIONS_STAGE,
   MAX_AUTO_FIX_ROUNDS,
   decideNext,
+  execCreateHumanTicket,
   flowTasks,
+  humanTicketComment,
   parseGateMarkers,
   parseReviewMarkers,
   parseRoutes,
@@ -210,6 +212,7 @@ function expectedHumanTicketAction(round = 3) {
   return {
     type: "create_human_ticket",
     round,
+    choice: "t1",
     ticket: {
       parent: 7,
       title: `flow-7 第 ${round} 轮取舍：人工复测`,
@@ -540,6 +543,59 @@ test("选人工选项但人工票缺失时补建人工票，不会直接开 PR",
   })), expectedHumanTicketAction());
 });
 
+test("人工票正文首行被删时按标题识别，不重复建票", () => {
+  const withoutMarker = { ...tradeoffTicket(3, "open"), tradeoffRound: undefined };
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [humanTradeoffReview(3)],
+    fixRounds: [1, 2],
+    gateChoices: [{ round: 3, choice: "t1" }],
+    tickets: [withoutMarker],
+  })), { type: "notify_human", tickets: [60], blocked: [] });
+  assert.deepEqual(decideNext(snapshot({
+    reviews: [humanTradeoffReview(3)],
+    fixRounds: [1, 2],
+    gateChoices: [{ round: 3, choice: "t1" }],
+    tickets: [{ ...withoutMarker, title: "flow-7 第 13 轮取舍：人工复测" }],
+  })), expectedHumanTicketAction());
+});
+
+test("补建人工票的回写评论能被 parseGateMarkers 读出票链接", () => {
+  const body = humanTicketComment({ round: 3, choice: "t1" }, "https://example.test/issues/61");
+  assert.deepEqual(parseGateMarkers([{ body }]), [
+    { round: 3, choice: "t1", url: null, ticketUrl: "https://example.test/issues/61" },
+  ]);
+});
+
+test("补建人工票时写回票链接；已有同名票不重复建票", async () => {
+  const ghCalls = [];
+  const gh = async (args) => {
+    ghCalls.push(args);
+    if (args[0] === "issue" && args[1] === "create") return "https://example.test/issues/61\n";
+    return "";
+  };
+  const created = await execCreateHumanTicket(7, expectedHumanTicketAction(), {
+    gh,
+    collect: async () => snapshot({ tickets: [] }),
+  });
+  assert.deepEqual(created, { ticket: 61, say: "已建人工票 #61，Flow 会等它完成后再审查一轮" });
+  assert.deepEqual(ghCalls.at(-1), [
+    "issue", "comment", "7", "--body",
+    "<!-- flow:gate round=3 choice=t1 -->\n人工票：https://example.test/issues/61",
+  ]);
+
+  ghCalls.length = 0;
+  const reused = await execCreateHumanTicket(7, expectedHumanTicketAction(), {
+    gh,
+    collect: async () => snapshot({ tickets: [{ ...tradeoffTicket(3, "open"), tradeoffRound: undefined }] }),
+  });
+  assert.deepEqual(reused, { ticket: 60, say: "人工票已存在：#60，Flow 继续等它完成" });
+  assert.equal(ghCalls.some((args) => args[1] === "create"), false);
+  assert.deepEqual(ghCalls.at(-1), [
+    "issue", "comment", "7", "--body",
+    "<!-- flow:gate round=3 choice=t1 -->\n人工票：https://example.test/issues/60",
+  ]);
+});
+
 test("取舍人工票开着时先提醒再等人工票，不派任何 Worker", () => {
   const withFindings = {
     reviews: [humanTradeoffReview(2, ["[重要] 安装步骤会配错 key（修复：小）"])],
@@ -730,15 +786,17 @@ test("review.md：摘要写明中文、约 40 字以内、用户可读且不堆�
 
 test("review.md：有取舍人工票时要读它的评论，里面报的问题算作 findings", async () => {
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
-  assert.match(spec, /^If this Flow has a tradeoff human ticket, read its comments as well:$/m);
-  assert.match(spec, /^problems reported there count as findings\.$/m);
+  assert.match(
+    spec,
+    /If this Flow has a tradeoff human ticket, read its comments; problems reported\s+there count as findings\./,
+  );
 });
 
 test("review.md：说明如何从 Gate 回写评论找到取舍人工票", async () => {
   const spec = await fs.readFile(new URL("../skills/flow/stages/review.md", import.meta.url), "utf8");
   assert.match(
     spec,
-    /^Find it from the matching `flow:gate` decision comment; its `人工票：` line has the ticket URL\.$/m,
+    /Its URL is on the `人工票：` line of the matching\s+`flow:gate` decision comment, and in the decision list above\./,
   );
 });
 

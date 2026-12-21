@@ -278,7 +278,7 @@ test("README's Route step separates the human choice from the agent command", as
   assert.ok(block, "README must have a human Route preset step");
   assert.match(block, /Route preset: claude/);
   assert.match(block, /codex or mixed/);
-  assert.match(block, /codex model id/);
+  assert.match(block, /codex provider and model id/);
   const agentRun = section.match(/node [^\n]+routes init (?:<preset>|claude\|codex\|mixed)/);
   assert.ok(agentRun, "README must show the agent-run routes init command");
   assert.ok(!section.includes("routes set coordinator codex glm-5.3-flash low"));
@@ -286,6 +286,35 @@ test("README's Route step separates the human choice from the agent command", as
   assert.ok(!section.includes("routes set review codex glm-5.3 high"));
   assert.ok(!section.includes("routes set diagnose codex glm-5.3 high"));
   assert.ok(!section.includes("routes set implement codex glm-5.3 high"));
+});
+
+test("README asks for the codex provider and model once, before writing provider config", async () => {
+  const section = installSection(await readFile("README.md"));
+  const presetBlock = humanBlocks(section, "Pick the Route preset")[0];
+  const providerBlock = humanBlocks(
+    section,
+    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
+  )[0];
+  assert.ok(presetBlock, "README must have a Route preset step");
+  assert.ok(providerBlock, "README must have a codex provider step");
+
+  assert.match(presetBlock, /codex provider and model id/);
+  assert.match(presetBlock, /catalog default applies when\s+only one model is configured/);
+  assert.doesNotMatch(presetBlock, /model id from your catalog/);
+  assert.match(providerBlock, /provider and model chosen in Step 5/);
+  assert.doesNotMatch(
+    providerBlock,
+    /Human does:[\s\S]*?choose the provider and model/,
+  );
+});
+
+test("README's install step points to its own routes init command", async () => {
+  const section = installSection(await readFile("README.md"));
+  const block = stepBlock(section, "[agent] Install the workflow");
+  assert.ok(block, "README must have an install workflow step");
+  assert.match(block, /decision from Step 5/);
+  assert.match(block, /command\s+shown above/);
+  assert.doesNotMatch(block, /command shown in Step 5/);
 });
 
 test("README's troubleshooting table carries the three ADR 0006 external pitfalls", async () => {

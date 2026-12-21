@@ -87,14 +87,14 @@ node --version    # must print v22 or later
 Agent tells the human: "Please pick a Route preset: claude (all Claude; cheap
 coordinator, Opus for judgment), codex (all codex with one model), or mixed
 (codex coordinator/implement, Claude judgment). If you choose codex or mixed,
-also tell me the codex model id from your catalog; otherwise I will use the
-catalog default."
+also tell me the codex provider and model id; the catalog default applies when
+only one model is configured."
 
 Human does: choose one of `claude`, `codex`, or `mixed` and, when needed, the
-codex model (cost and preference are the human's decision).
+codex provider and model (cost and preference are the human's decision).
 
-Confirm with: the human repeats the preset (and model); the agent records it
-and uses it in Steps 6, 7, 12, and 13.
+Confirm with: the human repeats the preset, provider, and model; the agent
+records them and uses them in Steps 6, 7, 12, and 13.
 
 ### Step 6. [人工] Install and sign in to Claude Code (claude/mixed)
 
@@ -179,10 +179,11 @@ UPSTREAM sha.
 
 ### Step 12. [人工] Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)
 
-Agent tells the human: "Please choose your codex provider and put the API key
-only in `~/.codex/config.toml`; I will write the non-secret configuration with
-a placeholder and stop while you replace it. The example below uses Zhipu GLM,
-but the pattern works for any OpenAI-compatible Responses provider."
+Agent tells the human: "Please put the API key only in
+`~/.codex/config.toml`; I will write the non-secret configuration for the
+provider and model chosen in Step 5 with a placeholder and stop while you
+replace it. The example below uses Zhipu GLM, but the pattern works for any
+OpenAI-compatible Responses provider."
 
 Agent does: before the human edits the file, write the non-secret
 `~/.codex/config.toml` with `<ZAI_API_KEY>` as the placeholder and write the
@@ -190,8 +191,8 @@ matching `~/.codex/models.json`; never put a real key in either file. Do this
 only when the chosen Route preset uses codex and codex does not already have
 a working provider.
 
-Human does: choose the provider and model, replace `<ZAI_API_KEY>` in
-`~/.codex/config.toml` with the real key, and run
+Human does: replace `<ZAI_API_KEY>` in `~/.codex/config.toml` with the real
+key, and run
 `chmod 600 ~/.codex/config.toml`. Do not put a real key in the repository or
 models.json. Codex also supports `env_key`, but Orca 1.4.316's `orcad` is
 not started from a login shell, so `~/.profile`/`~/.zprofile` do not reach its
@@ -272,9 +273,9 @@ git config core.hooksPath .githooks
 `install.sh` is idempotent and creates user-level skill symlinks for
 `~/.claude/skills/flow`, `~/.agents/skills/flow`, and the selected
 mattpocock-skills source. It does not create a Route table. When the Route
-table is missing it prints the human decision and `routes init` command shown
-in Step 5. The preset is already known by then, so run the `routes init`
-command above; skip it when `routes show` reports an existing table.
+table is missing it prints the decision from Step 5 and a `routes init`
+command. The preset is already known by then, so run the `routes init` command
+shown above; skip it when `routes show` reports an existing table.
 
 ### Step 14. [agent] Run the environment checks
 

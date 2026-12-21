@@ -57,6 +57,10 @@ _Avoid_: launcher profile, 档案, judgment model, worker model
 **Route table**:
 所有 Stage 的 Route 合在一起的、属于用户的设定。
 
+**Route preset**:
+预先拟好的一整张 Route table 模板（例如全用 Claude、全用 codex、两者混合），供用户首次配置时挑选；挑哪个由人决定，选定后写成用户自己的 Route table。
+_Avoid_: 默认表, default routes
+
 **Coordinator**:
 用便宜模型推进一个 Flow 的 agent：按 Route 派发下一 Stage、等它完成、转交结果、把要人决定的事交给用户。它不做判断。
 _Avoid_: orchestrator, 编排者, supervisor, 总控

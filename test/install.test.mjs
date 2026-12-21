@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { DEFAULT_ROUTES_TEXT, MATTPCCOCK_SKILLS } from "../skills/flow/flowctl.mjs";
+import { MATTPCCOCK_SKILLS } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
+const ROUTE_TABLE = ROUTE_TABLE_TEXT;
 
 async function git(args, cwd) {
   return new Promise((resolve, reject) => {
@@ -21,7 +23,7 @@ async function git(args, cwd) {
   });
 }
 
-async function commandStubs(root, { authStatusFails = false } = {}) {
+async function commandStubs(root, { authStatusFails = false, catalogFails = false } = {}) {
   const bin = path.join(root, "bin");
   const orca = path.join(bin, "orca");
   const gh = path.join(bin, "gh");
@@ -29,7 +31,15 @@ async function commandStubs(root, { authStatusFails = false } = {}) {
   await fs.writeFile(orca, [
     "#!/bin/sh",
     'case "$*" in',
-    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[]}}\' ;;',
+    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[{"id":"claude"},{"id":"codex"},{"id":"pi"}]}}\' ;;',
+    '  "agent models --agent "*)',
+    "    if [ \"$catalog_fails\" = yes ]; then echo 'model catalog unavailable' >&2; exit 3; fi",
+    '    case "$*" in',
+    '      "agent models --agent claude --json") echo \'{"ok":true,"result":{"agent":"claude","models":[{"id":"sonnet","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]},{"id":"opus","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}\' ;;',
+    '      "agent models --agent codex --json") echo \'{"ok":true,"result":{"agent":"codex","models":[{"id":"glm-5.3","isDefault":true,"efforts":[{"value":"low"},{"value":"high"},{"value":"max"}]}]}}\' ;;',
+    '      "agent models --agent pi --json") echo \'pi catalog unavailable\' >&2; exit 3 ;;',
+    "    esac",
+    "    ;;",
     '  "repo show --repo path:"*) echo \'{"ok":true,"result":{}}\' ;;',
     "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
     "esac",
@@ -129,7 +139,13 @@ function gitConfigEnv(entries) {
 }
 
 async function preflightInRepository(env, repo, gitEntries = GIT_IDENTITY, stubs = {}) {
-  const bin = await commandStubs(env.root, stubs);
+  const { routeTable = ROUTE_TABLE, ...commandStubsOptions } = stubs;
+  if (routeTable !== null) {
+    const routes = path.join(env.config, "orca-workflow", "routes");
+    await fs.mkdir(path.dirname(routes), { recursive: true });
+    await fs.writeFile(routes, routeTable, "utf8");
+  }
+  const bin = await commandStubs(env.root, commandStubsOptions);
   await fs.writeFile(path.join(env.root, "empty-git-config"), "");
   return run(
     ["preflight"],
@@ -137,12 +153,92 @@ async function preflightInRepository(env, repo, gitEntries = GIT_IDENTITY, stubs
       HOME: env.home,
       XDG_CONFIG_HOME: env.config,
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      catalog_fails: commandStubsOptions.catalogFails ? "yes" : "no",
       ...isolatedGitConfig(env.root),
       ...gitConfigEnv(gitEntries),
     },
     repo,
   );
 }
+
+test("preflight asks for a Route preset when the Route table is missing", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await targetRepository(env.root, "git@github.com:example/x.git");
+    const preflight = await preflightInRepository(env, repo, GIT_IDENTITY, { routeTable: null });
+    const routes = path.join(env.config, "orca-workflow", "routes");
+
+    assert.equal(preflight.code, 1);
+    assert.equal(preflight.stderr, [
+      `flowctl: Route table missing: ${routes}`,
+      `fix: ask the user to pick a Route preset (claude, codex, mixed), then run: node ${flowctl} routes init <preset> [--codex-model <id>]`,
+      "",
+    ].join("\n"));
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight rejects a Route model that is not in the Orca catalog", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await targetRepository(env.root, "git@github.com:example/x.git");
+    const preflight = await preflightInRepository(
+      env,
+      repo,
+      GIT_IDENTITY,
+      { routeTable: ROUTE_TABLE.replace("design = claude / opus / high", "design = claude / unknown") },
+    );
+
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /flowctl: route design: agent "claude" does not have model "unknown"/);
+    assert.match(
+      preflight.stderr,
+      new RegExp(`fix: run: node ${flowctl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} routes set design <agent> <model> \\[effort\\] \\(list choices: node .* routes menu --json\\)`),
+    );
+    assert.doesNotMatch(preflight.stderr, /routes set design claude unknown/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight rejects an unsupported Route effort", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await targetRepository(env.root, "git@github.com:example/x.git");
+    const preflight = await preflightInRepository(
+      env,
+      repo,
+      GIT_IDENTITY,
+      { routeTable: ROUTE_TABLE.replace("coordinator = claude / sonnet / low", "coordinator = claude / sonnet / max") },
+    );
+
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /flowctl: route coordinator: claude\/sonnet does not support effort "max"/);
+    assert.match(preflight.stderr, /fix: run: node .* routes set coordinator claude sonnet \(list choices: node .* routes menu --json\)/);
+    assert.doesNotMatch(preflight.stderr, /routes set coordinator claude sonnet \[effort\]/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight fails when the Orca model catalog cannot be read", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await targetRepository(env.root, "git@github.com:example/x.git");
+    const preflight = await preflightInRepository(env, repo, GIT_IDENTITY, { catalogFails: true });
+
+    assert.equal(preflight.code, 1);
+    assert.match(preflight.stderr, /flowctl: cannot read the Orca model catalog: /);
+    assert.match(preflight.stderr, /fix: start Orca and retry/);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
 
 test("install creates, updates, is idempotent, and uninstall removes only owned links", async () => {
   const env = await environment();
@@ -154,7 +250,10 @@ test("install creates, updates, is idempotent, and uninstall removes only owned 
     assert.match(first.stdout, /create: .*\.claude\/skills\/flow/);
     assert.match(first.stdout, /update: .*\.agents\/skills\/grilling/);
     assert.equal(await fs.readlink(path.join(env.home, ".agents", "skills", "grilling")), path.join(env.plugin, "skills", "mattpocock", "grilling"));
-    assert.equal(await fs.readFile(path.join(env.config, "orca-workflow", "routes"), "utf8"), DEFAULT_ROUTES_TEXT);
+    const routes = path.join(env.config, "orca-workflow", "routes");
+    await assert.rejects(fs.stat(routes));
+    await fs.mkdir(path.dirname(routes), { recursive: true });
+    await fs.writeFile(routes, ROUTE_TABLE_TEXT, "utf8");
 
     const second = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
     assert.equal(second.code, 0);
@@ -178,7 +277,49 @@ test("install creates, updates, is idempotent, and uninstall removes only owned 
       await assert.rejects(fs.readlink(path.join(env.home, ".agents", "skills", name)));
     }
     await fs.stat(path.join(env.home, ".agents", "skills", "real"));
-    await fs.stat(path.join(env.config, "orca-workflow", "routes"));
+    await fs.stat(routes);
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("install asks the human for a Route preset instead of creating a Route table", async () => {
+  const env = await environment();
+  try {
+    const result = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const routes = path.join(env.config, "orca-workflow", "routes");
+    const flowctlPath = path.resolve("skills/flow/flowctl.mjs");
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(
+      result.stdout.endsWith(
+        [
+          `Route table not created: ${routes}`,
+          `[人工] ask the user to pick a Route preset (claude, codex, mixed), then run: node ${flowctlPath} routes init <preset> [--codex-model <id>]`,
+        ].join("\n") + "\n",
+      ),
+      result.stdout,
+    );
+    await assert.rejects(fs.stat(routes));
+  } finally {
+    await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("install skips an existing Route table and leaves its contents unchanged", async () => {
+  const env = await environment();
+  try {
+    const first = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    assert.equal(first.code, 0, first.stderr);
+    const routes = path.join(env.config, "orca-workflow", "routes");
+    await fs.mkdir(path.dirname(routes), { recursive: true });
+    await fs.writeFile(routes, "coordinator = claude / sonnet / low\n", "utf8");
+
+    const second = await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+
+    assert.equal(second.code, 0, second.stderr);
+    assert.match(second.stdout, new RegExp(`^skip: ${routes.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.equal(await fs.readFile(routes, "utf8"), "coordinator = claude / sonnet / low\n");
   } finally {
     await fs.rm(env.root, { recursive: true });
   }
@@ -204,7 +345,6 @@ test("install and preflight use the fixed checkout when the plugin registry is a
     for (const name of MATTPCCOCK_SKILLS) {
       assert.equal(await fs.readlink(path.join(env.home, ".agents", "skills", name)), path.join(env.checkout, "skills", "mattpocock", name));
     }
-    assert.equal(await fs.readFile(path.join(env.config, "orca-workflow", "routes"), "utf8"), DEFAULT_ROUTES_TEXT);
 
     const repo = await targetRepository(env.root, "https://github.com/example/x.git");
     const preflight = await preflightInRepository(env, repo, [...GIT_IDENTITY, HTTPS_CREDENTIAL_HELPER]);

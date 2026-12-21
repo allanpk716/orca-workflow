@@ -14,6 +14,7 @@ status: accepted
 - **L3**：玩具仓库上的冒烟 Flow，所有 Stage 都用最便宜的 Route，讨论阶段用预先写好的回答，目标 10 分钟以内。只有剧本改了才跑。
 
 L2 和 L3 交给后台 worker 跑，不阻塞用户。
+多个后台命令在同一个 runner 里逐个运行，不并行，避免并发打爆模型端点和 GitHub API 额度（#102）。
 
 ## Considered Options
 

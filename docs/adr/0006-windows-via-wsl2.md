@@ -49,3 +49,70 @@ train3060 start→merge 18m47s。
 - Orca 1.4.316 的 CLI 没有 `host add`，添加 WSL host 只能在 GUI 里完成。
 
 另记录：非交互 shell 的 PATH 在代跑 preflight 时再次出现，判定为代跑链路问题，不计入。
+
+### 2026-12-21（Flow #84 冷启动验收，#87）
+
+train3060 新建干净发行版 `Ubuntu-24.04-2`（机器已有同名发行版，故 `wsl --install -d
+Ubuntu-24.04 --name Ubuntu-24.04-2`；建默认用户与 wsl.conf 由驱动者以 root 代跑），
+Orca for Windows 里经 `orca computer`（accessibility 自动化）完成"添加 WSL 发行版"，
+随后在该 host 的 Orca 终端里开全新 codex 会话，只给 flow-84 分支 README，由它从
+Step 3 接手。除 `[人工]` 步（gh 认证、git identity、Route preset、API key 写入，
+全部由驱动者代答/代做）外，出现以下介入点；preflight 与玩具 Flow 本身通过。
+
+| 机器 | Windows | WSL | Orca for Windows | codex | node | gh | orca-workflow | 用时 | 结论 |
+|---|---|---|---|---|---|---|---|---|---|
+| train3060 | Windows 10 Pro 22H2 (19045) | Ubuntu 24.04.5（新发行版 Ubuntu-24.04-2） | 1.4.316 | 0.164.0 | v22.24.0（nvm） | 2.108.0 | `4b2dd09`（Flow #84 分支） | 安装（Step 3→14）12m；玩具 Flow start→merge 9m | 有问题（缺陷见下与 #87 评论；`preflight: ok` 与 Flow 通过） |
+
+玩具 Flow：flow-toy-wsl29 #12 → 设计拆票 #13 → 实现（commit 0e79a693）→ 审查 →
+PR #14 → `$flow merge`（squash 合并、清理）。doctor 12/12 ok，L0 401/401。
+
+发现（README 与本仓库缺陷，明细见 #87 评论）：
+
+1. README Step 4 的 `curl …install.sh | sh` 被 nvm v0.40.3 拒绝（要求 pipe 给 bash）。
+2. Bootstrap 顺序在 WSL 上断裂：新 host 无任何 agent CLI 且 Orca 不自动部署，第一个
+   codex 会话本身依赖 Step 10 的 provider 配置才能工作。
+3. Step 10 的 env_key 方案与 Orca 探测不兼容：orcad 非 login shell 启动，读不到
+   `~/.profile` 的 `ZAI_API_KEY`，`orca agent models` 报 provider signed out；agent 按
+   README 把 bearer token 改成 env_key 会让 preflight 失败（本机保留
+   `experimental_bearer_token` 的完整配置才能通过探测）。
+4. Step 10 的 models.json 最小示例不被 codex 0.164 接受；需完整 catalog 结构
+   （`supported_reasoning_levels` 为对象数组、含 `context_window` 等字段）。
+5. flowctl `routes init` 在 `~/.config/orca-workflow/` 不存在时 ENOENT 崩溃
+   （#85 引入，未建父目录；本次由 agent 自行 mkdir 绕过）。
+
+另记（验收 harness 现象，不计 README 缺陷）：
+
+- codex sandbox 逐命令批准；doctor/preflight 的 gh 探测在未批准的 sandbox 网络下
+  报假阴性（logged out），需 `bash -lc` 或批准后运行。
+- Orca `terminal send` 偶发丢失长文本消息（短消息稳定；重发即达）。
+- WSL 下 `~/.profile` 写 API key 的做法实测有效：新开 Orca 终端
+  `printenv ZAI_API_KEY` 为 set（验收点确认）。
+
+### 2026-12-21（Flow #84 复测，7407e86）
+
+#87 之后的审查修复改动了 Bootstrap 顺序、Step 5 Route preset 位置、Step 7 WSL `gh`
+tarball 安装和 Step 12 key 机制（`experimental_bearer_token`），本次在 train3060
+新建干净发行版 `Ubuntu-24.04-3` 复测。flow-84 未推 GitHub，经本地 bundle clone 到
+`~/orca-workflow` 后把 origin 指回 GitHub（预期偏离）。驱动者按 Bootstrap order 先做
+Step 4、codex 0.164.0 与 Step 12，再在该 host 的 Orca 终端开全新 codex 会话、只给
+README，由它从 Step 3 接手。`[人工]` 步（Route preset 选 codex、gh 认证、git identity、
+API key）由驱动者代答/代做，gh 凭证与 key 从 `Ubuntu-24.04-2` 复制。
+
+| 机器 | Windows | WSL | Orca for Windows | codex | node | gh | orca-workflow | 用时 | 结论 |
+|---|---|---|---|---|---|---|---|---|---|
+| train3060 | Windows 10 Pro 22H2 (19045) | Ubuntu 24.04.5（新发行版 Ubuntu-24.04-3） | 1.4.316 | 0.164.0 | v22.24.0（nvm） | 2.108.0 | `7407e86`（Flow #84 分支） | Bootstrap→Step 15 约 7m；最小玩具 Flow 约 3m30s | 通过 |
+
+结果：无救援，无 README 缺陷。agent 从 Step 3 接手时只核对已完成项；在 Step 5 停下
+请人选 preset，codex preset 下正确跳过 Step 6、11；`gh` tarball 装到 `~/.local/bin`
+无需 sudo，新 login shell 可找到；`install.sh` 缺表提示 → `routes init codex` 成功；
+doctor 12/12 ok，L0 413/413，`preflight: ok`（含 Route 模型目录校验）。最小玩具 Flow
+flow-toy-wsl29 #15 启动 Coordinator 后 stop 成功，未继续设计、实现或合并。
+
+Step 12 补测：首轮的 codex 配置是从旧发行版整份复制的，随后把 `~/.codex/config.toml`
+与 `models.json` 换成 README 示例原文（diff 证明只差 key 一行），`orca agent models
+--agent codex --json` 返回 `glm-5.3`，`codex exec` 真实调用返回正常，`preflight: ok`。
+#87 记录的 Step 10 env_key 与 models.json 示例问题至此确认已修复。
+
+另记（harness 现象，不计 README 缺陷）：非交互 `bash -lc` 不加载 nvm（Ubuntu
+`.bashrc` 非交互早退）；codex 0.164.0 提示 PATH 上无 bubblewrap，改用内置版本，不影响运行。
+未覆盖：macOS 的 `gh` release zip 回退路径（WSL 上无法验证）。

@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { DEFAULT_ROUTES_TEXT, collectSnapshot } from "../skills/flow/flowctl.mjs";
+import { collectSnapshot } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -21,7 +22,7 @@ function flowIssue() {
 
 test("collectSnapshot：git log 出错时经自身 rejection 抛出，不产生未处理的 rejection", async () => {
   const routesFile = path.join(os.tmpdir(), `flow-snapshot-routes-${process.pid}-${Date.now()}`);
-  await fs.writeFile(routesFile, DEFAULT_ROUTES_TEXT, "utf8");
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
   const previousRoutes = process.env.FLOW_ROUTES_FILE;
   process.env.FLOW_ROUTES_FILE = routesFile;
   const rejections = [];

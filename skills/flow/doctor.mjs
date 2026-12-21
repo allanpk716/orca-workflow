@@ -75,8 +75,14 @@ export function judgeFlowSkill(scope, kind, matchesRepo = false) {
 }
 
 export function judgeRoutes({ error, routes } = {}) {
+  const flowctl = path.join(SKILL_DIR, "flowctl.mjs");
   if (error !== undefined)
-    return fail("routes", `Route 表不可用：${error}`, "在 orca-workflow 仓库根目录运行 ./install.sh 重建默认表，或修复后重试");
+    return fail(
+      "routes",
+      `Route 表不可用：${error}`,
+      "ask the user to pick a Route preset (claude, codex, mixed), then run: " +
+        `node ${flowctl} routes init <preset> [--codex-model <id>]`,
+    );
   const lines = Object.entries(routes.routes).map(([key, route]) => `${key}=${route.agent}/${route.model}`);
   return ok("routes", lines.join("，"));
 }

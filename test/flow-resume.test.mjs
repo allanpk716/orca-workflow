@@ -5,19 +5,19 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
-  DEFAULT_ROUTES_TEXT,
   decideNext,
   parseRoutes,
   resumeFlow,
   resumePlan,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
 }
 
 const WORKTREE = "/worktrees/flow-7";
-const routes = parseRoutes(DEFAULT_ROUTES_TEXT);
+const routes = parseRoutes(ROUTE_TABLE_TEXT);
 const runList = json("orca-run-list-flow.json");
 const runShow = json("orca-run-show-flow.json");
 const workerList = json("orca-worker-list-flow.json");
@@ -163,7 +163,7 @@ test("resume 到 stage:diagnose：没有诊断标记时重新派发", () => {
 test("resume 到 stage:implement：新 Run 没有任务时重新派发", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "implement" } })), {
     type: "dispatch", stage: "implement", attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -172,7 +172,7 @@ test("resume 到 stage:review：round=1 findings=2 派发修复", () => {
     flow: { stage: "review" }, reviews: [{ round: 1, findings: 2, tradeoff: false }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -186,7 +186,7 @@ test("resume 到 stage:review：没有标记时重新派发", () => {
 test("resume 到 stage:pr：PR 已关闭时重新派发 PR Worker", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "CLOSED" } })), {
     type: "dispatch", stage: "pr", attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -197,7 +197,7 @@ test("resume 到 stage:pr：PR OPEN 且可合并时 finish", () => {
 test("resume 到 stage:pr：PR OPEN 冲突时派 rebase Worker", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { stage: "pr" }, pr: { state: "OPEN", mergeable: "CONFLICTING" } })), {
     type: "dispatch", stage: "pr", rebase: true, attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -211,7 +211,7 @@ test("resume 快照：旧 Run 的任务不出现在新 Run 任务里", () => {
   assert.equal(newSnapshot.tasks.includes(oldRunTask), false);
   assert.deepEqual(decideNext(newSnapshot), {
     type: "dispatch", stage: "implement", attempt: 1,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -241,7 +241,7 @@ function makeIo({
     calls,
     preflight: async () => {
       record("preflight", "preflight", []);
-      return { routes, root: "/repo", text: DEFAULT_ROUTES_TEXT };
+      return { routes, root: "/repo", text: ROUTE_TABLE_TEXT };
     },
     launch: async (...args) => record("launch", "launch", args),
     orca: async (command, args) => {
@@ -304,6 +304,25 @@ test("resumeFlow：先停遗留 Worker，再改标签，最后启动 Coordinator
   assert.equal(lines.includes("Worktree: /worktrees/flow-7（保留）"), true);
   assert.equal(lines.includes("Stage: implement"), true);
   assert.equal(lines.includes("Workers stopped: 1"), true);
+});
+
+test("resumeFlow：preflight 未带文本时读取实际 Route table", async () => {
+  const root = mkdtempSync(join(tmpdir(), "flow-resume-routes-"));
+  const file = join(root, "routes");
+  writeFileSync(file, ROUTE_TABLE_TEXT, "utf8");
+  const previous = process.env.FLOW_ROUTES_FILE;
+  process.env.FLOW_ROUTES_FILE = file;
+  try {
+    const io = makeIo();
+    io.preflight = async () => ({ routes, root: "/repo" });
+    const lines = await resumeFlow(7, io);
+
+    assert.deepEqual(lines.slice(lines.indexOf("Routes:") + 1, -1), ROUTE_TABLE_TEXT.split("\n"));
+  } finally {
+    if (previous === undefined) delete process.env.FLOW_ROUTES_FILE;
+    else process.env.FLOW_ROUTES_FILE = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("resumeFlow：ready 且 PR 冲突时补查 mergeable 并去掉 flow:ready", async () => {

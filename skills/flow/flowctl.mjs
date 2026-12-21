@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1691,21 +1692,26 @@ async function waitGlobalQueue({
   random,
   sleep,
   now,
+  timeoutMs,
 }) {
-  for (;;) {
+  const commandStartedAt = now();
+  while (now() - commandStartedAt < timeoutMs) {
     await markQueue(flowId, worktree);
     const usage = await globalUsage();
     if (!usage.full) return { type: "timeout" };
     const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
     const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
-    const segmentMs = Math.min(pollMs, remaining);
-    const startedAt = now();
+    const waitRemaining = timeoutMs - (now() - commandStartedAt);
+    const segmentMs = Math.min(pollMs, remaining, waitRemaining);
+    const checkStartedAt = now();
     const result = await check(segmentMs);
     if (result.type !== "timeout") return result;
-    const consumed = now() - startedAt;
+    const consumed = now() - checkStartedAt;
     await sleep(Math.max(0, segmentMs - consumed));
     if (reportWaitMs(previous?.reportedAt, intervalMs, now()) <= 0) return { type: "report_due" };
+    if (now() - commandStartedAt >= timeoutMs) return { type: "timeout" };
   }
+  return { type: "timeout" };
 }
 
 export function normalizeCheckResult(result) {
@@ -2375,7 +2381,8 @@ async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
 }
 
 export function flowStateDir() {
-  const stateHome = process.env.XDG_STATE_HOME ?? `${process.env.HOME ?? ""}/.local/state`;
+  const home = process.env.HOME || os.userInfo().homedir;
+  const stateHome = process.env.XDG_STATE_HOME || path.join(home, ".local/state");
   return path.join(stateHome, "orca-workflow");
 }
 
@@ -2495,6 +2502,46 @@ async function acquireDispatchLock({ stateDir = flowStateDir(), now = Date.now }
 
 async function releaseDispatchLock({ stateDir = flowStateDir() } = {}) {
   await fs.rm(path.join(stateDir, "dispatch.lock"), { recursive: true, force: true });
+}
+
+async function releaseDispatchReservation(reservation) {
+  if (reservation?.held !== true) return;
+  await releaseDispatchLock();
+  reservation.held = false;
+}
+
+async function queuedDispatchResult(flowId, worktree, usage, workerLimit) {
+  await markQueued(flowId, worktree);
+  const running = usage?.running ?? null;
+  const limit = usage?.limit ?? workerLimit;
+  return {
+    queued: true,
+    reason: "global_worker_limit",
+    running,
+    limit,
+    say: `全局排队中（Worker ${running ?? "?"}/${limit}）`,
+  };
+}
+
+async function reserveDispatchSlot({ flowId, worktree, workerLimit }) {
+  if (workerLimit === null) return { queued: null, held: false };
+  const locked = await acquireDispatchLock();
+  if (!locked) {
+    const usage = await globalWorkerUsage().catch(() => null);
+    return { queued: await queuedDispatchResult(flowId, worktree, usage, workerLimit), held: false };
+  }
+  try {
+    const usage = await globalWorkerUsage();
+    if (usage.full) {
+      const queued = await queuedDispatchResult(flowId, worktree, usage, workerLimit);
+      await releaseDispatchLock();
+      return { queued, held: false };
+    }
+    return { queued: null, held: true };
+  } catch (error) {
+    await releaseDispatchLock();
+    throw error;
+  }
 }
 
 function globalOrcaEnv() {
@@ -3690,7 +3737,7 @@ export async function resumeFlow(
   ];
 }
 
-async function execDispatch(flowId, action) {
+async function execDispatch(flowId, action, { reservation } = {}) {
   const tracker = trackerFor();
   const { issue, flow } = await loadFlow(flowId, tracker);
   const baseBranch = await resolveBaseBranch(flow, issue, { tracker });
@@ -3704,76 +3751,52 @@ async function execDispatch(flowId, action) {
   const runId = await boundRunId();
   const worktree = await requiredFlowWorktree(flowId);
   const workerLimit = configuredRoutes.maxWorkers ?? null;
-  const queuedResult = async (usage) => {
-    await markQueued(flowId, worktree);
-    const running = usage?.running ?? null;
-    const limit = usage?.limit ?? workerLimit;
-    return {
-      queued: true,
-      reason: "global_worker_limit",
-      running,
-      limit,
-      say: `全局排队中（Worker ${running ?? "?"}/${limit}）`,
-    };
-  };
-  const locked = workerLimit === null ? false : await acquireDispatchLock();
-  if (workerLimit !== null && !locked) {
-    return queuedResult(await globalWorkerUsage().catch(() => null));
-  }
-  if (workerLimit !== null) {
-    try {
-      const usage = await globalWorkerUsage();
-      if (usage.full) {
-        await releaseDispatchLock();
-        return queuedResult(usage);
-      }
-    } catch (error) {
-      await releaseDispatchLock();
-      throw error;
-    }
-  }
-  const template = dispatchTemplate(action);
-  const skipped =
-    action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
-      ? (await fetchFlowTickets(flowId))
-          .filter((ticket) => ticket.skipped)
-          .map((ticket) => `#${ticket.number}`)
-          .join("、")
-      : "无";
-  const rendered = renderDispatchSpec(
-    await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"),
-    dispatchTemplateValues(flowId, issue, action, {
-      repo: await repositoryReference(worktree),
-      worktree,
-      skipped,
-      baseBranch,
-      baseRevision,
-      ticketReference: action.ticket === undefined ? undefined : tracker.ref(action.ticket),
-      fetchStep: mode.origin ? `git fetch origin ${baseBranch}` : "没有 origin，跳过 fetch",
-      pushStep: tracker.supportsPullRequests
-        ? `git push --force-with-lease origin flow-${flowId}`
-        : "不要 push：本地模式从不 push",
-    }),
-  );
-  const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
-  const retryPrefix =
-    `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
-    "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
-  const spec =
-    action.attempt > 1
-      ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
-      : `${reminderPrefix}${rendered}`;
-  const args = ["worker-start", "--run", runId, ...routeArgs(route)];
-  const title = dispatchTitle(flowId, action);
-  args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
+  const slot = reservation ?? await reserveDispatchSlot({ flowId, worktree, workerLimit });
+  if (slot.queued !== null) return slot.queued;
   let receipt;
   try {
-    receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
-  } catch (error) {
-    if (/timed out/i.test(error.message)) throw error;
-    return rejectDispatch(runId, title, error, route);
+    const template = dispatchTemplate(action);
+    const skipped =
+      action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
+        ? (await fetchFlowTickets(flowId))
+            .filter((ticket) => ticket.skipped)
+            .map((ticket) => `#${ticket.number}`)
+            .join("、")
+        : "无";
+    const rendered = renderDispatchSpec(
+      await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"),
+      dispatchTemplateValues(flowId, issue, action, {
+        repo: await repositoryReference(worktree),
+        worktree,
+        skipped,
+        baseBranch,
+        baseRevision,
+        ticketReference: action.ticket === undefined ? undefined : tracker.ref(action.ticket),
+        fetchStep: mode.origin ? `git fetch origin ${baseBranch}` : "没有 origin，跳过 fetch",
+        pushStep: tracker.supportsPullRequests
+          ? `git push --force-with-lease origin flow-${flowId}`
+          : "不要 push：本地模式从不 push",
+      }),
+    );
+    const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
+    const retryPrefix =
+      `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
+      "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
+    const spec =
+      action.attempt > 1
+        ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
+        : `${reminderPrefix}${rendered}`;
+    const args = ["worker-start", "--run", runId, ...routeArgs(route)];
+    const title = dispatchTitle(flowId, action);
+    args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
+    try {
+      receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
+    } catch (error) {
+      if (/timed out/i.test(error.message)) throw error;
+      return rejectDispatch(runId, title, error, route);
+    }
   } finally {
-    if (workerLimit !== null && locked) await releaseDispatchLock();
+    await releaseDispatchReservation(slot);
   }
   if (workerLimit !== null) await clearQueued(worktree);
   return {
@@ -3973,6 +3996,27 @@ export async function execResolveGate(
   }
   const gate = plan.gate,
     choice = plan.choice;
+  if (choice === "retry" || choice === "reroute") {
+    const configured = await readAndParseRoutes();
+    const route = configured.routes.routes[gate.routeKey];
+    const worktree = await requiredFlowWorktree(flowId);
+    const workerLimit = configured.routes.maxWorkers ?? null;
+    const reservation = await reserveDispatchSlot({ flowId, worktree, workerLimit });
+    if (reservation.queued !== null) return { choice, ...reservation.queued };
+    try {
+      await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
+      const dispatch = await execDispatch(flowId, { ...gate.retry, route }, { reservation });
+      return {
+        choice,
+        ...dispatch,
+        say: dispatch.queued || dispatch.rejected
+          ? dispatch.say
+          : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
+      };
+    } finally {
+      await releaseDispatchReservation(reservation);
+    }
+  }
   await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {
     const tickets = snapshot.tickets ?? [];
@@ -3991,15 +4035,6 @@ export async function execResolveGate(
       await execSetStage(flowId, "pr");
     }
     if (choice !== "stop") return { choice, say: plan.say };
-  }
-  if (choice === "retry" || choice === "reroute") {
-    const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];
-    const dispatch = await execDispatch(flowId, { ...gate.retry, route });
-    return {
-      choice,
-      ...dispatch,
-      say: dispatch.rejected ? dispatch.say : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
-    };
   }
   if (choice === "skip") {
     const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
@@ -4227,6 +4262,7 @@ export async function runWait(
         random,
         sleep,
         now,
+        timeoutMs,
       })
     : await wait({
         humanTickets: watchTickets,

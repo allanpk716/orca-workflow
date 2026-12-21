@@ -995,7 +995,7 @@ test("local conflict resume at stage:pr keeps the stage label", async () => {
       return {};
     },
     launch: async () => {},
-    preflight: async () => ({ routes: parseRoutes(DEFAULT_ROUTES_TEXT), root, text: DEFAULT_ROUTES_TEXT }),
+    preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
   });
   const snapshot = await collectSnapshot(1, {
     tracker,

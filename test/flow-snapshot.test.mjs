@@ -64,7 +64,7 @@ test("collectSnapshot：git log 出错时经自身 rejection 抛出，不产生�
 
 test("collectSnapshot：修复 Flow 也取子 issue，识别取舍人工票", async () => {
   const routesFile = path.join(os.tmpdir(), `flow-snapshot-tickets-${process.pid}-${Date.now()}`);
-  await fs.writeFile(routesFile, DEFAULT_ROUTES_TEXT, "utf8");
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
   const previousRoutes = process.env.FLOW_ROUTES_FILE;
   process.env.FLOW_ROUTES_FILE = routesFile;
   const gh = async (args) => {

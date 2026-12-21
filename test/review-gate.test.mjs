@@ -300,7 +300,7 @@ test("取舍选择后的走向按选项类型和原有 findings 逻辑分开", (
     reviews: [tradeoffReview(3, [])], fixRounds: [1, 2], gateChoices: [{ round: 3, choice: "t1" }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 3,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
   const humanBlock = {
     ...tradeoffBlock,
@@ -319,7 +319,7 @@ test("取舍选择后的走向按选项类型和原有 findings 逻辑分开", (
     fixRounds: [1], gateChoices: [{ round: 2, choice: "t2" }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 2,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
   const noChangeAtLimit = decideNext(snapshot({
     reviews: [tradeoffReview(5, ["[重要] 安装步骤会配错 key（修复：小）"])],
@@ -332,7 +332,7 @@ test("取舍选择后的走向按选项类型和原有 findings 逻辑分开", (
     fixRounds: [1, 2, 3, 4], gateChoices: [{ round: 5, choice: "t1" }],
   })), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 5,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
 });
 
@@ -346,7 +346,7 @@ test("同一轮取舍选择和常规选择分开判断，互不覆盖", () => {
       reviews, fixRounds: [1, 2, 3, 4], gateChoices,
     })), {
       type: "dispatch", stage: "implement", attempt: 1, findingsRound: 5,
-      route: { agent: "codex", model: "glm-5.3", effort: "high" },
+      route: { agent: "claude", model: "opus", effort: "high" },
     });
   }
 });
@@ -684,7 +684,7 @@ test("取舍人工票关闭后按不改逻辑走，findings=0 改派下一轮审
   });
   assert.deepEqual(decideNext(chosen(2, ["[重要] 安装步骤会配错 key（修复：小）"], [1])), {
     type: "dispatch", stage: "implement", attempt: 1, findingsRound: 2,
-    route: { agent: "codex", model: "glm-5.3", effort: "high" },
+    route: { agent: "claude", model: "opus", effort: "high" },
   });
   const atLimit = decideNext(chosen(5, ["[重要] 安装步骤会配错 key（修复：小）"], [1, 2, 3, 4]));
   assert.equal(atLimit.type, "open_gate");

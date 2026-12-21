@@ -212,8 +212,7 @@ const PROGRESS_ROUTE_KEYS = {
 const option = (id, label) => ({ id, label });
 const hasMarkerLine = (text, pattern) =>
   String(text ?? "").split(/\r?\n/).some((line) => pattern.test(line.trim()));
-export const MAX_AUTO_FIX_ROUNDS = 5,
-  GATE_OPTIONS = [option("pr", "带遗留 findings 开 PR"), option("fix", "再修一轮"), option("stop", "停止")];
+export const MAX_AUTO_FIX_ROUNDS = 5;
 const failureOptions = (id, label) => [
   option("retry", "再试一次"),
   option("reroute", "先改 Route 再试"),
@@ -1090,7 +1089,19 @@ function reviewAdvice(reviews, latest) {
   if (latest.summaries.some((summary) => summary.size === "大") || (tagged(latest) && tagged(previous)))
     return "停止（这一块需要重新设计）";
   if (latest.summaries.some((summary) => summary.severity === "重要")) return "再修一轮（还有重要问题）";
-  return "带遗留 findings 开 PR（只剩次要问题）";
+  return "开 PR（只剩次要问题）";
+}
+
+export function openPrLabel(latest) {
+  const findings = Number(latest?.findings ?? 0);
+  if (findings === 0) return "开 PR";
+  const summaries = Array.isArray(latest?.summaries) ? latest.summaries : [];
+  const minorOnly = summaries.length > 0 && summaries.every((summary) => summary.severity === "次要");
+  return minorOnly ? "开 PR（剩下的只是次要问题）" : `开 PR（还有 ${findings} 条没修）`;
+}
+
+function reviewGateOptions(latest) {
+  return [option("pr", openPrLabel(latest)), option("fix", "再修一轮"), option("stop", "停止")];
 }
 
 function reviewGateQuestion(reviews, latest) {
@@ -1124,7 +1135,7 @@ function reviewGateQuestion(reviews, latest) {
     if (latest.round >= 2) lines.push(reviewTrendLine(reviews, latest));
   } else {
     lines.push(reviewTrendLine(reviews, latest));
-    if (excerpt) lines.push(`最新一轮 findings：${excerpt}`);
+    if (excerpt) lines.push(latest.findings > 0 ? `最新一轮 findings：${excerpt}` : excerpt);
   }
   if (summaries) lines.push(`系统建议：${reviewAdvice(reviews, latest)}`);
   if (latest.url && summaries) lines.push(`详情：${latest.url}`);
@@ -1290,6 +1301,7 @@ function decideNextCore(snapshot) {
       });
     }
     const question = reviewGateQuestion(reviews, latest);
+    const options = reviewGateOptions(latest);
     if (snapshot.pendingGate !== null && snapshot.pendingGate !== undefined)
       return {
         type: "await_gate",
@@ -1297,9 +1309,9 @@ function decideNextCore(snapshot) {
         kind: "review",
         round,
         question,
-        options: GATE_OPTIONS,
+        options,
       };
-    return { type: "open_gate", kind: "review", round, question, options: GATE_OPTIONS };
+    return { type: "open_gate", kind: "review", round, question, options };
   }
   const pr = snapshot.pr,
     prState = String(pr?.state ?? "").toUpperCase(),
@@ -1340,7 +1352,14 @@ export function resolveGatePlan(snapshot, choice) {
   if (!(gate.options ?? []).some((option) => option.id === choice)) {
     return { error: `invalid Gate choice: ${choice ?? "(missing)"}` };
   }
-  return { gate, choice };
+  if (gate.kind !== "review") return { gate, choice };
+  const label = (gate.options ?? []).find((option) => option.id === choice)?.label ?? choice;
+  return {
+    gate,
+    choice,
+    comment: `<!-- flow:gate round=${gate.round} choice=${choice} -->\n用户选择：${label}`,
+    say: `用户选择：${label}${choice === "pr" ? "，已进入 stage:pr" : ""}`,
+  };
 }
 
 export function parseRunReceipt(result) {
@@ -2834,7 +2853,7 @@ async function execOpenGate(flowId, action) {
       "--question",
       action.question,
       "--options",
-      JSON.stringify((action.options ?? GATE_OPTIONS).map((option) => option.label)),
+      JSON.stringify((action.options ?? []).map((option) => option.label)),
       "--json",
     ]),
     "gate",
@@ -2861,20 +2880,15 @@ async function execResolveGate(flowId, action) {
     choice = plan.choice;
   await callOrca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {
-    const label = (gate.options ?? []).find((option) => option.id === choice)?.label ?? choice;
     await callGh([
       "issue",
       "comment",
       String(flowId),
       "--body",
-      `<!-- flow:gate round=${gate.round} choice=${choice} -->\n用户选择：${label}`,
+      plan.comment,
     ]);
     if (choice === "pr") await execSetStage(flowId, "pr");
-    if (choice !== "stop")
-      return {
-        choice,
-        say: choice === "pr" ? "用户选择：带遗留 findings 开 PR，已进入 stage:pr" : "用户选择：再修一轮",
-      };
+    if (choice !== "stop") return { choice, say: plan.say };
   }
   if (choice === "retry" || choice === "reroute") {
     const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];

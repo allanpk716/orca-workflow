@@ -5,13 +5,13 @@ import test from "node:test";
 import {
   DEFAULT_ROUTES_TEXT,
   FAILURE_OPTIONS_STAGE,
-  GATE_OPTIONS,
   MAX_AUTO_FIX_ROUNDS,
   decideNext,
   flowTasks,
   parseGateMarkers,
   parseReviewMarkers,
   parseRoutes,
+  resolveGatePlan,
 } from "../skills/flow/flowctl.mjs";
 
 function snapshot({ flow, ...overrides } = {}) {
@@ -36,6 +36,14 @@ function summary(line) {
   const match = /^\[(重要|次要)\](?:\[(回归|未修好)\])? .+（修复：(小|中|大)）$/.exec(line);
   if (match === null) throw new Error(`bad fixture summary: ${line}`);
   return { text: line, severity: match[1], source: match[2] ?? null, size: match[3] };
+}
+
+function gateOptions(prLabel) {
+  return [
+    { id: "pr", label: prLabel },
+    { id: "fix", label: "再修一轮" },
+    { id: "stop", label: "停止" },
+  ];
 }
 
 function task(stage, status, result = null, extra = {}) {
@@ -151,10 +159,10 @@ test("第 5 轮仍有 findings 且没有 pending Gate → open_gate，问题含�
       "各轮 findings：3 → 2 → 2 → 1 → 1",
       "最新一轮 findings：1. API 错误码未收敛\n2. 缺少回归测试",
     ].join("\n"),
-    options: GATE_OPTIONS,
+    options: gateOptions("开 PR（还有 1 条没修）"),
   });
-  assert.deepEqual(GATE_OPTIONS, [
-    { id: "pr", label: "带遗留 findings 开 PR" },
+  assert.deepEqual(action.options, [
+    { id: "pr", label: "开 PR（还有 1 条没修）" },
     { id: "fix", label: "再修一轮" },
     { id: "stop", label: "停止" },
   ]);
@@ -169,24 +177,47 @@ test("第 5 轮仍有 findings 且已有 pending Gate → await_gate", () => {
       "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings：https://example.test/comments/8",
       "各轮 findings：3 → 2 → 2 → 1 → 1",
       "最新一轮 findings：1. API 错误码未收敛\n2. 缺少回归测试",
-    ].join("\n"), options: GATE_OPTIONS,
+    ].join("\n"), options: gateOptions("开 PR（还有 1 条没修）"),
   });
 });
 
-test("第 3 轮 tradeoff=yes → 直接 open_gate，并附趋势和摘录", () => {
-  assert.deepEqual(decideNext(snapshot({
+test("第 3 轮 tradeoff=yes → 直接 open_gate，findings=0 时不出现 findings 标题", () => {
+  const action = decideNext(snapshot({
     reviews: [
       review(1, 2), review(2, 1),
       review(3, 0, true, "https://example.test/comments/9", "需要人决定是否兼容旧接口"),
     ], fixRounds: [1, 2],
-  })), {
+  }));
+  assert.deepEqual(action, {
     type: "open_gate", kind: "review", round: 3,
     question: [
       "审查第 3 轮标记需要人取舍：https://example.test/comments/9",
       "各轮 findings：2 → 1 → 0",
-      "最新一轮 findings：需要人决定是否兼容旧接口",
-    ].join("\n"), options: GATE_OPTIONS,
+      "需要人决定是否兼容旧接口",
+    ].join("\n"), options: gateOptions("开 PR"),
   });
+  assert.doesNotMatch(action.question, /最新一轮 findings|遗留/);
+});
+
+test("pr 选项文案：findings=0、全次要、其他情况三种显示", () => {
+  const prLabel = (reviews, fixRounds = [1, 2, 3, 4]) =>
+    decideNext(snapshot({ reviews, fixRounds })).options.find((option) => option.id === "pr").label;
+  assert.equal(
+    prLabel([reviewed(5, ["[次要] 措辞可以更清楚（修复：小）", "[次要] 少一个示例测试（修复：小）"])]),
+    "开 PR（剩下的只是次要问题）",
+  );
+  assert.equal(
+    prLabel([reviewed(5, ["[重要] API 错误码未收敛（修复：小）", "[次要] 少一个示例测试（修复：小）"])]),
+    "开 PR（还有 2 条没修）",
+  );
+  assert.equal(
+    prLabel([review(5, 3, false, "https://example.test/c/8", "旧格式评论")]),
+    "开 PR（还有 3 条没修）",
+  );
+  assert.equal(
+    prLabel([review(3, 0, true, "https://example.test/c/9", "需要人决定")], [1, 2]),
+    "开 PR",
+  );
 });
 
 test("第 6 轮仍有 findings（用户在第 5 轮 Gate 选过 fix）→ open_gate", () => {
@@ -201,7 +232,7 @@ test("第 6 轮仍有 findings（用户在第 5 轮 Gate 选过 fix）→ open_g
       "已自动修复 4 轮，审查第 6 轮后仍有 1 条 findings：https://example.test/comments/10",
       "各轮 findings：2 → 2 → 2 → 1 → 1 → 1",
       "最新一轮 findings：仍有竞态窗口",
-    ].join("\n"), options: GATE_OPTIONS,
+    ].join("\n"), options: gateOptions("开 PR（还有 1 条没修）"),
   });
 });
 
@@ -243,7 +274,7 @@ test("#35 摘要样例：第 5 轮 Gate 列出摘要行、走势和系统建议"
       "系统建议：再修一轮（还有重要问题）",
       "详情：https://github.com/allanpk716/orca-workflow/issues/35#issuecomment-7878674162",
     ].join("\n"),
-    options: GATE_OPTIONS,
+    options: gateOptions("开 PR（还有 1 条没修）"),
   });
 });
 
@@ -266,6 +297,20 @@ test("Gate 选择 pr/fix/stop 的后续状态", () => {
   assert.deepEqual(decideNext(snapshot({ flow: { status: "stopped" } })), {
     type: "exit", reason: "Flow #7 is stopped",
   });
+});
+
+test("选 pr 后的回写评论和回执用 openPrLabel 文案", () => {
+  const gate = (reviews, choice, fixRounds = [1, 2, 3, 4]) =>
+    resolveGatePlan(snapshot({ reviews, fixRounds, pendingGate: { id: "gate_9" } }), choice);
+  const minor = gate([reviewed(5, ["[次要] 措辞可以更清楚（修复：小）"])], "pr");
+  assert.equal(minor.comment, "<!-- flow:gate round=5 choice=pr -->\n用户选择：开 PR（剩下的只是次要问题）");
+  assert.equal(minor.say, "用户选择：开 PR（剩下的只是次要问题），已进入 stage:pr");
+  const zero = gate([review(3, 0, true, "https://example.test/c/9", "需要人决定")], "pr", [1, 2]);
+  assert.equal(zero.comment, "<!-- flow:gate round=3 choice=pr -->\n用户选择：开 PR");
+  assert.equal(zero.say, "用户选择：开 PR，已进入 stage:pr");
+  const fix = gate([reviewed(5, ["[重要] API 错误码未收敛（修复：小）"])], "fix");
+  assert.equal(fix.comment, "<!-- flow:gate round=5 choice=fix -->\n用户选择：再修一轮");
+  assert.equal(fix.say, "用户选择：再修一轮");
 });
 
 test("系统建议：tradeoff=yes 提示需要取舍", () => {
@@ -297,12 +342,13 @@ test("系统建议：连续两轮回归/未修好 → 停止", () => {
   assert.match(action.question, /^系统建议：停止（这一块需要重新设计）$/m);
 });
 
-test("系统建议：全是次要 → 带遗留 findings 开 PR", () => {
+test("系统建议：全是次要 → 开 PR（只剩次要问题），选项文案单独措辞", () => {
   const action = decideNext(snapshot({ reviews: [
     review(1, 2),
     reviewed(5, ["[次要] 措辞可以更清楚（修复：小）", "[次要] 少一个示例测试（修复：小）"]),
   ], fixRounds: [1, 2, 3, 4] }));
-  assert.match(action.question, /^系统建议：带遗留 findings 开 PR（只剩次要问题）$/m);
+  assert.match(action.question, /^系统建议：开 PR（只剩次要问题）$/m);
+  assert.equal(action.options.find((option) => option.id === "pr").label, "开 PR（剩下的只是次要问题）");
 });
 
 test("摘要正文提到标签字样时不误判来源和规模", () => {
@@ -314,7 +360,7 @@ test("摘要正文提到标签字样时不误判来源和规模", () => {
     "已自动修复 4 轮，审查第 5 轮后仍有 1 条 findings",
     "1. [次要] 帮助里 [未修好] 的说明有错字（修复：小）",
     "各轮 findings：1 → 1，旧问题均已修复",
-    "系统建议：带遗留 findings 开 PR（只剩次要问题）",
+    "系统建议：开 PR（只剩次要问题）",
     "详情：https://example.test/c/9",
   ].join("\n"));
 });
@@ -395,7 +441,7 @@ test("摘要行条数与 findings 不符、或不是紧跟标记行 → 按旧�
   ]);
 });
 
-test("pr.md：带遗留 findings 开 PR 时正文列出摘要行", async () => {
+test("pr.md：开 PR 时按 findings 数量决定正文是否列出摘要行", async () => {
   const spec = await fs.readFile(new URL("../skills/flow/stages/pr.md", import.meta.url), "utf8");
   assert.ok(/findings>0/i.test(spec) && /summary line/i.test(spec), "pr.md 必须写明 findings>0 时列出摘要行");
   assert.ok(/old-format/i.test(spec), "pr.md 必须写明旧格式评论照旧处理");

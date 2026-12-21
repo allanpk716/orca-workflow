@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { localTracker } from "../skills/flow/tracker-local.mjs";
@@ -11,6 +12,26 @@ import { createTracker } from "../skills/flow/tracker.mjs";
 import { defineTrackerContractTests } from "./tracker-contract-cases.mjs";
 
 const execFile = promisify(execFileCallback);
+
+const concurrentChild = (body) => `
+import { localTracker } from ${JSON.stringify(pathToFileURL(path.resolve("skills/flow/tracker-local.mjs")).href)};
+const [root, count, prefix] = process.argv.slice(1);
+const tracker = localTracker({ root });
+${body}
+`;
+
+const CONCURRENT_COMMENT_CHILD = concurrentChild(`
+for (let index = 0; index < Number(count); index += 1) {
+  await tracker.addComment(1, \`\${prefix}-\${index}\`);
+}
+`);
+
+const CONCURRENT_LOCK_CHILD = concurrentChild(`
+for (let index = 0; index < Number(count); index += 1) {
+  const issue = await tracker.createIssue({ title: \`\${prefix}-\${index}\`, body: "" });
+  await tracker.setLabels(issue.number, { add: [prefix] });
+}
+`);
 
 async function runGit(cwd, args) {
   return (await execFile("git", args, { cwd, encoding: "utf8" })).stdout;
@@ -172,5 +193,65 @@ test("local tracker: the main checkout and a worktree share one root", async () 
     assert.equal(await fs.readFile(path.join(main, ".git", "flow", "next-id"), "utf8"), "2\n");
   } finally {
     await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("local tracker: concurrent processes appending comments do not lose data", { timeout: 30_000 }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-concurrent-"));
+  const tracker = localTracker({ root });
+  const processes = 8;
+  const commentsPerProcess = 20;
+  await tracker.createIssue({ title: "concurrent comments", body: "" });
+
+  try {
+    const runs = await Promise.allSettled(
+      Array.from({ length: processes }, (_, processIndex) =>
+        execFile(
+          process.execPath,
+          ["--input-type=module", "-e", CONCURRENT_COMMENT_CHILD, root, String(commentsPerProcess), `p${processIndex}`],
+          { cwd: process.cwd() },
+        ),
+      ),
+    );
+    const failures = runs.filter((run) => run.status === "rejected");
+    const shown = await tracker.getIssue(1);
+    const bodies = shown.comments.map(({ body }) => body);
+
+    assert.deepEqual(failures.map(({ reason }) => reason.message).slice(0, 3), []);
+    assert.equal(bodies.length, processes * commentsPerProcess);
+    assert.equal(new Set(bodies).size, processes * commentsPerProcess);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local tracker: concurrent processes taking the shared lock do not fail", { timeout: 30_000 }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-lock-"));
+  const tracker = localTracker({ root });
+  const processes = 6;
+  const issuesPerProcess = 30;
+
+  try {
+    const runs = await Promise.allSettled(
+      Array.from({ length: processes }, (_, processIndex) =>
+        execFile(
+          process.execPath,
+          ["--input-type=module", "-e", CONCURRENT_LOCK_CHILD, root, String(issuesPerProcess), `p${processIndex}`],
+          { cwd: process.cwd() },
+        ),
+      ),
+    );
+    const failures = runs.filter((run) => run.status === "rejected");
+    const issues = await tracker.listIssues({ state: "all" });
+    const labels = issues.flatMap(({ labels: issueLabels }) => issueLabels);
+
+    assert.deepEqual(
+      failures.map(({ reason }) => String(reason.stderr ?? reason.message).split("\n").slice(0, 2)),
+      [],
+    );
+    assert.equal(issues.length, processes * issuesPerProcess);
+    assert.equal(labels.length, processes * issuesPerProcess);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

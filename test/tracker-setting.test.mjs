@@ -148,3 +148,30 @@ test("start 和 resume 在未选 Tracker 时经 CLI 拒绝且不调用外部工�
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("issue 和 merge 在未选 Tracker 时拒绝而不是悄悄回落 GitHub", async () => {
+  const root = await repository();
+  const bin = path.join(root, "bin");
+  for (const name of ["gh", "orca"]) {
+    await fs.writeFile(path.join(bin, name), "#!/bin/sh\necho \"unexpected ${0} call\" >&2\nexit 99\n");
+    await fs.chmod(path.join(bin, name), 0o755);
+  }
+  const env = {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    GIT_CONFIG_GLOBAL: path.join(root, "empty-git-config"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  try {
+    for (const args of [["issue", "list"], ["merge", "7"], ["next", "7"], ["stop"], ["preflight"]]) {
+      const result = await run(args, env, root);
+      const output = `${result.stdout}${result.stderr}`;
+
+      assert.equal(result.code, 1, JSON.stringify(result));
+      assert.match(output, /本仓库还没选 Tracker（GitHub 还是本地模式），请先选：/);
+      assert.match(output, /^4\. 所有仓库默认用 GitHub → \/flow tracker github --global$/m);
+      assert.doesNotMatch(output, /unexpected (gh|orca) call/);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

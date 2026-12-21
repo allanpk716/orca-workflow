@@ -31,7 +31,8 @@ function flow(overrides = {}) {
 
 function planInput(overrides = {}) {
   return {
-    flow: flow(), pr: null, coordinatorHandles: [], worktree: WORKTREE, branch: "local", ...overrides,
+    flow: flow(), pr: null, coordinatorHandles: [], worktree: WORKTREE, branch: "local",
+    supportsPullRequests: true, ...overrides,
   };
 }
 

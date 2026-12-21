@@ -217,7 +217,27 @@ async function rebaseRepository() {
   return root;
 }
 
+async function advanceOrigin(root) {
+  const second = path.join(path.dirname(root), "second");
+  await git(["clone", path.join(path.dirname(root), "origin.git"), second], path.dirname(root));
+  await git(["config", "user.name", "Upstream User"], second);
+  await git(["config", "user.email", "upstream@example.invalid"], second);
+  await fs.writeFile(path.join(second, "upstream.txt"), "upstream\n");
+  await git(["add", "."], second);
+  await git(["commit", "--message", "upstream change"], second);
+  await git(["push", "origin", "main"], second);
+}
+
+async function halfMergedRepository() {
+  const { root, tracker } = await mergeableRepository();
+  await git(["switch", "main"], root);
+  await git(["merge", "--squash", "flow-1"], root);
+  await git(["commit", "--message", "本地模式 (#1)\n\nRefs #1\n\n放下的票：\n- #2 放弃的票"], root);
+  return { root, tracker };
+}
+
 async function dispatchEnvironment(root, gitLog) {
+  const specLog = path.join(root, "spec.log");
   const bin = path.join(root, "dispatch-bin");
   const workerStart =
     '{"ok":true,"result":{"runId":"run_1","taskId":"task_1","dispatchId":"ctx_1"}}';
@@ -229,7 +249,7 @@ async function dispatchEnvironment(root, gitLog) {
       "#!/bin/sh",
       'case "$1:$2" in',
       `orchestration:run-current) echo '{"ok":true,"result":{"runId":"run_1"}}' ;;`,
-      `orchestration:worker-start) echo '${workerStart}' ;;`,
+      `orchestration:worker-start) cat > "$SPEC_LOG"; echo '${workerStart}' ;;`,
       "*) exit 2 ;;",
       "esac",
       "",
@@ -249,6 +269,7 @@ async function dispatchEnvironment(root, gitLog) {
     ...process.env,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     GIT_LOG: gitLog,
+    SPEC_LOG: specLog,
   };
 }
 
@@ -322,15 +343,39 @@ test("local start creates a local Flow issue and worktree without GitHub", async
   }
 });
 
-test("local start with an origin fetches the base branch", async () => {
+test("local start with an origin fast-forwards the local base and branches from it", async () => {
   const root = await originRepository();
   try {
+    await advanceOrigin(root);
     const { calls, gitCalls } = await captureStart(root);
     const create = calls.orca.find((entry) => entry.args[0] === "create");
     const base = create.args[create.args.indexOf("--base-branch") + 1];
 
-    assert.equal(base, "origin/main");
+    assert.equal(base, "main");
     assert.equal(gitCalls.includes("fetch origin main"), true);
+    assert.equal(gitCalls.includes("merge --ff-only origin/main"), true);
+    assert.equal(
+      (await git(["rev-parse", "main"], root)).trim(),
+      (await git(["rev-parse", "origin/main"], root)).trim(),
+    );
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local start refuses when the local base cannot fast-forward to origin", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await fs.writeFile(path.join(root, "local-only.txt"), "local\n");
+    await git(["add", "."], root);
+    await git(["commit", "--message", "local divergence"], root);
+    await assert.rejects(
+      () => captureStart(root),
+      /本地 base 分支 main 不能快进到 origin\/main；下一步：先处理本地与远程的分叉，再重试/,
+    );
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "local divergence");
   } finally {
     await fs.rm(path.dirname(root), { recursive: true, force: true });
   }
@@ -347,6 +392,41 @@ test("local start without an origin uses the current branch as base", async () =
     assert.equal(base, "trunk");
     assert.equal(gitCalls.includes("fetch origin trunk"), false);
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local adopt labels the Flow issue with separate labels", async () => {
+  const root = await repository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await tracker.createIssue({ title: "已有 bug", body: "正文", labels: ["bug"] });
+    await runStart("adopt", ["1"], {
+      trackerSetting: { kind: "local", scope: "local" },
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: fakeOrca(root, []),
+      launch: async () => {},
+      preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.deepEqual(issue.labels, ["bug", "flow:fix", "flow:active", "stage:diagnose"]);
+    assert.equal(lines.includes("Issue: /flow issue show 1"), true);
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
     await fs.rm(root, { recursive: true, force: true });
   }
 });
@@ -476,6 +556,110 @@ test("local merge squash-merges, cleans up, and never pushes", async () => {
   }
 });
 
+test("local merge rerun after a failed cleanup finishes without a duplicate commit", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  try {
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(lines.includes("已合并到本地 main"), true);
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(commits, "2");
+    await assert.rejects(
+      () => git(["rev-parse", "--verify", "refs/heads/flow-1"], root),
+      /unknown revision|Needed a single revision/,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local status finishes cleanup for an already merged Flow", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  const gitCalls = [];
+  try {
+    const lines = await collectStatus({
+      trackerSetting: { kind: "local", scope: "local" },
+      cwd: root,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(lines.some((line) => line.includes("已合并，已清理")), true, JSON.stringify(lines));
+    assert.equal(gitCalls.some((call) => call.startsWith("push")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge refuses when the main checkout is not clean", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await fs.writeFile(path.join(root, "unrelated.txt"), "unrelated\n");
+    await git(["add", "unrelated.txt"], root);
+    await assert.rejects(
+      () =>
+        mergeFlow(1, {
+          tracker,
+          git: async (args, options = {}) => git(args, options.cwd ?? root),
+          gh: async () => {
+            throw new Error("unexpected gh call");
+          },
+          orca: async () => ({}),
+        }),
+      /主 checkout 有未提交或未跟踪改动，不能合并 Flow #1；下一步：先处理这些改动，再 \/flow merge 1/,
+    );
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(issue.state, "OPEN");
+    assert.equal(commits, "1");
+    assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "initial");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local merge switches the main checkout back to its original branch", async () => {
+  const { root, tracker } = await mergeableRepository();
+  try {
+    await git(["switch", "-c", "topic"], root);
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal((await git(["branch", "--show-current"], root)).trim(), "topic");
+    assert.equal(issue.state, "CLOSED");
+    assert.equal(lines.includes("已合并到本地 main"), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("local conflict resume activates the rebase path without remote operations", async () => {
   const root = await readyRepository(true);
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
@@ -592,7 +776,7 @@ test("local rebase and review templates use the local base and never push", asyn
   });
   const withOrigin = dispatchTemplateValues(1, issue, action, {
     ...common,
-    baseRevision: "origin/main",
+    baseRevision: "main",
     fetchStep: "git fetch origin main",
     pushStep: "不要 push：本地模式从不 push",
   });
@@ -608,8 +792,10 @@ test("local rebase and review templates use the local base and never push", asyn
   assert.match(rebase, /没有 origin，跳过 fetch/);
   assert.doesNotMatch(rebase, /git push/);
   assert.match(review, /git diff main\.\.\.HEAD/);
-  assert.match(await render("rebase.md", withOrigin), /git fetch origin main/);
-  assert.doesNotMatch(await render("rebase.md", withOrigin), /git push/);
+  const rebaseWithOrigin = await render("rebase.md", withOrigin);
+  assert.match(rebaseWithOrigin, /git fetch origin main/);
+  assert.match(rebaseWithOrigin, /git rebase main/);
+  assert.doesNotMatch(rebaseWithOrigin, /git push/);
   const ticketValues = dispatchTemplateValues(1, issue, { stage: "implement", ticket: 2 }, {
     ...common,
     ticketReference: "/flow issue show 2",
@@ -637,11 +823,43 @@ test("local rebase dispatch fetches the base branch with an origin and never pus
     );
     const receipt = JSON.parse(stdout);
     const calls = (await fs.readFile(gitLog, "utf8")).split("\n").filter(Boolean);
+    const spec = await fs.readFile(path.join(root, "spec.log"), "utf8");
 
     assert.equal(receipt.dispatchId, "ctx_1");
     assert.equal(calls.includes("fetch origin main"), true);
+    assert.equal(calls.includes("merge --ff-only origin/main"), true);
+    assert.match(spec, /git fetch origin main/);
+    assert.match(spec, /git rebase main/);
+    assert.doesNotMatch(spec, /git rebase origin\/main/);
     assert.equal(calls.some((call) => call.startsWith("push")), false);
     assert.doesNotMatch(stderr, /unexpected gh call/);
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("local snapshot uses the local base as the shared revision with an origin", async () => {
+  const root = await rebaseRepository();
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const gitCalls = [];
+  try {
+    await collectSnapshot(1, {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async (command, args) =>
+        command === "orchestration" && args[0] === "run-current" ? { runId: "run_1" } : {},
+    });
+
+    assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), true);
+    assert.equal(gitCalls.some((call) => call.startsWith("log main..refs/heads/flow-1")), true);
+    assert.equal(gitCalls.some((call) => call.startsWith("log origin/main..refs/heads/flow-1")), false);
   } finally {
     await fs.rm(path.dirname(root), { recursive: true, force: true });
   }

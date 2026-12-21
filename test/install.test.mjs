@@ -113,6 +113,7 @@ async function targetRepository(root, origin) {
   await fs.mkdir(repo, { recursive: true });
   await git(["init", "--initial-branch=main"], repo);
   await git(["remote", "add", "origin", origin], repo);
+  await git(["config", "flow.tracker", "github"], repo);
   return repo;
 }
 

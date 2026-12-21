@@ -57,12 +57,27 @@ async function withLock(root, operation) {
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      const stat = await fs.stat(lock);
-      if (Date.now() - stat.mtimeMs > LOCK_MAX_AGE_MS) {
-        await fs.rm(lock, { recursive: true, force: true });
+      let heldSince;
+      try {
+        heldSince = (await fs.stat(lock)).mtimeMs;
+      } catch (statError) {
+        // 持锁方可能恰好在 mkdir 报 EEXIST 之后、stat 之前释放了锁。
+        if (statError.code !== "ENOENT") throw statError;
         continue;
       }
-      await delay(20);
+      if (Date.now() - heldSince <= LOCK_MAX_AGE_MS) {
+        await delay(20);
+        continue;
+      }
+      // 先把残留锁 rename 成唯一名字再删，避免和同时回收的进程互删对方刚建好的新锁。
+      const abandoned = path.join(root, `lock.abandoned-${randomUUID()}`);
+      try {
+        await fs.rename(lock, abandoned);
+      } catch (renameError) {
+        if (renameError.code !== "ENOENT") throw renameError;
+        continue;
+      }
+      await fs.rm(abandoned, { recursive: true, force: true });
     }
   }
   try {
@@ -209,15 +224,14 @@ export function localTracker({ root }) {
         const temporary = path.join(directory, `.tmp-${randomUUID()}.md`);
         await fs.writeFile(temporary, frontMatter({ createdAt }, ["createdAt"]) + body);
         try {
-          // .resv 是同目录硬链接预约，只用于无锁分配序号；正式内容仍由临时文件 rename 成 .md。
-          await fs.link(temporary, path.join(directory, `${name}.resv`));
+          // 直接硬链接抢占最终文件名：link 是原子操作，EEXIST 说明别的并发写入者抢到了这个序号。
+          await fs.link(temporary, path.join(directory, `${name}.md`));
         } catch (error) {
           await fs.rm(temporary, { force: true });
           if (error.code === "EEXIST") continue;
           throw error;
         }
-        await fs.rename(temporary, path.join(directory, `${name}.md`));
-        await fs.rm(path.join(directory, `${name}.resv`), { force: true });
+        await fs.rm(temporary, { force: true });
         return { id: `${id}/${name}`, url: this.ref(id), createdAt };
       }
     },

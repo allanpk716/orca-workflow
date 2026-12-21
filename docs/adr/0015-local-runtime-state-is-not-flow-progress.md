@@ -8,7 +8,7 @@ ADR 0002 和 0013 规定，Flow 进度只存在 Tracker 和 git 里；Coordinato
 
 - 名额、排队和派发锁都属于**本机运行时状态**，不是 Flow 进度。它们只说明"此刻这台机器上在跑什么"，丢了不会损失任何 Flow 信息，下一次检查就能从 Orca 重新得出。
 - 有多少名额被占用，只看本机 Orca 的实时状态：`worker-list` 里 `terminalState=active` 的 supervised Worker。flowctl 不另外记账，因此 Worker 崩溃、终端被关、机器重启之后，名额都会自然回收。
-- 唯一落盘的是派发前的短时互斥锁，用原子 `mkdir` 实现。锁放在用户级状态目录 `$XDG_STATE_HOME/orca-workflow/`，没有这个变量时用 `~/.local/state/orca-workflow/`。锁带 TTL，超时就视为陈旧锁，可以直接清掉。
+- 只有两样东西落盘，都放在用户级状态目录 `$XDG_STATE_HOME/orca-workflow/`（没有这个变量时用 `~/.local/state/orca-workflow/`），而且都带 TTL，过期即视为陈旧，可以直接忽略或清掉：一是派发前的短时互斥锁，用原子 `mkdir` 实现；二是排队在场标记，等待中的 Flow 每次轮询都刷新它，`/flow` 和 Watch 靠它显示哪个 Flow 在排队。
 - 上限检查不读也不写 Tracker，不用 issue、评论、标签或 PR，所以 GitHub tracker 和 Local tracker 下行为完全一样，没有 gh 也能工作。
 - 名额只按主机计。macOS 主机和 WSL 主机（ADR 0006）各算各的，不共享。
 

@@ -7,7 +7,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { localTracker } from "../skills/flow/tracker-local.mjs";
+import { localTracker, withLock } from "../skills/flow/tracker-local.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
 import { defineTrackerContractTests } from "./tracker-contract-cases.mjs";
 
@@ -163,6 +163,85 @@ test("local tracker: a stale lock older than 30 seconds is reclaimed", async () 
     const created = await local.createIssue({ title: "after stale lock", body: "" });
     assert.equal(created.number, 1);
     assert.equal(await fs.access(lock).then(() => "exists", () => "removed"), "removed");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local tracker: a stale lock that carries a holder token is reclaimed", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-token-"));
+  const local = localTracker({ root });
+  const lock = path.join(root, "lock");
+  await fs.mkdir(lock);
+  await fs.writeFile(path.join(lock, "token"), "crashed-holder");
+  const stale = new Date(Date.now() - 31_000);
+  await fs.utimes(lock, stale, stale);
+
+  try {
+    const created = await local.createIssue({ title: "after stale lock", body: "" });
+    assert.equal(created.number, 1);
+    assert.equal(await fs.access(lock).then(() => "exists", () => "removed"), "removed");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local tracker lock: a reclaimer that grabs a replaced lock puts it back and waits", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-race-"));
+  const lock = path.join(root, "lock");
+  const events = [];
+  let markAInside;
+  const aInside = new Promise((resolve) => {
+    markAInside = resolve;
+  });
+  await fs.mkdir(lock);
+  await fs.writeFile(path.join(lock, "token"), "old-stale-token");
+  const stale = new Date(Date.now() - 31_000);
+  await fs.utimes(lock, stale, stale);
+
+  try {
+    let aRun;
+    const bRun = withLock(
+      root,
+      () => {
+        events.push("B-inside");
+      },
+      {
+        // 在 B 读完旧锁标识之后、rename 之前，A 回收旧锁并持有新锁：B 接下来的 rename
+        // 拿到的必须是 A 的新锁，核对不过就要放回去并等 A 释放。
+        beforeReclaim: async () => {
+          aRun = withLock(root, async () => {
+            events.push("A-inside");
+            markAInside();
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            events.push("A-done");
+          });
+          await aInside;
+        },
+      },
+    );
+    await bRun;
+    await aRun;
+
+    assert.deepEqual(events, ["A-inside", "A-done", "B-inside"]);
+    assert.deepEqual(await fs.readdir(root), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local tracker lock: release never removes a lock owned by someone else", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "local-tracker-release-"));
+  const lock = path.join(root, "lock");
+
+  try {
+    await withLock(root, async () => {
+      // 模拟持锁期间锁被误换：释放时只允许删自己的锁。
+      await fs.rename(lock, path.join(root, "lock.saved"));
+      await fs.mkdir(lock);
+      await fs.writeFile(path.join(lock, "token"), "someone-else");
+    });
+    assert.equal(await fs.readFile(path.join(lock, "token"), "utf8"), "someone-else");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

@@ -583,6 +583,30 @@ test("local merge rerun after a failed cleanup finishes without a duplicate comm
   }
 });
 
+test("local merge rerun after cleanup deleted the branch finishes the remaining steps", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  await git(["branch", "-D", "flow-1"], root);
+  try {
+    const lines = await mergeFlow(1, {
+      tracker,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+    const commits = (await git(["rev-list", "--count", "main"], root)).trim();
+
+    assert.equal(lines.includes("已合并到本地 main"), true);
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(commits, "2");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("local status finishes cleanup for an already merged Flow", async () => {
   const { root, tracker } = await halfMergedRepository();
   const gitCalls = [];
@@ -605,6 +629,30 @@ test("local status finishes cleanup for an already merged Flow", async () => {
     assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
     assert.equal(lines.some((line) => line.includes("已合并，已清理")), true, JSON.stringify(lines));
     assert.equal(gitCalls.some((call) => call.startsWith("push")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local status recovers when cleanup already deleted the branch", async () => {
+  const { root, tracker } = await halfMergedRepository();
+  await git(["branch", "-D", "flow-1"], root);
+  try {
+    const lines = await collectStatus({
+      trackerSetting: { kind: "local", scope: "local" },
+      cwd: root,
+      git: async (args, options = {}) => git(args, options.cwd ?? root),
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const issue = await tracker.getIssue(1);
+
+    assert.equal(issue.state, "CLOSED");
+    assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
+    assert.equal(lines.some((line) => line.includes("已合并，已清理")), true, JSON.stringify(lines));
+    assert.equal(lines.some((line) => line.includes("冲突")), false, JSON.stringify(lines));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

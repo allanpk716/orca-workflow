@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 const LOCK_MAX_AGE_MS = 30_000;
+const LOCK_TOKEN_FILE = "token";
 const ISSUE_FIELDS = [
   "title", "state", "labels", "parent", "blockedBy", "createdAt", "closedAt", "closeReason",
 ];
@@ -48,42 +49,93 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function withLock(root, operation) {
+async function lockIdentity(directory) {
+  const stats = await fs.stat(directory);
+  const token = await fs.readFile(path.join(directory, LOCK_TOKEN_FILE), "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  return { mtimeMs: stats.mtimeMs, token };
+}
+
+const sameLock = (held, taken) =>
+  held.token !== null
+    ? held.token === taken.token
+    : taken.token === null && held.mtimeMs === taken.mtimeMs;
+
+async function claimLock(root, token) {
+  const lock = path.join(root, "lock");
+  const claim = path.join(root, `lock.claim-${randomUUID()}`);
+  await fs.mkdir(claim);
+  await fs.writeFile(path.join(claim, LOCK_TOKEN_FILE), token);
+  try {
+    // token 随锁一起原子出现；已存在的空 lock 目录（旧版本残留）会被整体替换。
+    await fs.rename(claim, lock);
+    return true;
+  } catch (error) {
+    await fs.rm(claim, { recursive: true, force: true });
+    if (error.code === "EEXIST" || error.code === "ENOTEMPTY") return false;
+    throw error;
+  }
+}
+
+async function releaseLock(root, token) {
+  const lock = path.join(root, "lock");
+  const released = path.join(root, `lock.released-${randomUUID()}`);
+  try {
+    await fs.rename(lock, released);
+  } catch {
+    // 锁已不存在（例如持锁超过 30 秒被回收）或暂时无法移动；残留锁交给超时回收。
+    return;
+  }
+  const held = await lockIdentity(released).catch(() => null);
+  if (held === null || held.token !== token) {
+    // 拿走的可能是别人的锁：原样放回；放不回去也绝不删除。
+    if (held !== null) await fs.rename(released, lock).catch(() => {});
+    return;
+  }
+  await fs.rm(released, { recursive: true, force: true });
+}
+
+// beforeReclaim 是测试注入点：在读完残留锁标识之后、rename 之前触发，用来编排并发竞态。
+export async function withLock(root, operation, { beforeReclaim = null } = {}) {
   const lock = path.join(root, "lock");
   await fs.mkdir(root, { recursive: true });
+  const token = randomUUID();
   for (;;) {
+    if (await claimLock(root, token)) break;
+    let held;
     try {
-      await fs.mkdir(lock);
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      let heldSince;
-      try {
-        heldSince = (await fs.stat(lock)).mtimeMs;
-      } catch (statError) {
-        // 持锁方可能恰好在 mkdir 报 EEXIST 之后、stat 之前释放了锁。
-        if (statError.code !== "ENOENT") throw statError;
-        continue;
-      }
-      if (Date.now() - heldSince <= LOCK_MAX_AGE_MS) {
-        await delay(20);
-        continue;
-      }
-      // 先把残留锁 rename 成唯一名字再删，避免和同时回收的进程互删对方刚建好的新锁。
-      const abandoned = path.join(root, `lock.abandoned-${randomUUID()}`);
-      try {
-        await fs.rename(lock, abandoned);
-      } catch (renameError) {
-        if (renameError.code !== "ENOENT") throw renameError;
-        continue;
-      }
-      await fs.rm(abandoned, { recursive: true, force: true });
+      held = await lockIdentity(lock);
+    } catch (identityError) {
+      // 持锁方可能恰好在 claim 失败之后、读取标识之前释放了锁。
+      if (identityError.code !== "ENOENT") throw identityError;
+      continue;
     }
+    if (Date.now() - held.mtimeMs <= LOCK_MAX_AGE_MS) {
+      await delay(20);
+      continue;
+    }
+    // 残留锁先 rename 成唯一名字，再核对标识：拿走的如果不是刚才那把旧锁，要原样放回。
+    const abandoned = path.join(root, `lock.abandoned-${randomUUID()}`);
+    if (beforeReclaim !== null) await beforeReclaim();
+    try {
+      await fs.rename(lock, abandoned);
+    } catch (renameError) {
+      if (renameError.code !== "ENOENT") throw renameError;
+      continue;
+    }
+    const taken = await lockIdentity(abandoned);
+    if (!sameLock(held, taken)) {
+      await fs.rename(abandoned, lock).catch(() => {});
+      continue;
+    }
+    await fs.rm(abandoned, { recursive: true, force: true });
   }
   try {
     return await operation();
   } finally {
-    await fs.rm(lock, { recursive: true, force: true });
+    await releaseLock(root, token);
   }
 }
 

@@ -125,6 +125,9 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(flow, { pr: pr({ mergeable: "CONFLICTING" }) }).steps, [
     { text: "#7 PR 与 main 冲突 → /flow resume 7", command: "/flow resume 7" },
   ]);
+  assert.deepEqual(flowState(flow, { pr: pr({ mergeable: "CONFLICTING", local: true }) }).steps, [
+    { text: "#7 与 main 冲突 → /flow resume 7", command: "/flow resume 7" },
+  ]);
   assert.deepEqual(flowState({ ...flow, baseBranch: "master" }, { pr: pr({ mergeable: "CONFLICTING" }) }).steps, [
     { text: "#7 PR 与 master 冲突 → /flow resume 7", command: "/flow resume 7" },
   ]);

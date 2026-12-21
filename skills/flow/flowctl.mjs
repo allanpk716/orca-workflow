@@ -633,12 +633,14 @@ export function flowState(flow, info = {}) {
     { state: prState, mergeable, draft, ci } = prPrecheck(pr);
   if (prState === "OPEN") {
     if (draft) return state(`#${flow.id} PR 是 draft → 先标记 ready：${pr.url}`, "pr_draft", { link: pr.url });
-    if (mergeable === "CONFLICTING")
+    if (mergeable === "CONFLICTING") {
+      const prPrefix = pr?.local === true ? "" : " PR";
       return state(
-        `#${flow.id} PR 与 ${flow.baseBranch ?? DEFAULT_BASE_BRANCH} 冲突 → /flow resume ${flow.id}`,
+        `#${flow.id}${prPrefix} 与 ${flow.baseBranch ?? DEFAULT_BASE_BRANCH} 冲突 → /flow resume ${flow.id}`,
         "pr_conflict",
         { command: `/flow resume ${flow.id}` },
       );
+    }
     if (mergeable !== "MERGEABLE") return state(`#${flow.id} PR 合并状态检查中，稍后再看`, "pr_mergeable_unknown");
     if (ci.status !== "green")
       return state(
@@ -2380,12 +2382,8 @@ async function requiredFlowWorktree(flowId, git = callGit) {
 }
 
 async function flowBranchLocation(flowId, git = callGit, mode) {
-  try {
-    await git(["show-ref", "--verify", "--quiet", `refs/heads/flow-${flowId}`]);
-    return "local";
-  } catch {
-    /* A missing local branch is not an error; check the remote next. */
-  }
+  // A missing local branch is not an error; check the remote next.
+  if (await localBranchExists(`refs/heads/flow-${flowId}`, git)) return "local";
   if (!mode.pullRequests && !mode.origin) return null;
   const remote = await git(["ls-remote", "--heads", "origin", `flow-${flowId}`]);
   return String(remote).trim() === "" ? null : "remote";
@@ -2661,6 +2659,8 @@ async function localMergeState(flow, git, root) {
 async function localFlowMerged(flow, git, root) {
   const baseBranch = flow.baseBranch ?? DEFAULT_BASE_BRANCH;
   const branch = `refs/heads/flow-${flow.id}`;
+  // 清理已删分支、后续步骤失败时，Flow 仍停在 ready：按已合并处理，复用补做清理。
+  if (!(await localBranchExists(branch, git, { cwd: root }))) return flow.status === "ready";
   try {
     await git(["merge-base", "--is-ancestor", branch, `refs/heads/${baseBranch}`], { cwd: root });
     return true;
@@ -2677,12 +2677,21 @@ async function localFlowMerged(flow, git, root) {
   }
 }
 
+async function localBranchExists(branch, git, options = {}) {
+  try {
+    await git(["show-ref", "--verify", "--quiet", branch], options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function mergeLocalFlow(flow, tracker, { orca, git }) {
   const baseBranch = flow.baseBranch ?? DEFAULT_BASE_BRANCH;
   const root = (await worktreeEntries(git))[0]?.[0] ?? process.cwd();
-  if ((await localMergeState(flow, git, root)) === "CONFLICTING")
-    throw new Error(`Flow #${flow.id} 与 ${baseBranch} 冲突；下一步：/flow resume ${flow.id}`);
   if (!(await localFlowMerged(flow, git, root))) {
+    if ((await localMergeState(flow, git, root)) === "CONFLICTING")
+      throw new Error(`Flow #${flow.id} 与 ${baseBranch} 冲突；下一步：/flow resume ${flow.id}`);
     const originalBranch = (await git(["branch", "--show-current"], { cwd: root })).trim();
     const status = (await git(["status", "--porcelain"], { cwd: root })).trim();
     if (status !== "")

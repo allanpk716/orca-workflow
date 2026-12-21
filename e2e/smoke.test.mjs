@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   TOY_REPO,
+  answerDesign,
+  answerGates,
   assertFlowClean,
   cleanup,
   closeTerminal,
@@ -12,15 +14,11 @@ import {
   flowPRs,
   flowctl,
   formatDuration,
-  hasDesignDone,
   issueView,
   log,
-  pendingGates,
-  readTerminal,
   runCurrentFor,
   runListFor,
   runShow,
-  sendTerminal,
   sleep,
   subIssues,
   terminalsIn,
@@ -38,50 +36,6 @@ const description = `给 greet.mjs 加一个 --version 参数。
 
 const labelsOf = (issue) => (issue.labels ?? []).map((label) => label.name ?? label);
 const stageOf = (issue) => labelsOf(issue).find((label) => label.startsWith("stage:"))?.slice("stage:".length);
-
-function designHandle(issue) {
-  for (const comment of [...(issue.comments ?? [])].reverse()) {
-    const match = String(comment.body ?? "").match(/<!--\s*flow:design-session handle=(term_[^ ]+)/);
-    if (match) return match[1];
-  }
-  return null;
-}
-
-async function answerDesign(issue, sent) {
-  const handle = designHandle(issue);
-  if (handle === null) return;
-  if (hasDesignDone(issue.comments)) return;
-  if (!sent.has(handle)) sent.set(handle, { at: Date.now(), count: 0, lastAt: 0 });
-  const state = sent.get(handle);
-  if (state.count >= 3) return;
-  const age = Date.now() - state.at;
-  if (age < 20_000 || Date.now() - state.lastAt < 45_000) return;
-  const terminal = await readTerminal(handle, 120).catch(() => ({}));
-  const tail = String((terminal.tail ?? []).join("\n")).trimEnd().slice(-2500);
-  const asking = /[?？]|question|问题/.test(tail.split("\n").slice(-8).join("\n"));
-  if (!asking && age < 90_000) return;
-  log(`Design session asks a question; sending preset reply ${state.count + 1}/3`);
-  await sendTerminal(handle, "按 issue 正文里的预设回答决定，不要再问；只建 1 张票，直接定稿并发 design-done。");
-  state.count += 1;
-  state.lastAt = Date.now();
-}
-
-async function answerGates(runId, coordinatorHandle, sent) {
-  if (runId === null || coordinatorHandle === null) return;
-  for (const gate of await pendingGates(runId)) {
-    const id = String(gate.id ?? gate.gateId ?? "");
-    if (!id) continue;
-    if (!sent.has(id)) sent.set(id, { count: 0, lastAt: 0 });
-    const state = sent.get(id);
-    if (state.count >= 3 || Date.now() - state.lastAt < 30_000) continue;
-    const question = String(gate.question ?? gate.spec ?? gate.title ?? "");
-    const choice = /失败|failure|retry/i.test(question) ? "retry" : "pr";
-    log(`Gate pending (${question.slice(0, 100)}); replying ${choice}`);
-    await sendTerminal(coordinatorHandle, choice);
-    state.count += 1;
-    state.lastAt = Date.now();
-  }
-}
 
 test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () => {
   const startedAt = Date.now();

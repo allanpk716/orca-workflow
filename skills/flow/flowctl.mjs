@@ -276,6 +276,8 @@ export const FLOW_LABELS = [
 
 export const WAIT_LIMIT_MS = 1_440_000;
 export const HUMAN_TICKET_POLL_MS = 60_000;
+const CI_WAIT_LIMIT_MS = 60 * 60_000;
+const CI_POLL_MS = 60_000;
 export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
 const MAX_TRANSIENT_QUEUE_FAILURES = 3;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
@@ -293,11 +295,11 @@ const TRADEOFF_BLOCK_RE =
 const GATE_MARKER_RE = /<!-- flow:gate round=(\d+) choice=(pr|fix|stop|rereview|t\d+) -->/g;
 const RETRY_INTENT_RE = new RegExp(
   "^<!--\\s*flow:gate-retry run=(\\S+) stage=(\\w+)" +
-    "(?: ticket=(\\d+))?(?: round=(\\d+))?(?: findings=(\\d+))?(?: rebase=(true))?" +
+    "(?: ticket=(\\d+))?(?: round=(\\d+))?(?: findings=(\\d+))?(?: rebase=(true))?(?: cifix=(true))?" +
     " attempt=(\\d+) choice=(retry|reroute)\\s*-->$",
 );
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
-const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+)| (rebase))?$/;
+const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+)| (rebase|cifix))?$/;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
 const PROGRESS_STAGE_RE = /^(\w+)@(\d+)@(\S+)$/;
 const PROGRESS_ROUTE_KEYS = {
@@ -475,7 +477,8 @@ export function flowTasks(flowId, taskResult) {
         stage: match[1],
         attempt: Number(match[2]),
         ...(match[4] !== undefined ? { [key]: Number(match[4]) } : {}),
-        ...(match[5] !== undefined ? { rebase: true } : {}),
+        ...(match[5] === "rebase" ? { rebase: true } : {}),
+        ...(match[5] === "cifix" ? { ciFix: true } : {}),
         status: TASK_STATUSES[task.status] ?? "active",
         result: task.result ?? null,
       },
@@ -734,6 +737,14 @@ const checkFailed = (check) => {
   const state = String(check?.state ?? "").toUpperCase();
   return CI_FAILURE_CONCLUSIONS.includes(conclusion) || CI_FAILURE_STATES.includes(state);
 };
+const checkRunning = (check) => {
+  const conclusion = String(check?.conclusion ?? "").toUpperCase();
+  const state = String(check?.state ?? "").toUpperCase();
+  return !CI_FAILURE_CONCLUSIONS.includes(conclusion) &&
+    !CI_FAILURE_STATES.includes(state) &&
+    !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion) &&
+    state !== "SUCCESS";
+};
 
 export function failedChecks(pr) {
   return (pr?.statusCheckRollup ?? []).filter(checkFailed).map((check) => {
@@ -752,14 +763,26 @@ export function ciFailureSummary(pr) {
 export function ciState(pr) {
   let running = null;
   for (const check of pr?.statusCheckRollup ?? []) {
-    const conclusion = String(check?.conclusion ?? "").toUpperCase(),
-      state = String(check?.state ?? "").toUpperCase();
     const url = check?.detailsUrl ?? check?.targetUrl ?? pr?.url;
     if (checkFailed(check)) return { status: "failed", url };
-    if (running === null && !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion) && state !== "SUCCESS")
-      running = { status: "running", url };
+    if (running === null && checkRunning(check)) running = { status: "running", url };
   }
   return running ?? { status: "green" };
+}
+
+function ciWaitAction(pr, now) {
+  const startedAt = (pr?.statusCheckRollup ?? [])
+    .filter(checkRunning)
+    .map((check) => {
+      const value = check?.startedAt;
+      if (value instanceof Date) return value.getTime();
+      if (typeof value === "number") return value;
+      return Date.parse(String(value ?? ""));
+    })
+    .filter((value) => Number.isFinite(value))
+    .sort((left, right) => left - right)[0] ?? null;
+  if (startedAt !== null && now - startedAt > CI_WAIT_LIMIT_MS) return { type: "finish" };
+  return { type: "wait", reason: "ci", waitMs: CI_POLL_MS };
 }
 
 export async function switchTerminal(handle, { orca = callOrca } = {}) {
@@ -1006,8 +1029,9 @@ export function parseRetryIntents(comments) {
         ...(match[4] !== undefined ? { round: Number(match[4]) } : {}),
         ...(match[5] !== undefined ? { findingsRound: Number(match[5]) } : {}),
         ...(match[6] !== undefined ? { rebase: true } : {}),
-        attempt: Number(match[7]),
-        choice: match[8],
+        ...(match[7] !== undefined ? { ciFix: true } : {}),
+        attempt: Number(match[8]),
+        choice: match[9],
       })),
   );
 }
@@ -1020,6 +1044,7 @@ function retryIntentComment(runId, action, choice) {
     ...(action.round !== undefined ? [`round=${action.round}`] : []),
     ...(action.findingsRound !== undefined ? [`findings=${action.findingsRound}`] : []),
     ...(action.rebase === true ? ["rebase=true"] : []),
+    ...(action.ciFix === true ? ["cifix=true"] : []),
     `attempt=${action.attempt}`,
     `choice=${choice}`,
   ];
@@ -1237,7 +1262,8 @@ function hasRetryIntent(snapshot, unit, attempt) {
     (intent.ticket ?? undefined) === unit.dispatch.ticket &&
     (intent.round ?? undefined) === unit.dispatch.round &&
     (intent.findingsRound ?? undefined) === unit.dispatch.findingsRound &&
-    (intent.rebase ?? undefined) === unit.dispatch.rebase);
+    (intent.rebase ?? undefined) === unit.dispatch.rebase &&
+    (intent.ciFix ?? undefined) === unit.dispatch.ciFix);
 }
 
 function settleUnit(snapshot, tasks, unit) {
@@ -1647,7 +1673,7 @@ function decideNextCore(snapshot) {
     prState = String(pr?.state ?? "").toUpperCase(),
     mergeable = prMergeState(pr);
   if (prState === "OPEN" && mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING") return { type: "wait" };
-  const initialTasks = tasks.filter((task) => task.rebase !== true);
+  const initialTasks = tasks.filter((task) => task.rebase !== true && task.ciFix !== true);
   const initialUnit = {
     dispatch: { stage: "pr" },
     routeKey: "implement",
@@ -1667,6 +1693,17 @@ function decideNextCore(snapshot) {
         failure: "rebase Worker 已结束，但 PR 仍与 base 冲突",
       },
     );
+  if (prState === "OPEN" && mergeable === "MERGEABLE") {
+    const ci = ciState(pr);
+    if (ci.status === "running") return ciWaitAction(pr, snapshot.now);
+    if (ci.status !== "failed") return { type: "finish" };
+    return settleUnit(snapshot, tasks.filter((task) => task.ciFix === true), {
+      dispatch: { stage: "pr", ciFix: true, checks: failedChecks(pr) },
+      routeKey: "implement",
+      label: "修 CI",
+      failure: `修 CI Worker 已结束，但 PR CI 仍失败：${ciFailureSummary(pr)}`,
+    });
+  }
   if (pr !== null && ["OPEN", "MERGED"].includes(prState)) return { type: "finish" };
   return settleUnit(snapshot, initialTasks, initialUnit);
 }
@@ -1896,6 +1933,10 @@ export function dispatchTemplateValues(
     ticketReference,
   },
 ) {
+  const ciChecks = action.checks ?? [];
+  const ciLogCommands = ciChecks
+    .map(({ runId }) => (runId === null ? null : `gh run view ${runId} --log-failed`))
+    .filter(Boolean);
   return {
     FLOW_ID: flowId,
     ISSUE_URL: issue?.url,
@@ -1914,23 +1955,31 @@ export function dispatchTemplateValues(
     SKILLS_DIR: path.join(process.env.HOME ?? "", ".agents", "skills"),
     SKIPPED: skipped,
     DECISIONS: renderDecisions(parseReviewMarkers(issue?.comments), parseGateMarkers(issue?.comments)),
+    CI_CHECKS: ciChecks.length === 0
+      ? "无"
+      : ciChecks
+          .map(({ name, url, runId }) =>
+            `- ${name} — ${url ?? "无详情 URL"} — ${runId === null ? "run id 未解析出" : `run ${runId}`}`)
+          .join("\n"),
+    CI_LOG_COMMANDS: ciLogCommands.length === 0
+      ? "run id 未解析出；请打开失败 check 的详情 URL 查看"
+      : ciLogCommands.join("\n"),
     FLOWCTL: flowctlCommand(),
   };
 }
 
 export function dispatchTemplate(action) {
-  return action.rebase
-    ? "rebase.md"
-    : action.findingsRound !== undefined
-      ? "review-fix.md"
-      : action.ticket === undefined
-        ? `${action.stage}.md`
-        : "ticket.md";
+  if (action.ciFix) return "ci-fix.md";
+  if (action.rebase) return "rebase.md";
+  if (action.findingsRound !== undefined) return "review-fix.md";
+  return action.ticket === undefined ? `${action.stage}.md` : "ticket.md";
 }
 
 export function dispatchTitle(flowId, action) {
   const suffix =
-    action.ticket !== undefined
+    action.ciFix
+      ? " cifix"
+      : action.ticket !== undefined
       ? ` ticket=${action.ticket}`
       : action.round !== undefined
         ? ` round=${action.round}`
@@ -4379,7 +4428,7 @@ async function execDispatch(flowId, action) {
   try {
     const template = dispatchTemplate(action);
     const skipped =
-      action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
+      action.stage === "pr" && action.rebase !== true && action.ciFix !== true && flow.kind === "feature"
         ? (await fetchFlowTickets(flowId))
             .filter((ticket) => ticket.skipped)
             .map((ticket) => `#${ticket.number}`)
@@ -4850,9 +4899,13 @@ export async function runWait(
     worktree = null,
     random = Math.random,
     sleep = delay,
+    waitMs = null,
   } = {},
 ) {
   flowIdArgument(flowId);
+  if (waitMs !== null && (!Number.isInteger(waitMs) || waitMs <= 0))
+    throw new Error(`invalid waitMs: ${waitMs} (expected a positive integer)`);
+  const waitLimitMs = waitMs === null ? WAIT_LIMIT_MS : Math.min(waitMs, WAIT_LIMIT_MS);
   const waitCheck = check ?? (async (segmentMs) => {
     const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
     const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
@@ -4867,7 +4920,7 @@ export async function runWait(
   const timestamp = now();
   const cooldown = tracker.kind === "github" ? readGithubCooldown({ now: () => timestamp }) : null;
   if (cooldown !== null) {
-    const result = await waitCheck(Math.min(cooldown.until - timestamp, WAIT_LIMIT_MS));
+    const result = await waitCheck(Math.min(cooldown.until - timestamp, waitLimitMs));
     if (result.type === "messages") {
       return print(JSON.stringify({ type: "messages", messages: result.messages }));
     }
@@ -4888,7 +4941,7 @@ export async function runWait(
   const watchTickets = globallyQueued || marker === undefined
     ? []
     : await awaitedHumanTickets(flowId, marker.tickets);
-  const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
+  const timeoutMs = Math.min(remaining, waitLimitMs);
   const result = globallyQueued
     ? await waitGlobalQueue({
         flowId,
@@ -5502,7 +5555,7 @@ async function runCli() {
       console.log(await switchTerminal(first));
     },
     exec: () => runExec(flowIdArgument(first), rest[0]),
-    wait: () => runWait(first),
+    wait: () => runWait(first, parseWaitOptions(rest)),
     verify: () => runVerify(first),
     version: async () => console.log(await versionLabel()),
   };
@@ -5519,6 +5572,16 @@ async function runCli() {
 async function runMerge(args = []) {
   if (args.length !== 1) throw new Error("usage: flowctl merge <ID>");
   await printLines(mergeFlow(flowIdArgument(args[0])));
+}
+
+function parseWaitOptions(args = []) {
+  if (args.length === 0) return {};
+  if (args.length !== 2 || args[0] !== "--wait-ms")
+    throw new Error("usage: flowctl wait <ID> [--wait-ms <ms>]");
+  const waitMs = Number(args[1]);
+  if (!Number.isInteger(waitMs) || waitMs <= 0)
+    throw new Error(`invalid --wait-ms: ${args[1]} (expected a positive integer)`);
+  return { waitMs };
 }
 
 function invokedDirectly() {

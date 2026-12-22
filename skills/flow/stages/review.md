@@ -29,7 +29,6 @@ Deliverable — post exactly one comment on the Flow issue with
 `{{FLOWCTL}} issue comment {{FLOW_ID}} --body-file -`. The first line must be
 exactly (copy it, replacing only `<K>` and
 `<yes|no>`):
-
 `<!-- flow:review round={{ROUND}} findings=<K> tradeoff=<yes|no> -->`
 
 K is the number of findings; use tradeoff=yes when a human must weigh
@@ -37,9 +36,7 @@ something.
 
 Right below the marker line, write exactly one summary line per finding,
 consecutively, in this format:
-
 `- [重要|次要][回归|未修好]? 一句话摘要（修复：小|中|大）`
-
 - 重要: wrong results, hangs, or data problems. 次要: wording, style, or
   missing tests.
 - No source tag means newly found this round. 回归 means introduced by the
@@ -57,21 +54,17 @@ When `tradeoff=yes`, write exactly one tradeoff block after the summary lines.
 The block is Chinese, readable by the user, and does not pile up identifiers.
 If there are multiple tradeoffs, write only the one that most blocks merging; leave the others for a later round.
 Use this format and this kind of example:
-
 `<!-- flow:tradeoff -->
 背景：安装文档改过后，还没在干净机器上照新文档走过一遍。
 1. 【改代码】补自动复测：把复测自动化；代价是安装流程要多一个脚本。
 2. 【不改】先直接合并：合并更快；风险是新用户可能配错 API key。
 倾向：1，复测能挡住新用户一定会遇到的问题。
 <!-- /flow:tradeoff -->`
-
 - 【改代码】means the review-fix Worker must make this change.
 - 【不改】means the choice is settled and no code change is needed.
 - 【人工】means a person must do something outside the repository.
 
 For round 2 or later, the previous round's findings already have review-fix
 commits; review the complete diff again.
-
 Do not change code, do not commit, and do not touch labels.
-
 When done, follow the Orca preamble's worker_done convention and report.

@@ -137,7 +137,7 @@ test("pr 和 review 模板渲染 master 基准分支", async () => {
   const reviewSpec = renderDispatchSpec(await read("review.md"), reviewValues);
 
   assert.match(prSpec, /pr create --base master --head flow-58/);
-  assert.equal(prSpec.includes("gh "), false);
+  assert.equal(prSpec.includes("gh pr create"), false);
   assert.match(reviewSpec, /git diff origin\/master\.\.\.HEAD/);
   assert.equal(prSpec.includes("{{BASE_BRANCH}}"), false);
   assert.equal(reviewSpec.includes("{{BASE_BRANCH}}"), false);

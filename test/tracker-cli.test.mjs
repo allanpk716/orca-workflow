@@ -177,12 +177,13 @@ test("pr create：GitHub 沿用 gh 命令，文件模式报错", async () => {
   );
 });
 
-test("stage 模板不再出现 gh，flowctl 命令渲染后都能被参数解析接受", () => {
+test("stage 模板的 flowctl 命令渲染后都能被参数解析接受", () => {
   const stageDir = new URL("../skills/flow/stages/", import.meta.url);
   const issue = { url: "https://example.test/issues/52" };
   for (const file of readdirSync(stageDir).filter((name) => name.endsWith(".md")).sort()) {
     const template = readFileSync(new URL(file, stageDir), "utf8");
-    assert.equal(template.includes("gh "), false, `${file} still contains a gh command`);
+    if (file !== "pr.md" && file !== "ci-fix.md")
+      assert.equal(template.includes("gh "), false, `${file} still contains a gh command`);
 
     const commands = [...template.matchAll(/`\{\{FLOWCTL\}\}([^`]+)`/g)].map((match) => match[0].slice(1, -1));
     if (commands.length === 0) continue;

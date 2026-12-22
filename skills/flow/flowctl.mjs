@@ -670,10 +670,16 @@ export function flowState(flow, info = {}) {
       );
     }
     if (mergeable !== "MERGEABLE") return state(`#${flow.id} PR 合并状态检查中，稍后再看`, "pr_mergeable_unknown");
+    if (ci.status === "failed")
+      return state(
+        `#${flow.id} PR CI 失败：${ciFailureSummary(pr)} → /flow resume ${flow.id}`,
+        "pr_ci_failed",
+        { command: `/flow resume ${flow.id}` },
+      );
     if (ci.status !== "green")
       return state(
-        `#${flow.id} PR CI ${ci.status === "failed" ? "失败" : "进行中"} → ${ci.url}`,
-        ci.status === "failed" ? "pr_ci_failed" : "pr_ci_running",
+        `#${flow.id} PR CI 进行中 → ${ci.url}`,
+        "pr_ci_running",
         { link: ci.url },
       );
     return state(`#${flow.id} 已完成 · 只差合并 → /flow merge ${flow.id}`, "pr_open", {
@@ -719,19 +725,37 @@ function prPrecheck(pr) {
     ci: ciState(pr),
   };
 }
+const CI_FAILURE_CONCLUSIONS = [
+  "FAILURE", "ERROR", "ACTION_REQUIRED", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE",
+];
+const CI_FAILURE_STATES = ["FAILURE", "ERROR"];
+const checkFailed = (check) => {
+  const conclusion = String(check?.conclusion ?? "").toUpperCase();
+  const state = String(check?.state ?? "").toUpperCase();
+  return CI_FAILURE_CONCLUSIONS.includes(conclusion) || CI_FAILURE_STATES.includes(state);
+};
+
+export function failedChecks(pr) {
+  return (pr?.statusCheckRollup ?? []).filter(checkFailed).map((check) => {
+    const url = check?.detailsUrl ?? check?.targetUrl ?? null;
+    const runId = /\/actions\/runs\/(\d+)/.exec(String(url ?? ""))?.[1] ?? null;
+    const name = check?.name ?? check?.context ?? "未命名 check";
+    return { name, url, runId };
+  });
+}
+
+export function ciFailureSummary(pr) {
+  const names = failedChecks(pr).map(({ name }) => name);
+  return names.length > 2 ? `${names.slice(0, 2).join("、")} 等 ${names.length} 项` : names.join("、");
+}
+
 export function ciState(pr) {
   let running = null;
   for (const check of pr?.statusCheckRollup ?? []) {
     const conclusion = String(check?.conclusion ?? "").toUpperCase(),
       state = String(check?.state ?? "").toUpperCase();
     const url = check?.detailsUrl ?? check?.targetUrl ?? pr?.url;
-    if (
-      ["FAILURE", "ERROR", "ACTION_REQUIRED", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE"].includes(
-        conclusion,
-      ) ||
-      ["FAILURE", "ERROR"].includes(state)
-    )
-      return { status: "failed", url };
+    if (checkFailed(check)) return { status: "failed", url };
     if (running === null && !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion) && state !== "SUCCESS")
       running = { status: "running", url };
   }
@@ -3386,7 +3410,7 @@ export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = ca
   if (ci.status !== "green")
     throw new Error(
       ci.status === "failed"
-        ? `CI 失败；下一步：查看 ${ci.url}`
+        ? `CI 失败（${ciFailureSummary(pr)}）；下一步：/flow resume ${flowId}：${ci.url}`
         : `CI 进行中；下一步：稍后重跑 /flow merge ${flowId}：${ci.url}`,
     );
   await selectedTracker.mergePullRequest(pr.number);

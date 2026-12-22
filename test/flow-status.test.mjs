@@ -186,7 +186,7 @@ test("statusFlows derives its descriptions from Next steps", async () => {
   };
   const ready = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
   assert.deepEqual(await statusFlows([ready], io), [
-    "#7  fix  Fix greeting output  stage:pr  票 4/14  PR CI 失败 → https://ci.test/failed",
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  PR CI 失败：未命名 check → /flow resume 7",
   ]);
 
   const conflictIo = makeIo();

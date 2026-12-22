@@ -113,6 +113,12 @@ function timeValue(text) {
   return Number.isFinite(value) ? value : null;
 }
 
+function injectError(value, ...args) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "function") return value(...args) ?? null;
+  return value;
+}
+
 function restIssueItem(entry, isPull = false) {
   return {
     number: entry.number,
@@ -274,6 +280,8 @@ export function fakeGithub({
     token,
     labels: [],
     sequence: Date.parse("2026-12-22T00:00:00Z"),
+    restError: null,
+    graphqlError: null,
     rateLimit: {
       core: { limit: 5000, remaining: 5000, reset: 1_900_000_000, ...(rateLimit.core ?? {}) },
       graphql: { limit: 5000, remaining: 5000, reset: 1_900_000_000, ...(rateLimit.graphql ?? {}) },
@@ -300,6 +308,10 @@ export function fakeGithub({
       state.rateLimit.graphql.remaining = Math.max(0, state.rateLimit.graphql.remaining - 1);
       payload = JSON.parse(init.body ?? "{}");
     }
+    const requestError = isGraphql
+      ? injectError(state.graphqlError, payload?.query, payload?.variables ?? {})
+      : injectError(state.restError, requestPath, url);
+    if (requestError !== null) throw requestError;
     let body = isGraphql
       ? { data: graphqlResponse(state, payload.query, payload.variables ?? {}) }
       : restBody(state, url);

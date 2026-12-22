@@ -24,6 +24,7 @@ import {
   stopFlows,
   workersToStop,
 } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 const testState = trackedMkdtempSync(join(tmpdir(), "flow-status-state-"));
@@ -53,7 +54,88 @@ function flowIssue(overrides = {}) {
   };
 }
 
+function flowIssueState(overrides = {}) {
+  return {
+    number: 7, title: "Fix greeting output", body: "",
+    labels: ["flow:fix", "flow:active", "stage:implement"],
+    ...overrides,
+  };
+}
+
+function flowTickets(parent, total, completed, first = 100) {
+  return Array.from({ length: total }, (_, index) => ({
+    number: first + index,
+    title: `Ticket ${first + index}`,
+    parent,
+    state: index < completed ? "CLOSED" : "OPEN",
+  }));
+}
+
+function mergedPull(number, branch) {
+  return { number, state: "MERGED", headBranch: branch };
+}
+
+let fakeRepoSequence = 0;
+
 function makeIo({
+  worktree = WORKTREE, rebase = false, runShow: shown = runShow, terminals = terminalList, pushError = null,
+  issues = [flowIssueState(), ...flowTickets(7, 14, 4)],
+  pulls = [mergedPull(9, "flow-7")],
+} = {}) {
+  const github = fakeGithub({ name: `r${++fakeRepoSequence}`, issues, pulls });
+  const calls = [];
+  const record = (tool, command, args) => calls.push({ tool, command, args });
+  let rebasePath = null;
+  let headNameFile = null;
+  if (rebase) {
+    rebasePath = trackedMkdtempSync(join(tmpdir(), "flow-status-rebase-"));
+    headNameFile = join(rebasePath, "head-name");
+    writeFileSync(headNameFile, "refs/heads/flow-7\n");
+  }
+  const gh = async (args, options) => {
+    record("gh", args[0], args);
+    return github.gh(args, options);
+  };
+  gh.fetch = github.fetch;
+  return {
+    rebasePath,
+    cleanup: () => {
+      if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
+    },
+    calls,
+    github,
+    trackerSetting: { kind: "github", scope: "global" },
+    orca: async (command, args) => {
+      record("orca", command, args);
+      if (command === "orchestration" && args[0] === "run-list") return runList;
+      if (command === "orchestration" && args[0] === "run-show") return shown;
+      if (command === "terminal" && args[0] === "list") return terminals;
+      if (command === "orchestration" && args[0] === "worker-list") {
+        return args[2] === "run_7_other"
+          ? { workers: workerList.workers.filter((worker) => worker.dispatchId === "ctx_other") }
+          : workerList;
+      }
+      return {};
+    },
+    gh,
+    git: async (args) => {
+      record("git", args[0], args);
+      if (args[0] === "worktree" && args[1] === "list") {
+        if (worktree === null) return "";
+        return rebase
+          ? `worktree ${worktree}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`
+          : `worktree ${worktree}\nbranch refs/heads/flow-7\n`;
+      }
+      if (args[0] === "-C" && args[2] === "rev-parse") return `${headNameFile}\n`;
+      if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
+      if (args[0] === "push" && pushError !== null) throw pushError;
+      return "";
+    },
+  };
+}
+
+// #111 的录制回放、TTL、写后作废用例仍按 gh 读命令的旧语义测试，收尾票再迁移。
+function makeLegacyIo({
   worktree = WORKTREE, rebase = false, runShow: shown = runShow, terminals = terminalList, pushError = null,
   activeIssues = [flowIssue()], readyIssues = [],
 } = {}) {
@@ -118,6 +200,14 @@ function commandText(call) {
   return `${call.tool} ${call.command ?? ""} ${args.join(" ")}`.replace(/\s+/g, " ").trim();
 }
 
+function ghReadCommands(io) {
+  return io.calls.filter((call) => call.tool === "gh" && (
+    (call.command === "issue" && ["view", "list"].includes(call.args[1]))
+    || (call.command === "pr" && ["view", "list"].includes(call.args[1]))
+    || call.command === "api"
+  ));
+}
+
 test("flow status lines cover every user-visible state", () => {
   const flow = { id: 7, kind: "fix", status: "active", stage: "diagnose", title: "Fix greeting output" };
   assert.equal(flowStatusLine(flow, { tickets: { completed: 4, total: 14 }, coordinatorOnline: true }), "#7  fix  Fix greeting output  stage:diagnose  票 4/14  Coordinator 在线");
@@ -174,31 +264,25 @@ test("a worktree mid-rebase keeps its live Coordinator online", async () => {
 });
 
 test("statusFlows derives its descriptions from Next steps", async () => {
-  const io = makeIo();
-  const originalGh = io.gh;
-  io.gh = async (args) => {
-    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
-    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
-      statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }],
-    });
-    return originalGh(args);
-  };
-  const ready = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  const ready = { number: 7, title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] };
+  const io = makeIo({
+    issues: [ready, ...flowTickets(7, 14, 4)],
+    pulls: [{
+      number: 9, state: "OPEN", headBranch: "flow-7", isDraft: false, mergeable: "MERGEABLE",
+      checks: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }],
+    }],
+  });
   assert.deepEqual(await statusFlows([ready], io), [
     "#7  fix  Fix greeting output  stage:pr  票 4/14  PR CI 失败：未命名 check → /flow resume 7",
   ]);
 
-  const conflictIo = makeIo();
-  const originalConflictGh = conflictIo.gh;
-  conflictIo.gh = async (args) => {
-    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
-    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
-      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
-    });
-    return originalConflictGh(args);
-  };
+  const conflictIo = makeIo({
+    issues: [ready, ...flowTickets(7, 14, 4)],
+    pulls: [{
+      number: 9, state: "OPEN", headBranch: "flow-7", isDraft: false, mergeable: "CONFLICTING",
+      checks: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+    }],
+  });
   assert.deepEqual(await statusFlows([ready], conflictIo), [
     "#7  fix  Fix greeting output  stage:pr  票 4/14  PR 与 main 冲突 → /flow resume 7",
   ]);
@@ -214,46 +298,42 @@ test("statusFlows derives its descriptions from Next steps", async () => {
     "#7  fix  Fix greeting output  stage:implement  票 4/14  待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
 
-  const humanIo = makeIo(), humanIssue = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
-  const originalHumanGh = humanIo.gh;
-  humanIo.gh = async (args) => {
-    if (args[0] === "issue" && args[1] === "view") return JSON.stringify({ ...humanIssue, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] });
-    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number="))) {
-      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{ number: 12, state: "OPEN", url: "https://example.test/issues/12" }] } } } } });
-    }
-    return originalHumanGh(args);
+  const humanIssue = {
+    number: 7, title: "Fix greeting output", labels: ["flow:feature", "flow:active", "stage:implement"],
+    comments: [{ body: "<!-- flow:await-human tickets=12 -->" }],
   };
+  const humanIo = makeIo({
+    issues: [
+      humanIssue,
+      { number: 12, title: "", parent: 7, state: "OPEN", url: "https://example.test/issues/12" },
+      ...flowTickets(7, 13, 4, 100),
+    ],
+  });
   assert.deepEqual(await statusFlows([humanIssue], humanIo), [
     "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12，做完关票即可 → https://example.test/issues/12",
   ]);
 });
 
 test("statusFlows queries only the requested Flow", async () => {
-  const human = flowIssue({ labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }] });
-  const dependency = flowIssue({
-    number: 8, title: "Second Flow", labels: [{ name: "flow:feature" }, { name: "flow:ready" }, { name: "stage:pr" }],
-  });
-  const io = makeIo({ activeIssues: [human], readyIssues: [dependency] });
-  const originalGh = io.gh;
-  io.gh = async (args) => {
-    if (args[0] === "issue" && args[1] === "view") return JSON.stringify({ ...human, body: "", comments: [{ body: "<!-- flow:await-human tickets=12 -->" }] });
-    if (args[0] === "api" && args[1] === "graphql" && args.some((arg) => arg.startsWith("number=7"))) {
-      return JSON.stringify({ data: { repository: { issue: { subIssues: { nodes: [{
-        number: 12, state: "OPEN", url: "https://example.test/issues/12", title: "人工：#8 合并到 main 后关闭本票",
-      }] } } } } });
-    }
-    if (args[0] === "pr" && args[1] === "list" && args[3] === "flow-8") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
-    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "MERGEABLE",
-      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
-    });
-    return originalGh(args);
+  const human = {
+    number: 7, title: "Fix greeting output", labels: ["flow:feature", "flow:active", "stage:implement"],
+    comments: [{ body: "<!-- flow:await-human tickets=12 -->" }],
   };
+  const dependency = { number: 8, title: "Second Flow", labels: ["flow:feature", "flow:ready", "stage:pr"] };
+  const io = makeIo({
+    issues: [
+      human,
+      { number: 12, title: "人工：#8 合并到 main 后关闭本票", parent: 7, state: "OPEN", url: "https://example.test/issues/12" },
+      ...flowTickets(7, 13, 4, 100),
+      dependency,
+      ...flowTickets(8, 14, 4, 200),
+    ],
+  });
   assert.deepEqual(await statusFlows([human], io), [
     "#7  feature  Fix greeting output  stage:implement  票 4/14  等人工票 #12：#8 合并到 main 后关闭本票 → https://example.test/issues/12",
   ]);
-  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list"), false);
-  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "pr" && call.args[3] === "flow-8"), false);
+  assert.deepEqual(ghReadCommands(io), []);
+  assert.equal(io.github.requests.some((request) => String(request.path ?? "").includes("flow-8")), false);
 });
 
 test("collectStatus reports a conflicting ready Flow as a resume command", async () => {
@@ -261,16 +341,14 @@ test("collectStatus reports a conflicting ready Flow as a resume command", async
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   try {
-    const io = makeIo({ readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })] });
-    const originalGh = io.gh;
-    io.gh = async (args) => {
-      if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
-      if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-        number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
-        statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
-      });
-      return originalGh(args);
-    };
+    const ready = { number: 7, title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] };
+    const io = makeIo({
+      issues: [ready, ...flowTickets(7, 14, 4)],
+      pulls: [{
+        number: 9, state: "OPEN", headBranch: "flow-7", isDraft: false, mergeable: "CONFLICTING",
+        checks: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+      }],
+    });
     assert.deepEqual(await collectStatus(io), [
       "GitHub 数据 0 秒前",
       "需要你处理：",
@@ -290,7 +368,8 @@ test("collectStatus summarizes active Flows without ever calling orchestration c
     const io = makeIo();
     assert.deepEqual(await collectStatus(io), ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14"]);
     assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
-    assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
+    assert.deepEqual(ghReadCommands(io), []);
+    assert.equal(io.github.requests.some((request) => request.kind === "graphql"), true);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -322,6 +401,7 @@ test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横
       throttle: null,
     });
     assert.equal(io.calls.some((call) => call.tool === "gh"), false);
+    assert.equal(io.github.requests.length, 0);
     assert.deepEqual(renderStatusText(model), ["GitHub 限流冷却中，15:30 恢复", "无需操作"]);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
@@ -357,11 +437,8 @@ test("statusModel：冷却结束后恢复查询并返回 cooldown 为 null", asy
 
     assert.equal(model.cooldown, null);
     assert.equal(model.running.length, 1);
-    assert.deepEqual(
-      io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]),
-      ["flow:active", "flow:ready"],
-    );
-    assert.equal(existsSync(markerFile), false);
+    assert.deepEqual(ghReadCommands(io), []);
+    assert.equal(io.github.requests.some((request) => request.kind === "graphql"), true);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -374,7 +451,7 @@ test("statusModel：冷却中回放最后一份缓存且不再调用 gh", async 
   process.env.XDG_STATE_HOME = state;
   const until = 100_000;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const options = {
       ...io,
       cleanup: false,
@@ -405,7 +482,7 @@ test("statusModel：刷新中行级限流不覆盖上一份完整缓存", async 
   process.env.XDG_STATE_HOME = state;
   let timestamp = 0;
   try {
-    const io = makeIo({ activeIssues: [flowIssue(), flowIssue({ number: 8, title: "Second Flow" })] });
+    const io = makeLegacyIo({ activeIssues: [flowIssue(), flowIssue({ number: 8, title: "Second Flow" })] });
     const options = {
       ...io,
       cleanup: false,
@@ -446,7 +523,7 @@ test("statusModel：TTL 内回放 GitHub 读取，过期后重新查询", async 
   process.env.XDG_STATE_HOME = state;
   let timestamp = 0;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const readRoutes = async () => ({ routes: { watchInterval: "60s" } });
     const call = () => statusModel({
       ...io,
@@ -482,7 +559,7 @@ test("statusModel：并发刷新只有一个实时查询，另一个读缓存", 
   const timestamp = 1_000;
   let releaseFirstRead = () => {};
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const originalGh = io.gh;
     const firstReadStarted = new Promise((resolve) => {
       releaseFirstRead = resolve;
@@ -528,7 +605,7 @@ test("statusModel：超过 120s 的刷新锁视为陈旧并可接管", async () 
   process.env.XDG_STATE_HOME = state;
   let timestamp = 0;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
     const originalGit = io.git;
     io.git = async (args, options) => {
@@ -571,7 +648,7 @@ test("statusModel：无缓存且锁被持有时最多等 30s 后直查且不写�
   process.env.XDG_STATE_HOME = state;
   let timestamp = 0;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
     const originalGit = io.git;
     io.git = async (args, options) => {
@@ -612,7 +689,7 @@ test("statusModel：同一仓库的不同 worktree 共用状态缓存", async ()
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
     const worktreeA = trackedMkdtempSync(join(tmpdir(), "flow-status-worktree-a-"));
     const worktreeB = trackedMkdtempSync(join(tmpdir(), "flow-status-worktree-b-"));
@@ -726,7 +803,12 @@ test("collectStatus counts global workers once for every queued Flow", async () 
     await markQueued(8, "/repo-b/flow-8");
     let usageCalls = 0;
     const io = makeIo({
-      activeIssues: [flowIssue(), flowIssue({ number: 8, title: "Second Flow" })],
+      issues: [
+        flowIssueState(),
+        ...flowTickets(7, 14, 4),
+        flowIssueState({ number: 8, title: "Second Flow" }),
+        ...flowTickets(8, 14, 4, 200),
+      ],
     });
     io.git = async (args) => {
       io.calls.push({ tool: "git", command: args[0], args });
@@ -796,13 +878,13 @@ test("collectStatus hides the queue and skips worker-list when no limit is set",
 });
 
 test("merged Flow cleanup calls the steps in order and reports success", async () => {
-  const io = makeIo();
-  const issue = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  const issue = { number: 7, title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] };
+  const io = makeIo({ issues: [issue, ...flowTickets(7, 14, 4)] });
   assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）"]);
-  assert.deepEqual(io.calls.map(commandText), [
-    "gh api repos/{owner}/{repo}/issues/7 --jq .sub_issues_summary",
+  assert.deepEqual(io.calls
+    .filter((call) => call.tool !== "gh" || ["edit", "close"].includes(call.args[1]))
+    .map(commandText), [
     "git worktree list --porcelain",
-    "gh pr list --head flow-7 --state all --json number,url,state --limit 1",
     "orca worktree rm --worktree path:/worktrees/flow-7 --json",
     "git branch --list flow-7 --format=%(refname:short)",
     "git branch -D flow-7",
@@ -810,6 +892,10 @@ test("merged Flow cleanup calls the steps in order and reports success", async (
     "gh issue edit 7 --add-label flow:done --remove-label flow:ready",
     "gh issue close 7",
   ]);
+  assert.equal(io.github.requests.some((request) =>
+    request.kind === "rest" && request.status === 200 && /\/pulls\?/.test(String(request.path))
+    && String(request.path).includes("flow-7") && String(request.path).includes("state=all")), true);
+  assert.deepEqual(ghReadCommands(io), []);
 });
 
 test("statusModel 命中缓存时 cleanup 仍照常实时执行", async () => {
@@ -817,7 +903,7 @@ test("statusModel 命中缓存时 cleanup 仍照常实时执行", async () => {
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   try {
-    const io = makeIo({
+    const io = makeLegacyIo({
       activeIssues: [],
       readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })],
     });
@@ -851,7 +937,7 @@ test("GitHub tracker 写操作成功后作废状态缓存", async () => {
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   try {
-    const io = makeIo();
+    const io = makeLegacyIo();
     const originalGit = io.git;
     const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim();
     io.git = async (args, options) => {
@@ -884,8 +970,8 @@ test("GitHub tracker 写操作成功后作废状态缓存", async () => {
 
 test("cleanup stops at a failed step and does not change labels or close the issue", async () => {
   const error = new Error("protected branch\nsecond line");
-  const io = makeIo({ pushError: error });
-  const issue = flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] });
+  const issue = { number: 7, title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] };
+  const io = makeIo({ pushError: error, issues: [issue, ...flowTickets(7, 14, 4)] });
   assert.deepEqual(await statusFlows([issue], io), ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，清理失败：删除远程分支：protected branch → /flow"]);
   assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && (call.args[1] === "edit" || call.args[1] === "close")), false);
   assert.equal(io.calls.at(-1).tool, "git");
@@ -908,38 +994,25 @@ test("stop stops matching Workers, closes the Coordinator, and changes only Flow
 
 test("stop rejects stopped, done, and non-Flow issues", async () => {
   const cases = [
-    [[{ name: "flow:fix" }, { name: "flow:stopped" }], /不能 stop/],
-    [[{ name: "flow:fix" }, { name: "flow:done" }], /不能 stop/],
-    [[{ name: "bug" }], /不是 Flow issue/],
+    [["flow:fix", "flow:stopped"], /不能 stop/],
+    [["flow:fix", "flow:done"], /不能 stop/],
+    [["bug"], /不是 Flow issue/],
   ];
   for (const [labels, pattern] of cases) {
-    const issue = { ...stopIssue, labels };
-    const io = makeIo();
-    io.gh = async (args) => {
-      if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
-      throw new Error("unexpected call");
-    };
+    const io = makeIo({ issues: [flowIssueState({ labels })] });
     await assert.rejects(() => stopFlows(7, io), pattern);
+    assert.equal(io.calls.some((call) => call.tool === "gh" && call.args[1] === "edit"), false);
   }
 });
 
 test("stop without an ID handles zero, one, and many active Flows", async () => {
-  const empty = makeIo();
-  empty.gh = async (args) => (args[0] === "issue" && args[1] === "list" ? "[]" : "");
+  const empty = makeIo({ issues: [] });
   assert.deepEqual(await stopFlows(null, empty), ["没有进行中的 Flow"]);
 
   const one = makeIo();
   assert.equal((await stopFlows(null, one))[0].startsWith("Flow #7 已停止：停了 1 个 Worker，已关闭 Coordinator"), true);
 
-  const many = makeIo();
-  many.gh = async (args) => {
-    if (args[0] === "issue" && args[1] === "list") return JSON.stringify([flowIssue(), flowIssue({ number: 8, title: "Second Flow" })]);
-    if (args[0] === "issue" && args[1] === "view") {
-      return JSON.stringify(Number(args[2]) === 7 ? flowIssue() : flowIssue({ number: 8, title: "Second Flow" }));
-    }
-    if (args[0] === "api") return JSON.stringify({ completed: 0, total: 0 });
-    return "";
-  };
+  const many = makeIo({ issues: [flowIssueState(), flowIssueState({ number: 8, title: "Second Flow" })] });
   const originalManyOrca = many.orca;
   many.orca = async (command, args) => {
     many.calls.push({ tool: "orca", command, args });

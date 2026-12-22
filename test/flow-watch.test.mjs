@@ -17,6 +17,7 @@ import {
   truncateDisplay,
   watchStatus,
 } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 import { trackedMkdtemp, trackedMkdtempSync } from "./helpers/tempdir.mjs";
 
@@ -35,7 +36,54 @@ function issue(number, overrides = {}) {
   };
 }
 
-function makeStatusIo({ active = [], ready = [], views = {}, summaries = {} } = {}) {
+function flowTickets(parent, total, completed, first = 100) {
+  return Array.from({ length: total }, (_, index) => ({
+    number: first + index,
+    title: `Ticket ${first + index}`,
+    parent,
+    state: index < completed ? "CLOSED" : "OPEN",
+  }));
+}
+
+let fakeRepoSequence = 0;
+
+function makeStatusIo({
+  issues = [
+    issue(7, { title: "Fix greeting output", labels: ["flow:feature", "flow:active", "stage:implement"] }),
+    ...flowTickets(7, 14, 4),
+  ],
+  pulls = [{ number: 9, state: "MERGED", headBranch: "flow-7" }],
+} = {}) {
+  const github = fakeGithub({ name: `r${++fakeRepoSequence}`, issues, pulls });
+  const calls = [];
+  const record = (tool, command, args) => calls.push({ tool, command, args });
+  const commonDir = trackedMkdtempSync(path.join(os.tmpdir(), "flow-watch-common-"));
+  const gh = async (args, options) => {
+    record("gh", args[0], args);
+    return github.gh(args, options);
+  };
+  gh.fetch = github.fetch;
+  return {
+    calls,
+    github,
+    gh,
+    git: async (args) => {
+      record("git", args[0], args);
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
+      return args[0] === "worktree" ? "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n" : "";
+    },
+    orca: async (command, args) => {
+      record("orca", command, args);
+      if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
+      if (command === "terminal" && args[0] === "list") return { terminals: [] };
+      return {};
+    },
+    trackerSetting: { kind: "github", scope: "global" },
+  };
+}
+
+// #111 的录制回放用例仍按 gh 读命令的旧语义测试，收尾票再迁移。
+function makeLegacyStatusIo({ active = [], ready = [], views = {}, summaries = {} } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
   const commonDir = trackedMkdtempSync(path.join(os.tmpdir(), "flow-watch-common-"));
@@ -452,7 +500,7 @@ test("renderWatch never truncates link lines", () => {
 });
 
 test("watchStatus 在未选 Tracker 时只显示最前面的 4 项编号选择", async () => {
-  const io = makeStatusIo({ ready: [issue(7)] });
+  const io = makeStatusIo();
   const lines = await watchStatus({
     ...io,
     trackerSetting: null,
@@ -477,10 +525,12 @@ test("watchStatus 在未选 Tracker 时只显示最前面的 4 项编号选择",
 });
 
 test("watchStatus renders the shared model read-only with the route interval", async () => {
-  const ready = [issue(7, { title: "Fix greeting output", labels: [
-    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
-  ] })];
-  const io = makeStatusIo({ ready });
+  const io = makeStatusIo({
+    issues: [
+      issue(7, { title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] }),
+      ...flowTickets(7, 14, 4),
+    ],
+  });
   assert.deepEqual(await watchStatus({
     ...io,
     now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
@@ -502,7 +552,7 @@ test("watchStatus 写下的缓存可供 cleanup=true 的 statusModel 使用", as
   const ready = [issue(7, { title: "Fix greeting output", labels: [
     { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
   ] })];
-  const io = makeStatusIo({ ready });
+  const io = makeLegacyStatusIo({ ready });
   const originalGit = io.git;
   io.git = async (args, options) => {
     if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
@@ -524,11 +574,11 @@ test("watchStatus 写下的缓存可供 cleanup=true 的 statusModel 使用", as
 });
 
 test("watchStatus keeps active action progress in the running group only", async () => {
-  const active = issue(7, { title: "Fix greeting output", labels: [
-    { name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" },
-  ] });
   const lines = await watchStatus({
-    ...makeStatusIo({ active: [active] }),
+    ...makeStatusIo({ issues: [
+      issue(7, { title: "Fix greeting output", labels: ["flow:feature", "flow:active", "stage:implement"] }),
+      ...flowTickets(7, 14, 4),
+    ] }),
     now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
     readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
     stdout: { isTTY: false, columns: 100 },
@@ -561,7 +611,7 @@ test("watchStatus shows the cooldown banner without querying GitHub", async () =
       path.join(markerDir, "github-cooldown.json"),
       `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`,
     );
-    const io = makeStatusIo({ active: [issue(7)] });
+    const io = makeStatusIo();
     const lines = await watchStatus({
       ...io,
       now: () => sampleNow,
@@ -575,6 +625,7 @@ test("watchStatus shows the cooldown banner without querying GitHub", async () =
       "",
     ]);
     assert.equal(io.calls.some((call) => call.tool === "gh"), false);
+    assert.equal(io.github.requests.length, 0);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -589,9 +640,10 @@ test("watchStatus shows a fresh global queue from the local marker", async () =>
     await markQueued(7, "/worktrees/flow-7");
     let usageCalls = 0;
     const lines = await watchStatus({
-      ...makeStatusIo({ active: [issue(7, { title: "Fix greeting output", labels: [
-        { name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" },
-      ] })] }),
+      ...makeStatusIo({ issues: [
+        issue(7, { title: "Fix greeting output", labels: ["flow:feature", "flow:active", "stage:implement"] }),
+        ...flowTickets(7, 14, 4),
+      ] }),
       now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
       readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
       stdout: { isTTY: false, columns: 40 },
@@ -683,11 +735,13 @@ test("renderWatch keeps a ready Flow's completion wording whole at 40 columns", 
 });
 
 test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
-  const ready = [issue(7, { title: "Fix greeting output", labels: [
-    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
-  ] })];
   const base = {
-    ...makeStatusIo({ ready }),
+    ...makeStatusIo({
+      issues: [
+        issue(7, { title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] }),
+        ...flowTickets(7, 14, 4),
+      ],
+    }),
     now: () => new Date(2026, 11, 20, 12, 5, 6).getTime(),
     readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
   };

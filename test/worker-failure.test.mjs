@@ -5,6 +5,7 @@ import {
   FAILURE_OPTIONS_STAGE,
   STALL_MS,
   decideNext,
+  parseRetryIntents,
   parseRoutes,
   progressReport,
   resolveGatePlan,
@@ -86,6 +87,77 @@ test("已有 pending Gate 时失败 Gate 变为 await_gate 并带 gateId", () =>
     question: "票 #5 实现 第 2 次失败：worker crashed\n系统建议：再试一次",
     options: ticketFailureOptions, routeKey: "implement", ticket: 5,
     retry: { type: "dispatch", stage: "implement", ticket: 5, attempt: 3, route: routes.routes.implement, previous: "worker crashed" },
+  });
+});
+
+test("parseRetryIntents 从 Flow 评论读出重试意图", () => {
+  const body = [
+    "<!-- flow:gate-retry run=run_1 stage=implement ticket=5 attempt=3 choice=retry -->",
+    "用户选择：再试一次；已记录重试意图，排队时不重复询问。",
+  ].join("\n");
+  assert.deepEqual(parseRetryIntents([{ body }]), [
+    { run: "run_1", stage: "implement", ticket: 5, attempt: 3, choice: "retry" },
+  ]);
+  assert.deepEqual(
+    parseRetryIntents([{ body: "<!-- flow:gate-retry run=run_1 stage=review round=2 attempt=1 choice=reroute -->" }]),
+    [{ run: "run_1", stage: "review", round: 2, attempt: 1, choice: "reroute" }],
+  );
+  assert.deepEqual(parseRetryIntents([{ body: "<!-- flow:gate round=2 choice=fix -->" }]), []);
+});
+
+test("失败 Gate 已记录 retry 意图时直接重派，不再重复开 Gate", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({ attempt: 2, result: "worker crashed" })],
+    retryIntents: [{ run: "run_1", stage: "implement", ticket: 5, attempt: 3, choice: "retry" }],
+  })), {
+    type: "dispatch", stage: "implement", ticket: 5, attempt: 3,
+    route: routes.routes.implement, previous: "worker crashed",
+  });
+});
+
+test("retry 意图只匹配同一 Run、同一单元的下一次 attempt", () => {
+  for (const overrides of [
+    { run: "run_2" },
+    { attempt: 4 },
+    { ticket: 6 },
+    { stage: "review" },
+  ]) {
+    const action = decideNext(snapshot({
+      tickets: [ticket(5)],
+      tasks: [task({ attempt: 2, result: "worker crashed" })],
+      retryIntents: [{ run: "run_1", stage: "implement", ticket: 5, attempt: 3, choice: "retry", ...overrides }],
+    }));
+    assert.equal(action.type, "open_gate", `intent ${JSON.stringify(overrides)} should not match`);
+  }
+});
+
+test("全局排队时带 retry 意图的 next 返回 wait，不返回 await_gate", () => {
+  const action = decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({ attempt: 2, result: "worker crashed" })],
+    retryIntents: [{ run: "run_1", stage: "implement", ticket: 5, attempt: 3, choice: "retry" }],
+    globalWorkers: { running: 1, limit: 1, full: true },
+  }));
+  assert.deepEqual(action, {
+    type: "wait", reason: "global_worker_limit", running: 1, limit: 1, retryAfterMs: 15_000,
+  });
+});
+
+test("retry 意图已记录但 Gate 还没 resolve 时，next 按过时 Gate 放行，不重复询问", () => {
+  const action = decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({ attempt: 2, result: "worker crashed" })],
+    pendingGate: { id: "gate_9" },
+    retryIntents: [{ run: "run_1", stage: "implement", ticket: 5, attempt: 3, choice: "retry" }],
+  }));
+  assert.deepEqual(action, {
+    type: "resolve_gate",
+    choice: "stale",
+    stale: true,
+    gateId: "gate_9",
+    resolution: "stale",
+    say: "Gate 已过时（情况已变化），已继续",
   });
 });
 

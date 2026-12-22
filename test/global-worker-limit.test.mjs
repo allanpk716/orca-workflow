@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { localTracker } from "../skills/flow/tracker-local.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import {
+  acquireDispatchLock,
   clearQueued,
   collectSnapshot,
   decideNext,
@@ -18,8 +19,10 @@ import {
   flowStateDir,
   globalWorkerUsage,
   markQueued,
+  parseRetryIntents,
   parseRoutes,
   readQueued,
+  releaseDispatchLock,
   runWait,
   WAIT_LIMIT_MS,
 } from "../skills/flow/flowctl.mjs";
@@ -93,6 +96,9 @@ async function queuedFlowRepository() {
   const routes = path.join(root, "routes");
   const orcaLog = path.join(root, "orca.log");
   const specLog = path.join(root, "spec.log");
+  const tasksFile = path.join(root, "tasks.json");
+  const gatesFile = path.join(root, "gates.json");
+  const gateResolvedFile = path.join(root, "gate-resolved");
   await fs.mkdir(bin, { recursive: true });
   await fs.writeFile(routes, `${ROUTE_TABLE_TEXT}max_workers = 1\n`);
   await fs.writeFile(
@@ -117,8 +123,16 @@ async function queuedFlowRepository() {
       '      *) echo \'{"ok":true,"result":{"workers":[]}}\' ;;',
       '    esac',
       '    ;;',
-      '  orchestration:task-list) echo \'{"ok":true,"result":{"tasks":[]}}\' ;;',
-      '  orchestration:gate-list) echo \'{"ok":true,"result":{"gates":[]}}\' ;;',
+      '  orchestration:task-list)',
+      '    if [ -n "$TASKS_FILE" ]; then cat "$TASKS_FILE"; else echo \'{"ok":true,"result":{"tasks":[]}}\'; fi ;;',
+      '  orchestration:gate-list)',
+      '    if [ -f "$GATE_RESOLVED_FILE" ]; then echo \'{"ok":true,"result":{"gates":[]}}\';',
+      '    elif [ -n "$GATES_FILE" ]; then cat "$GATES_FILE";',
+      '    else echo \'{"ok":true,"result":{"gates":[]}}\'; fi ;;',
+      '  orchestration:gate-resolve)',
+      '    printf \'%s\\n\' "$*" >> "$ORCA_LOG"',
+      '    : > "$GATE_RESOLVED_FILE"',
+      '    echo \'{"ok":true}\' ;;',
       '  orchestration:worker-start) cat > "$SPEC_LOG"; echo \'{"ok":true,"result":{"runId":"run_1","taskId":"task_1","dispatchId":"ctx_1"}}\' ;;',
       '  terminal:list) echo \'{"ok":true,"result":{"terminals":[]}}\' ;;',
       '  *) echo "unexpected orca call: $*" >&2; exit 2 ;;',
@@ -133,6 +147,9 @@ async function queuedFlowRepository() {
     worktree,
     state,
     orcaLog,
+    tasksFile,
+    gatesFile,
+    gateResolvedFile,
     env: {
       ...process.env,
       FLOW_ROUTES_FILE: routes,
@@ -141,6 +158,9 @@ async function queuedFlowRepository() {
       ORCA_LOG: orcaLog,
       SPEC_LOG: specLog,
       WORKER_COUNT: "1",
+      TASKS_FILE: "",
+      GATES_FILE: "",
+      GATE_RESOLVED_FILE: gateResolvedFile,
     },
   };
 }
@@ -608,7 +628,7 @@ test("exec dispatch releases the lock and clears the marker after a successful s
   }
 });
 
-test("a retry Gate queues while full and dispatches when a slot opens", async () => {
+test("a retry Gate resolves first, records the intent, and queues without losing the choice", async () => {
   const { root, worktree, state, orcaLog, env } = await queuedFlowRepository();
   await fs.writeFile(
     path.join(root, "bin", "gh"),
@@ -658,6 +678,7 @@ test("a retry Gate queues while full and dispatches when a slot opens", async ()
     WORKER_COUNT: "1",
   });
   const orcaCalls = [];
+  const trackerComments = [];
   const gateSnapshot = snapshot({
     tickets: [ticket(2)],
     tasks: [{
@@ -672,6 +693,12 @@ test("a retry Gate queues while full and dispatches when a slot opens", async ()
   });
   const options = {
     collect: async () => gateSnapshot,
+    tracker: {
+      addComment: async (flowId, body) => {
+        trackerComments.push({ flowId, body });
+        return {};
+      },
+    },
     orca: async (command, args) => {
       orcaCalls.push([command, ...args]);
       return {};
@@ -689,22 +716,6 @@ test("a retry Gate queues while full and dispatches when a slot opens", async ()
       limit: 1,
       say: "全局排队中（Worker 1/1）",
     });
-    assert.deepEqual(orcaCalls, []);
-    assert.equal(readQueued(worktree)?.flowId, 1);
-    assert.equal(
-      await fs.stat(path.join(state, "orca-workflow", "dispatch.lock")).then(() => true).catch(() => false),
-      false,
-    );
-
-    process.env.WORKER_COUNT = "0";
-    const dispatched = await execResolveGate(1, { type: "resolve_gate", choice: "retry" }, options);
-    assert.deepEqual(dispatched, {
-      choice: "retry",
-      runId: "run_1",
-      taskId: "task_1",
-      dispatchId: "ctx_1",
-      say: "已按 claude / opus / high 重新派发（第 3 次）",
-    });
     assert.deepEqual(orcaCalls, [[
       "orchestration",
       "gate-resolve",
@@ -714,12 +725,44 @@ test("a retry Gate queues while full and dispatches when a slot opens", async ()
       "retry",
       "--json",
     ]]);
-    assert.equal((await fs.readFile(orcaLog, "utf8")).includes("worker-start"), true);
+    assert.deepEqual(trackerComments, [{
+      flowId: 1,
+      body: "<!-- flow:gate-retry run=run_1 stage=implement ticket=2 attempt=3 choice=retry -->\n" +
+        "用户选择：再试一次；已记录重试意图，全局排队时不重复询问，名额空出后自动派发第 3 次。",
+    }]);
+    assert.equal(readQueued(worktree)?.flowId, 1);
     assert.equal(
       await fs.stat(path.join(state, "orca-workflow", "dispatch.lock")).then(() => true).catch(() => false),
       false,
     );
-    assert.equal(readQueued(worktree), null);
+
+    const waiting = decideNext({
+      ...gateSnapshot,
+      pendingGate: null,
+      retryIntents: parseRetryIntents([{ body: trackerComments[0].body }]),
+      globalWorkers: { running: 1, limit: 1, full: true },
+    });
+    assert.deepEqual(waiting, {
+      type: "wait",
+      reason: "global_worker_limit",
+      running: 1,
+      limit: 1,
+      retryAfterMs: 15_000,
+    });
+    const dispatch = decideNext({
+      ...gateSnapshot,
+      pendingGate: null,
+      retryIntents: parseRetryIntents([{ body: trackerComments[0].body }]),
+      globalWorkers: { running: 0, limit: 1, full: false },
+    });
+    assert.deepEqual(dispatch, {
+      type: "dispatch",
+      stage: "implement",
+      ticket: 2,
+      attempt: 3,
+      route: { agent: "claude", model: "opus", effort: "high" },
+      previous: "worker crashed",
+    });
   } finally {
     process.chdir(previous.cwd);
     for (const [key, value] of Object.entries({
@@ -733,6 +776,123 @@ test("a retry Gate queues while full and dispatches when a slot opens", async ()
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retry Gate 排队期间不重复询问，名额空出后从 next 自动派出", async () => {
+  const { root, worktree, state, orcaLog, env, tasksFile, gatesFile } = await queuedFlowRepository();
+  const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  await tracker.addComment(1, "<!-- flow:progress reported=0 stages= -->");
+  await fs.writeFile(tasksFile, `${JSON.stringify({
+    ok: true,
+    result: {
+      tasks: [{
+        id: "task_1",
+        task_title: "flow-1 implement attempt=2 ticket=2",
+        status: "failed",
+        result: "worker crashed",
+      }],
+    },
+  })}\n`);
+  await fs.writeFile(gatesFile, `${JSON.stringify({
+    ok: true,
+    result: { gates: [{ id: "gate_9", question: "票 #2 实现 第 2 次失败", created_at: "2026-12-21T00:00:00Z" }] },
+  })}\n`);
+  const previousState = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+
+  try {
+    const queuedEnv = { ...env, WORKER_COUNT: "1", TASKS_FILE: tasksFile, GATES_FILE: gatesFile };
+    const gateNext = spawnSync(process.execPath, [flowctlPath, "next", "1"], {
+      cwd: root,
+      env: queuedEnv,
+      encoding: "utf8",
+    });
+    assert.equal(gateNext.status, 0, gateNext.stderr);
+    assert.equal(JSON.parse(gateNext.stdout).type, "await_gate");
+
+    const resolved = await runDispatchAction(root, queuedEnv, { type: "resolve_gate", choice: "retry" });
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assert.deepEqual(JSON.parse(resolved.stdout), {
+      choice: "retry",
+      queued: true,
+      reason: "global_worker_limit",
+      running: 1,
+      limit: 1,
+      say: "全局排队中（Worker 1/1）",
+    });
+    const marker = (await tracker.getIssue(1)).comments.at(-1).body;
+    assert.match(marker, /^<!-- flow:gate-retry run=run_1 stage=implement ticket=2 attempt=3 choice=retry -->$/m);
+
+    const queuedNext = spawnSync(process.execPath, [flowctlPath, "next", "1"], {
+      cwd: root,
+      env: queuedEnv,
+      encoding: "utf8",
+    });
+    assert.equal(queuedNext.status, 0, queuedNext.stderr);
+    assert.deepEqual(JSON.parse(queuedNext.stdout), {
+      type: "wait",
+      reason: "global_worker_limit",
+      running: 1,
+      limit: 1,
+      retryAfterMs: 15_000,
+    });
+    assert.notEqual(JSON.parse(queuedNext.stdout).type, "await_gate");
+
+    const usageValues = [
+      { running: 1, limit: 1, full: true },
+      { running: 0, limit: 1, full: false },
+    ];
+    const usageCalls = [];
+    const printed = [];
+    await runWait(1, {
+      view: async (flowId) => tracker.getIssue(flowId),
+      readRoutes: async () => ({ routes: parseRoutes(`${ROUTE_TABLE_TEXT}max_workers = 1\n`) }),
+      progress: async () => "progress report",
+      worktree,
+      readQueue: () => readQueued(worktree),
+      globalUsage: async () => {
+        usageCalls.push(usageValues[usageCalls.length]);
+        return usageValues[usageCalls.length - 1];
+      },
+      check: async () => ({ type: "timeout" }),
+      markQueue: markQueued,
+      random: () => 0,
+      sleep: async () => {},
+      now: () => 1_000,
+      print: (line) => printed.push(line),
+    });
+    assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
+    assert.equal(usageCalls.length, 2);
+
+    const dispatchNext = spawnSync(process.execPath, [flowctlPath, "next", "1"], {
+      cwd: root,
+      env: { ...env, WORKER_COUNT: "0", TASKS_FILE: tasksFile, GATES_FILE: gatesFile },
+      encoding: "utf8",
+    });
+    assert.equal(dispatchNext.status, 0, dispatchNext.stderr);
+    const dispatchAction = JSON.parse(dispatchNext.stdout);
+    assert.notEqual(dispatchAction.type, "await_gate");
+    assert.deepEqual(dispatchAction, {
+      type: "dispatch",
+      stage: "implement",
+      ticket: 2,
+      attempt: 3,
+      route: { agent: "claude", model: "opus", effort: "high" },
+      previous: "worker crashed",
+    });
+
+    const dispatched = await runDispatchAction(root, { ...env, WORKER_COUNT: "0" }, dispatchAction);
+    assert.equal(dispatched.status, 0, dispatched.stderr);
+    assert.equal(JSON.parse(dispatched.stdout).dispatchId, "ctx_1");
+    const calls = (await fs.readFile(orcaLog, "utf8")).split("\n").filter(Boolean);
+    assert.equal(calls.filter((call) => call.startsWith("orchestration worker-start")).length, 1);
+    assert.equal(readQueued(worktree), null);
+  } finally {
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
     await fs.rm(root, { recursive: true, force: true });
   }
 });
@@ -782,6 +942,25 @@ test("a fresh dispatch lock queues, while a stale lock is reclaimed and dispatch
     else process.env.XDG_STATE_HOME = stalePrevious;
     await fs.rm(stale.root, { recursive: true, force: true });
   }
+});
+
+test("释放派发锁时核对令牌，不删被接管的锁", async () => {
+  await withStateDir(async () => {
+    const lock = path.join(flowStateDir(), "dispatch.lock");
+    const reservation = await acquireDispatchLock();
+    assert.notEqual(reservation, null);
+    assert.match(await fs.readFile(path.join(lock, "token"), "utf8"), /^\S+$/);
+
+    // 进程 A 超时后锁被 B 接管：token 已换成 B 的。
+    await fs.writeFile(path.join(lock, "token"), "token-b\n", "utf8");
+    await releaseDispatchLock({ token: reservation.token });
+    assert.equal(await fs.readFile(path.join(lock, "token"), "utf8"), "token-b\n");
+
+    // 持锁的 B 自己释放才删除。
+    await releaseDispatchLock({ token: "token-b\n" });
+    assert.equal(await fs.stat(lock).then(() => true).catch(() => false), false);
+    await releaseDispatchLock({ token: "token-b\n" });
+  });
 });
 
 test("two Flows share one Worker slot and resume after a polling cycle", async () => {
@@ -998,6 +1177,86 @@ test("runWait enforces the single-command wait limit while globally queued", asy
   assert.equal(sleeps.length, WAIT_LIMIT_MS / 15_000);
   assert.deepEqual([...new Set(checks)], [15_000]);
   assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
+});
+
+test("全局排队轮询遇到瞬时错误当作仍满，名额空出后正常返回", async () => {
+  let now = 1_000;
+  const transient = new Error("orca orchestration worker-list failed: previous worker still exiting");
+  const results = [
+    () => {
+      throw transient;
+    },
+    () => ({ running: 1, limit: 1, full: true }),
+    () => ({ running: 0, limit: 1, full: false }),
+  ];
+  const usageCalls = [];
+  const checks = [];
+  const printed = [];
+
+  await runWait(7, {
+    view: async () => ({ comments: [{ body: "<!-- flow:progress reported=0 stages= -->" }] }),
+    readRoutes: async () => ({ routes: { reportInterval: "30m", maxWorkers: 1 } }),
+    progress: async () => "progress report",
+    worktree: "/repo/flow-7",
+    readQueue: () => ({ flowId: 7, worktree: "/repo/flow-7", since: "2026-12-21T00:00:00Z" }),
+    globalUsage: async () => {
+      const result = results[usageCalls.length];
+      usageCalls.push(null);
+      return result();
+    },
+    check: async (timeoutMs) => {
+      checks.push(timeoutMs);
+      return { type: "timeout" };
+    },
+    markQueue: async () => {},
+    random: () => 0,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    now: () => now,
+    print: (line) => printed.push(line),
+  });
+
+  assert.equal(usageCalls.length, 3);
+  assert.equal(checks.length, 2);
+  assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
+});
+
+test("全局排队轮询持续瞬时失败才抛出，非瞬时错误立即抛出", async () => {
+  const waitOptions = (globalUsage, usageCalls) => ({
+    view: async () => ({ comments: [{ body: "<!-- flow:progress reported=0 stages= -->" }] }),
+    readRoutes: async () => ({ routes: { reportInterval: "30m", maxWorkers: 1 } }),
+    progress: async () => "progress report",
+    worktree: "/repo/flow-7",
+    readQueue: () => ({ flowId: 7, worktree: "/repo/flow-7", since: "2026-12-21T00:00:00Z" }),
+    globalUsage: async () => {
+      usageCalls.push(null);
+      return globalUsage();
+    },
+    check: async () => ({ type: "timeout" }),
+    markQueue: async () => {},
+    random: () => 0,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    now: () => time,
+    print: () => {},
+  });
+  let time = 1_000;
+  const transient = () => {
+    throw new Error("orca orchestration worker-list failed: previous worker still exiting");
+  };
+  let persistentCalls = [];
+  await assert.rejects(runWait(7, waitOptions(transient, persistentCalls)), /previous worker still exiting/);
+  assert.equal(persistentCalls.length, 3);
+
+  time = 1_000;
+  const hard = () => {
+    throw new Error("worker-list exploded");
+  };
+  let hardCalls = [];
+  await assert.rejects(runWait(7, waitOptions(hard, hardCalls)), /worker-list exploded/);
+  assert.equal(hardCalls.length, 1);
 });
 
 test("runWait still returns orchestration messages while globally queued", async () => {

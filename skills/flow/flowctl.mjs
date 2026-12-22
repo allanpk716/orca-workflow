@@ -274,6 +274,7 @@ export const FLOW_LABELS = [
 export const WAIT_LIMIT_MS = 1_440_000;
 export const HUMAN_TICKET_POLL_MS = 60_000;
 export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
+const MAX_TRANSIENT_QUEUE_FAILURES = 3;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DIAGNOSIS_MARKER_RE = /<!--\s*flow\s*:\s*diagnosis\s*-->/i;
 const DESIGN_DONE_MARKER_RE = /<!--\s*flow\s*:\s*design-done\s*-->/i;
@@ -287,6 +288,11 @@ const REVIEW_SUMMARY_RE = /^- \[(重要|次要)\](?:\[(回归|未修好)\])? .+�
 const TRADEOFF_BLOCK_RE =
   /<!--\s*flow\s*:\s*tradeoff\s*-->([\s\S]*?)<!--\s*\/\s*flow\s*:\s*tradeoff\s*-->/i;
 const GATE_MARKER_RE = /<!-- flow:gate round=(\d+) choice=(pr|fix|stop|rereview|t\d+) -->/g;
+const RETRY_INTENT_RE = new RegExp(
+  "^<!--\\s*flow:gate-retry run=(\\S+) stage=(\\w+)" +
+    "(?: ticket=(\\d+))?(?: round=(\\d+))?(?: findings=(\\d+))?(?: rebase=(true))?" +
+    " attempt=(\\d+) choice=(retry|reroute)\\s*-->$",
+);
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
 const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+)| (rebase))?$/;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
@@ -960,6 +966,42 @@ export function parseGateMarkers(comments) {
   );
 }
 
+export function parseRetryIntents(comments) {
+  return (comments ?? []).flatMap((comment) =>
+    String(comment?.body ?? "")
+      .split(/\r?\n/)
+      .map((line) => RETRY_INTENT_RE.exec(line.trim()))
+      .filter((match) => match !== null)
+      .map((match) => ({
+        run: match[1],
+        stage: match[2],
+        ...(match[3] !== undefined ? { ticket: Number(match[3]) } : {}),
+        ...(match[4] !== undefined ? { round: Number(match[4]) } : {}),
+        ...(match[5] !== undefined ? { findingsRound: Number(match[5]) } : {}),
+        ...(match[6] !== undefined ? { rebase: true } : {}),
+        attempt: Number(match[7]),
+        choice: match[8],
+      })),
+  );
+}
+
+function retryIntentComment(runId, action, choice) {
+  const fields = [
+    `run=${runId}`,
+    `stage=${action.stage}`,
+    ...(action.ticket !== undefined ? [`ticket=${action.ticket}`] : []),
+    ...(action.round !== undefined ? [`round=${action.round}`] : []),
+    ...(action.findingsRound !== undefined ? [`findings=${action.findingsRound}`] : []),
+    ...(action.rebase === true ? ["rebase=true"] : []),
+    `attempt=${action.attempt}`,
+    `choice=${choice}`,
+  ];
+  const label = choice === "reroute" ? "先改 Route 再试" : "再试一次";
+  const intent =
+    `用户选择：${label}；已记录重试意图，全局排队时不重复询问，名额空出后自动派发第 ${action.attempt} 次。`;
+  return `<!-- flow:gate-retry ${fields.join(" ")} -->\n${intent}`;
+}
+
 function timestamp(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   const text = String(value ?? "");
@@ -1160,6 +1202,17 @@ function failureGate(snapshot, unit, last, reason, quota) {
   };
 }
 
+function hasRetryIntent(snapshot, unit, attempt) {
+  return (snapshot.retryIntents ?? []).some((intent) =>
+    intent.run === (snapshot.run?.id ?? null) &&
+    intent.stage === unit.dispatch.stage &&
+    intent.attempt === attempt &&
+    (intent.ticket ?? undefined) === unit.dispatch.ticket &&
+    (intent.round ?? undefined) === unit.dispatch.round &&
+    (intent.findingsRound ?? undefined) === unit.dispatch.findingsRound &&
+    (intent.rebase ?? undefined) === unit.dispatch.rebase);
+}
+
 function settleUnit(snapshot, tasks, unit) {
   const active = tasks
     .filter((task) => task.status === "active")
@@ -1179,7 +1232,9 @@ function settleUnit(snapshot, tasks, unit) {
   if (success) return success;
   const reason = last.status === "failed" ? (last.result ?? `${unit.label} Worker 任务失败`) : unit.failure;
   const quota = QUOTA_RE.test(reason);
-  if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason);
+  const retryAttempt = Number(last.attempt) + 1;
+  if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, retryAttempt, reason);
+  if (hasRetryIntent(snapshot, unit, retryAttempt)) return unitDispatch(snapshot, unit, retryAttempt, reason);
   return failureGate(snapshot, unit, last, reason, quota);
 }
 
@@ -1695,10 +1750,19 @@ async function waitGlobalQueue({
   timeoutMs,
 }) {
   const commandStartedAt = now();
+  let transientUsageFailures = 0;
   while (now() - commandStartedAt < timeoutMs) {
     await markQueue(flowId, worktree);
-    const usage = await globalUsage();
-    if (!usage.full) return { type: "timeout" };
+    let usage = null;
+    try {
+      usage = await globalUsage();
+      transientUsageFailures = 0;
+    } catch (error) {
+      // Orca 偶发瞬时错误时当作"仍满"继续轮询；持续失败才把错误交给上层。
+      const transient = TRANSIENT_ORCA_RE.test(String(error?.message ?? ""));
+      if (!transient || ++transientUsageFailures >= MAX_TRANSIENT_QUEUE_FAILURES) throw error;
+    }
+    if (usage !== null && !usage.full) return { type: "timeout" };
     const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
     const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
     const waitRemaining = timeoutMs - (now() - commandStartedAt);
@@ -2465,48 +2529,81 @@ async function claimDispatchLock(lock) {
   try {
     await fs.mkdir(lock);
   } catch (error) {
-    if (error.code === "EEXIST") return false;
+    if (error.code === "EEXIST") return null;
     throw error;
   }
   try {
     await fs.writeFile(path.join(lock, "token"), token, "utf8");
-    return true;
+    return token;
   } catch (error) {
     await fs.rm(lock, { recursive: true, force: true });
     throw error;
   }
 }
 
-async function acquireDispatchLock({ stateDir = flowStateDir(), now = Date.now } = {}) {
+export async function acquireDispatchLock({ stateDir = flowStateDir(), now = Date.now } = {}) {
   const lock = path.join(stateDir, "dispatch.lock");
   await fs.mkdir(path.dirname(lock), { recursive: true });
-  if (await claimDispatchLock(lock)) return true;
+  const claimed = await claimDispatchLock(lock);
+  if (claimed !== null) return { token: claimed };
   const held = await dispatchLockIdentity(lock);
-  if (held === null) return claimDispatchLock(lock);
-  if (Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS) return false;
+  const reclaim = async () => {
+    const token = await claimDispatchLock(lock);
+    return token === null ? null : { token };
+  };
+  if (held === null) return reclaim();
+  if (Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS) return null;
   const abandoned = `${lock}.abandoned-${randomUUID()}`;
   try {
     await fs.rename(lock, abandoned);
   } catch (error) {
-    if (error.code === "ENOENT") return claimDispatchLock(lock);
+    if (error.code === "ENOENT") return reclaim();
     throw error;
   }
   const taken = await dispatchLockIdentity(abandoned);
   if (!sameDispatchLock(held, taken)) {
     await fs.rename(abandoned, lock).catch(() => {});
-    return false;
+    return null;
   }
   await fs.rm(abandoned, { recursive: true, force: true });
-  return claimDispatchLock(lock);
+  return reclaim();
 }
 
-async function releaseDispatchLock({ stateDir = flowStateDir() } = {}) {
-  await fs.rm(path.join(stateDir, "dispatch.lock"), { recursive: true, force: true });
+export async function releaseDispatchLock({ stateDir = flowStateDir(), token } = {}) {
+  const lock = path.join(stateDir, "dispatch.lock");
+  const abandoned = `${lock}.release-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    const held = await dispatchLockIdentity(abandoned);
+    if (held !== null && token !== undefined && held.token !== token) {
+      // 锁已被别人接管，放回去，不删。
+      await restoreDispatchLock(abandoned, lock);
+      return;
+    }
+    await fs.rm(abandoned, { recursive: true, force: true });
+  } catch (error) {
+    await restoreDispatchLock(abandoned, lock);
+    throw error;
+  }
+}
+
+async function restoreDispatchLock(abandoned, lock) {
+  try {
+    await fs.rename(abandoned, lock);
+  } catch {
+    // 原位置已被新持锁者占走，这份副本已过时，直接清理。
+    await fs.rm(abandoned, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 async function releaseDispatchReservation(reservation) {
   if (reservation?.held !== true) return;
-  await releaseDispatchLock();
+  await releaseDispatchLock({ token: reservation.token });
   reservation.held = false;
 }
 
@@ -2525,8 +2622,8 @@ async function queuedDispatchResult(flowId, worktree, usage, workerLimit) {
 
 async function reserveDispatchSlot({ flowId, worktree, workerLimit }) {
   if (workerLimit === null) return { queued: null, held: false };
-  const locked = await acquireDispatchLock();
-  if (!locked) {
+  const lock = await acquireDispatchLock();
+  if (lock === null) {
     const usage = await globalWorkerUsage().catch(() => null);
     return { queued: await queuedDispatchResult(flowId, worktree, usage, workerLimit), held: false };
   }
@@ -2534,12 +2631,12 @@ async function reserveDispatchSlot({ flowId, worktree, workerLimit }) {
     const usage = await globalWorkerUsage();
     if (usage.full) {
       const queued = await queuedDispatchResult(flowId, worktree, usage, workerLimit);
-      await releaseDispatchLock();
+      await releaseDispatchLock({ token: lock.token });
       return { queued, held: false };
     }
-    return { queued: null, held: true };
+    return { queued: null, held: true, token: lock.token };
   } catch (error) {
-    await releaseDispatchLock();
+    await releaseDispatchLock({ token: lock.token });
     throw error;
   }
 }
@@ -2714,6 +2811,7 @@ export async function collectSnapshot(
     pr,
     supportsPullRequests: selectedTracker.supportsPullRequests,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
+    retryIntents: parseRetryIntents(issue.comments),
     ...state,
     designSessions: sessions,
     lastEvent: null,
@@ -3737,7 +3835,7 @@ export async function resumeFlow(
   ];
 }
 
-async function execDispatch(flowId, action, { reservation } = {}) {
+async function execDispatch(flowId, action) {
   const tracker = trackerFor();
   const { issue, flow } = await loadFlow(flowId, tracker);
   const baseBranch = await resolveBaseBranch(flow, issue, { tracker });
@@ -3751,7 +3849,7 @@ async function execDispatch(flowId, action, { reservation } = {}) {
   const runId = await boundRunId();
   const worktree = await requiredFlowWorktree(flowId);
   const workerLimit = configuredRoutes.maxWorkers ?? null;
-  const slot = reservation ?? await reserveDispatchSlot({ flowId, worktree, workerLimit });
+  const slot = await reserveDispatchSlot({ flowId, worktree, workerLimit });
   if (slot.queued !== null) return slot.queued;
   let receipt;
   try {
@@ -3999,23 +4097,17 @@ export async function execResolveGate(
   if (choice === "retry" || choice === "reroute") {
     const configured = await readAndParseRoutes();
     const route = configured.routes.routes[gate.routeKey];
-    const worktree = await requiredFlowWorktree(flowId);
-    const workerLimit = configured.routes.maxWorkers ?? null;
-    const reservation = await reserveDispatchSlot({ flowId, worktree, workerLimit });
-    if (reservation.queued !== null) return { choice, ...reservation.queued };
-    try {
-      await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
-      const dispatch = await execDispatch(flowId, { ...gate.retry, route }, { reservation });
-      return {
-        choice,
-        ...dispatch,
-        say: dispatch.queued || dispatch.rejected
-          ? dispatch.say
-          : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
-      };
-    } finally {
-      await releaseDispatchReservation(reservation);
-    }
+    // 先把用户的选择记成 Flow 进度并 resolve Gate，再走正常派发排队，名额满也不会丢选择。
+    await tracker.addComment(flowId, retryIntentComment(snapshot.run?.id, gate.retry, choice));
+    await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
+    const dispatch = await execDispatch(flowId, { ...gate.retry, route });
+    return {
+      choice,
+      ...dispatch,
+      say: dispatch.queued || dispatch.rejected
+        ? dispatch.say
+        : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
+    };
   }
   await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {

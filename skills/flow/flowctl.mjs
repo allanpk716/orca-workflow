@@ -2110,6 +2110,10 @@ async function resolvedSshRemoteHost(host, ssh) {
   }
 }
 
+function isGitHubHost(host) {
+  return host === "github.com" || host.endsWith(".github.com");
+}
+
 async function repositoryMayUseGitHub({ cwd, git, ssh = callSsh }) {
   let remotes = "";
   try {
@@ -2126,10 +2130,10 @@ async function repositoryMayUseGitHub({ cwd, git, ssh = callSsh }) {
   );
   for (const url of urls) {
     const remote = parseGitRemoteUrl(url);
-    if (remote.host === "github.com") return true;
+    if (isGitHubHost(remote.host)) return true;
     if (remote.host === "" || !remote.resolvesThroughSsh) continue;
     const host = await resolvedSshRemoteHost(remote.host, ssh);
-    if (host === null || host === "github.com") return true;
+    if (host === null || isGitHubHost(host)) return true;
   }
   return false;
 }

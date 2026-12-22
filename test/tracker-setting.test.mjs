@@ -575,6 +575,39 @@ test("tracker set 在无法解析 SSH 远端主机时仍拒绝", async () => {
   }
 });
 
+test("tracker set 在 gh 不可用且 GitHub 子域名远端时仍拒绝", async () => {
+  const ghError =
+    "gh issue list --state open --label flow:feature --json number,title,labels,url,state,parent failed: spawn gh ENOENT";
+  const cases = [
+    { origin: "ssh://git@ssh.github.com:443/example/repo.git", sshCalls: [] },
+    { origin: "https://www.github.com/example/repo.git", sshCalls: [] },
+    {
+      origin: "git@github-443:example/repo.git",
+      sshHostname: "ssh.github.com",
+      sshCalls: [["-G", "github-443"]],
+    },
+  ];
+  for (const { origin, sshHostname = "example.test", sshCalls } of cases) {
+    const root = await repository(origin);
+    const { env, git } = isolatedGit(root);
+    try {
+      await runGit(root, ["config", "flow.tracker", "github"], env);
+      const gh = fakeGh({ error: new Error(ghError) });
+      const ssh = fakeSsh({ hostname: sshHostname });
+      await assert.rejects(
+        () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
+        {
+          message: `不能切换 Tracker：查不了 GitHub 里的 Flow（${ghError}），恢复访问后再切换`,
+        },
+      );
+      assert.deepEqual(ssh.calls, sshCalls);
+      assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("tracker set 从文件 Tracker 切到 GitHub 前同样检查开着的 Flow", async () => {
   const root = await repository();
   const { env, git } = isolatedGit(root);

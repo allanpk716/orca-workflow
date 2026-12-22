@@ -96,6 +96,14 @@ _Avoid_: 并发池, slot, 配额
 Worker 上限已满时，Flow 等名额空出来再派下一个 Worker 的状态。它不是 Gate，也不算失败，名额空出后自动继续；不保证先来先派。
 _Avoid_: 并发池, slot, 配额, 限流失败
 
+**状态缓存**（Status cache）:
+同一台机器上 Watch、`/flow` 和面板共用的一份 GitHub 读取结果，带生成时间，过期后由一个进程刷新。只在 GitHub tracker 下存在；Coordinator 推进 Flow 时不读它。它不是 Flow 进度，丢了不损失任何信息。
+_Avoid_: 快照, snapshot（已指 Progress report 的快照）
+
+**限流冷却**（Rate-limit cooldown）:
+本机发现 GitHub 限流后，到恢复时间之前不再向 GitHub 发任何读写请求的状态；整台机器共用，各主机各自发现。它不是 Gate，也不算失败，到点自动恢复。
+_Avoid_: 配额耗尽, 限流失败, 熔断
+
 **Gate**:
 Coordinator 停下来等用户决定的点，例如合并前确认、Worker 重试后仍失败、合并冲突解决不了。
 _Avoid_: 停车, park, 拍板

@@ -398,6 +398,47 @@ test("statusModel：冷却中回放最后一份缓存且不再调用 gh", async 
   }
 });
 
+test("statusModel：刷新中行级限流不覆盖上一份完整缓存", async () => {
+  const state = trackedMkdtempSync(join(tmpdir(), "flow-status-cache-partial-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  let timestamp = 0;
+  try {
+    const io = makeIo({ activeIssues: [flowIssue(), flowIssue({ number: 8, title: "Second Flow" })] });
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => timestamp,
+    };
+    await statusModel(options);
+    const cacheDirectory = join(state, "orca-workflow", "status-cache");
+    const cacheFile = readdirSync(cacheDirectory).find((name) => name.endsWith(".json"));
+    const originalCache = readFileSync(join(cacheDirectory, cacheFile), "utf8");
+    const originalGh = io.gh;
+    timestamp += 61_000;
+    const until = timestamp + 60_000;
+    options.gh = async (args) => {
+      if (args[0] === "api" && String(args[1] ?? "").endsWith("/issues/8")) {
+        throw new Error("GraphQL: API rate limit exceeded");
+      }
+      if (args[0] === "api" && args[1] === "rate_limit") {
+        return JSON.stringify({ resources: { graphql: { remaining: 0, reset: Math.floor(until / 1000) } } });
+      }
+      return originalGh(args);
+    };
+
+    const model = await statusModel(options);
+
+    assert.deepEqual(model.cooldown, { until });
+    assert.deepEqual(model.cache, { generatedAt: 0 });
+    assert.equal(readFileSync(join(cacheDirectory, cacheFile), "utf8"), originalCache);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
 test("statusModel：TTL 内回放 GitHub 读取，过期后重新查询", async () => {
   const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-ttl-"));
   const previous = process.env.XDG_STATE_HOME;

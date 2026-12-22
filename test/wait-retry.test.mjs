@@ -140,6 +140,44 @@ test("runWait：冷却等待期间收到 Orca 消息时照常返回", async () =
   }
 });
 
+test("runWait：本地模式不受整机 GitHub 冷却影响", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "wait-cooldown-local-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const now = new Date(2026, 11, 22, 12, 0).getTime();
+  const until = now + 30_000;
+  const output = [];
+  const checks = [];
+  try {
+    const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    let viewed = false;
+    await runWait(7, {
+      tracker: { kind: "local" },
+      view: async () => {
+        viewed = true;
+        return { comments: [{ body: `<!-- flow:progress reported=${now - 1_800_000} stages= -->` }] };
+      },
+      readRoutes: async () => ({ routes: { reportInterval: "30m" } }),
+      progress: async () => "progress report",
+      check: async (timeoutMs) => {
+        checks.push(timeoutMs);
+        return { type: "timeout" };
+      },
+      print: (line) => output.push(line),
+      now: () => now,
+    });
+
+    assert.equal(viewed, true);
+    assert.deepEqual(checks, []);
+    assert.deepEqual(output, [JSON.stringify({ type: "report_due", report: "progress report" })]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
 test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
   const state = trackedMkdtempSync(join(tmpdir(), "wait-cooldown-cli-"));
   const previous = process.env.XDG_STATE_HOME;

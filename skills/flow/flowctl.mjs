@@ -3593,11 +3593,15 @@ async function replayStatusModel(selectedTracker, cache, io, cooldown = null) {
   }
 }
 
-async function refreshStatusModel(selectedTracker, key, cache, io, generatedAt, lock) {
+async function refreshStatusModel(selectedTracker, key, cache, io, generatedAt, lock, now = Date.now) {
   const recordingCache = { generatedAt, entries: new Map() };
   const recordingTracker = statusCacheTracker(selectedTracker, { cache: recordingCache, record: true });
   try {
     const model = await collectStatusModel(recordingTracker, io);
+    const cooldown = readGithubCooldown({ now });
+    if (cooldown !== null) {
+      return replayStatusModel(selectedTracker, cache ?? recordingCache, io, cooldown);
+    }
     await writeStatusCache(key, recordingCache);
     return { ...model, cooldown: null, cache: { generatedAt } };
   } catch (error) {
@@ -3670,7 +3674,7 @@ export async function statusModel({
 
     const lock = await acquireStatusLock(key, { now });
     if (lock !== null) {
-      return refreshStatusModel(selectedTracker, key, cache, io, timestamp, lock);
+      return refreshStatusModel(selectedTracker, key, cache, io, timestamp, lock, now);
     }
 
     if (cache !== null) {
@@ -3682,7 +3686,7 @@ export async function statusModel({
       if (waited !== null) return replayStatusModel(selectedTracker, waited, io);
       const taken = await acquireStatusLock(key, { now });
       if (taken !== null) {
-        return refreshStatusModel(selectedTracker, key, null, io, Number(now()), taken);
+        return refreshStatusModel(selectedTracker, key, null, io, Number(now()), taken, now);
       }
       const current = Number(now());
       if (attempt === 30 || current - timestamp >= STATUS_CACHE_WAIT_MS) break;
@@ -4697,6 +4701,7 @@ async function runExec(flowId, actionJson) {
 export async function runWait(
   flowId,
   {
+    tracker = trackerFor(),
     view = viewIssue,
     readRoutes = readAndParseRoutes,
     progress = writeProgress,
@@ -4725,7 +4730,7 @@ export async function runWait(
     return result.type === "messages" ? result : { type: "timeout" };
   });
   const timestamp = now();
-  const cooldown = readGithubCooldown({ now: () => timestamp });
+  const cooldown = tracker.kind === "github" ? readGithubCooldown({ now: () => timestamp }) : null;
   if (cooldown !== null) {
     const result = await waitCheck(Math.min(cooldown.until - timestamp, WAIT_LIMIT_MS));
     if (result.type === "messages") {

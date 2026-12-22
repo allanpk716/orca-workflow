@@ -358,13 +358,13 @@ test("install asks for a default Tracker on a TTY and writes or skips the global
     }
     await fs.rm(env.root, { recursive: true, force: true });
   }
-  assert.match(output.join(""), /选择默认 Tracker：1\. GitHub  2\. 文件 Tracker（不用 GitHub）  3\. 先跳过/);
+  assert.match(output.join(""), /选择默认 Tracker：1\. 文件 Tracker（不用 GitHub，推荐）  2\. GitHub  3\. 先跳过/);
   assert.match(output.join(""), /Tracker：GitHub（全局）/);
   assert.match(output.join(""), /Tracker：文件 Tracker（全局）/);
   assert.equal(output.join("").split("还没选 Tracker：").length, 2);
   assert.deepEqual(calls, [
-    { args: ["config", "--global", "flow.tracker", "github"], options: {} },
     { args: ["config", "--global", "flow.tracker", "files"], options: {} },
+    { args: ["config", "--global", "flow.tracker", "github"], options: {} },
   ]);
 });
 

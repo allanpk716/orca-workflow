@@ -570,6 +570,7 @@ export async function createFileSmokeRepository() {
   await git(["init", "--initial-branch", "main"], { cwd: root });
   await git(["config", "user.name", "orca-e2e"], { cwd: root });
   await git(["config", "user.email", "orca-e2e@example.invalid"], { cwd: root });
+  await git(["config", "flow.tracker", "files"], { cwd: root });
   await fs.mkdir(path.join(root, "test"), { recursive: true });
   await fs.writeFile(path.join(root, "greet.mjs"), [
     "const args = process.argv.slice(2);",

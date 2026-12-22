@@ -33,7 +33,7 @@ export function trackerSettingLabel(setting) {
   return `当前 Tracker：${trackerDisplayName(setting.kind)}（${setting.scope === "local" ? "本仓库" : "全局"}）`;
 }
 
-export function trackerMenu(setting, { recommendGithub = false } = {}) {
+export function trackerMenu(setting) {
   const options = [
     { number: 1, text: "本仓库用文件 Tracker（不用 GitHub）", command: "/flow tracker files", recommendsFiles: true },
     { number: 2, text: "本仓库用 GitHub", command: "/flow tracker github", recommendsFiles: false },
@@ -49,7 +49,7 @@ export function trackerMenu(setting, { recommendGithub = false } = {}) {
     title: trackerSettingLabel(setting),
     items: options.map(({ recommendsFiles, ...item }) => ({
       ...item,
-      recommended: recommendGithub ? recommendsFiles === false : recommendsFiles === true,
+      recommended: recommendsFiles === true,
     })),
   };
 }
@@ -59,11 +59,6 @@ export function trackerMenuLines(menu) {
     menu.title,
     ...menu.items.map((item) => `${item.number}. ${item.text}${item.recommended ? "（推荐）" : ""} → ${item.command}`),
   ];
-}
-
-export async function hasGithubRemote({ cwd, git }) {
-  const origin = await git(["remote", "get-url", "origin"], { cwd }).catch(() => "");
-  return /(?:^|@|\/\/)github\.com(?:$|[/:])/i.test(String(origin).trim());
 }
 
 export function createTracker(kind, { cwd, gh, git } = {}) {

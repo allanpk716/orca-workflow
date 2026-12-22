@@ -327,7 +327,7 @@ mattpocock-skills source. It does not create a Route table. When the Route
 table is missing it prints the decision from Step 5 and a `routes init`
 command. The preset is already known by then, so run the `routes init` command
 shown above; skip it when `routes show` reports an existing table. On a TTY it
-also asks for the default Tracker: choose GitHub, the File tracker, or skip;
+also asks for the default Tracker: choose the File tracker (recommended), GitHub, or skip;
 repository and global settings are described in “File tracker (no GitHub)”.
 
 ### Step 14. [agent] Run the environment checks
@@ -410,7 +410,7 @@ repository instead of GitHub Issues. It is for a single machine and a repository
 that may have no remote at all. `gh` is not needed in file mode.
 
 Choose the File tracker explicitly. During installation, choose a global default
-Tracker: GitHub or the File tracker, or skip and choose later. In a repository,
+Tracker: the File tracker (recommended) or GitHub, or skip and choose later. In a repository,
 run `/flow tracker` to see the current Tracker and its source, then reply
 with a number:
 
@@ -424,6 +424,12 @@ for the repository, while option 3 or 4 writes the global default. `local` is
 an alias for `files`: `/flow tracker local` writes `flow.tracker files`. A
 repository setting overrides the global setting, and Flow commands ask you to
 choose before they start a Flow when no setting exists.
+
+The two File tracker options are recommended even when the repository's origin
+is GitHub. You may switch Tracker kinds only when the old Tracker has no open
+Flow issues; `/flow tracker set` refuses otherwise and leaves the setting
+unchanged. Switching affects new Flows only and does not import or move history
+from the old Tracker.
 
 File tracker data is kept under `<git-common-dir>/flow/`, which you can print
 with `git rev-parse --git-common-dir`. It is plain, human-readable markdown and

@@ -633,6 +633,26 @@ test("exec dispatch releases the lock and clears the marker after a successful s
   }
 });
 
+test("exec dispatch clears the marker after a successful start without a worker limit", async () => {
+  const { root, worktree, state, orcaLog, env } = await queuedFlowRepository();
+  const previousState = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await fs.writeFile(path.join(root, "routes"), ROUTE_TABLE_TEXT, "utf8");
+    await markQueued(1, worktree);
+    const run = await runDispatch(root, { ...env, WORKER_COUNT: "0" });
+
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(JSON.parse(run.stdout).dispatchId, "ctx_1");
+    assert.equal((await fs.readFile(orcaLog, "utf8")).includes("orchestration worker-start"), true);
+    assert.equal(readQueued(worktree), null);
+  } finally {
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a retry Gate resolves first, records the intent, and queues without losing the choice", async () => {
   const { root, worktree, state, orcaLog, env } = await queuedFlowRepository();
   await writeIssueViewGh(root);
@@ -1224,26 +1244,66 @@ test("runWait polls only local Orca while the Flow is globally queued", async ()
 
   assert.equal(usageCalls.length, 2);
   assert.deepEqual(checks, [16_500]);
-  assert.deepEqual(marks, [[7, "/repo/flow-7"], [7, "/repo/flow-7"]]);
+  assert.deepEqual(marks, [[7, "/repo/flow-7"]]);
   assert.deepEqual(sleeps, [16_500]);
   assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
 });
 
+test("runWait clears a stale queue marker once a Worker slot is available", async () => {
+  await withStateDir(async (state) => {
+    const worktree = path.join(state, "repo", "flow-7");
+    const now = Date.parse("2026-12-22T00:00:00Z");
+    await markQueued(7, worktree, { now: () => now });
+    const checks = [];
+    const printed = [];
+    const options = {
+      view: async () => ({ comments: [{ body: `<!-- flow:progress reported=${now} stages= -->` }] }),
+      readRoutes: async () => ({ routes: { reportInterval: "30m" } }),
+      progress: async () => "progress report",
+      worktree,
+      readQueue: () => readQueued(worktree, { now: () => now }),
+      globalUsage: async () => ({ running: null, limit: null, full: false }),
+      check: async (timeoutMs) => {
+        checks.push(timeoutMs);
+        return { type: "timeout" };
+      },
+      markQueue: (flowId, queueWorktree) => markQueued(flowId, queueWorktree, { now: () => now }),
+      random: () => 0,
+      sleep: async () => {},
+      now: () => now,
+      print: (line) => printed.push(line),
+    };
+
+    await runWait(7, options);
+    assert.deepEqual(checks, []);
+    assert.equal(readQueued(worktree, { now: () => now }), null);
+
+    await runWait(7, options);
+    assert.deepEqual(checks, [WAIT_LIMIT_MS]);
+    assert.deepEqual(printed, [JSON.stringify({ type: "timeout" }), JSON.stringify({ type: "timeout" })]);
+  });
+});
+
 test("runWait keeps waiting while a fresh dispatch lock is held and usage is not full", async () => {
   await withStateDir(async (state) => {
+    let now = Date.parse("2026-12-22T00:00:00Z");
     await fs.mkdir(path.join(state, "orca-workflow", "dispatch.lock"), { recursive: true });
-    let now = 1_000;
+    await fs.utimes(path.join(state, "orca-workflow", "dispatch.lock"), now / 1000, now / 1000);
+    const usageCalls = [];
     const checks = [];
     const sleeps = [];
     const printed = [];
 
     await runWait(7, {
-      view: async () => ({ comments: [{ body: "<!-- flow:progress reported=0 stages= -->" }] }),
+      view: async () => ({ comments: [{ body: `<!-- flow:progress reported=${now} stages= -->` }] }),
       readRoutes: async () => ({ routes: { reportInterval: "30s", maxWorkers: 1 } }),
       progress: async () => "progress report",
       worktree: "/repo/flow-7",
       readQueue: () => ({ flowId: 7, worktree: "/repo/flow-7", since: "2026-12-21T00:00:00Z" }),
-      globalUsage: async () => ({ running: 0, limit: 1, full: false }),
+      globalUsage: async () => {
+        usageCalls.push(null);
+        return { running: 0, limit: 1, full: false };
+      },
       check: async (timeoutMs) => {
         checks.push(timeoutMs);
         return { type: "timeout" };
@@ -1260,9 +1320,48 @@ test("runWait keeps waiting while a fresh dispatch lock is held and usage is not
 
     assert.equal(checks.length, 2);
     assert.equal(sleeps.length, 2);
+    assert.equal(usageCalls.length, 0);
     assert.deepEqual(printed, [
       JSON.stringify({ type: "report_due", report: "progress report" }),
     ]);
+  });
+});
+
+test("runWait resumes counting after a stale dispatch lock expires", async () => {
+  await withStateDir(async (state) => {
+    const now = Date.parse("2026-12-22T00:00:00Z");
+    const lock = path.join(state, "orca-workflow", "dispatch.lock");
+    await fs.mkdir(lock, { recursive: true });
+    const lockAt = (now - 181_000) / 1000;
+    await fs.utimes(lock, lockAt, lockAt);
+    const worktree = path.join(state, "repo", "flow-7");
+    await markQueued(7, worktree, { now: () => now });
+    const usageCalls = [];
+    const checks = [];
+    const printed = [];
+
+    await runWait(7, {
+      view: async () => ({ comments: [{ body: `<!-- flow:progress reported=${now} stages= -->` }] }),
+      readRoutes: async () => ({ routes: { reportInterval: "30m", maxWorkers: 1 } }),
+      progress: async () => "progress report",
+      worktree,
+      readQueue: () => readQueued(worktree, { now: () => now }),
+      globalUsage: async () => {
+        usageCalls.push(null);
+        return { running: 0, limit: 1, full: false };
+      },
+      check: async () => ({ type: "timeout" }),
+      markQueue: markQueued,
+      random: () => 0,
+      sleep: async () => {},
+      now: () => now,
+      print: (line) => printed.push(line),
+    });
+
+    assert.equal(usageCalls.length, 1);
+    assert.equal(checks.length, 0);
+    assert.equal(readQueued(worktree, { now: () => now }), null);
+    assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
   });
 });
 

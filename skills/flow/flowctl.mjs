@@ -1756,7 +1756,6 @@ async function waitGlobalQueue({
   const commandStartedAt = now();
   let transientUsageFailures = 0;
   while (now() - commandStartedAt < timeoutMs) {
-    await markQueue(flowId, worktree);
     const lockFresh = await dispatchLockFresh({ now });
     let usage = null;
     if (!lockFresh) {
@@ -1769,7 +1768,11 @@ async function waitGlobalQueue({
         if (!transient || ++transientUsageFailures >= MAX_TRANSIENT_QUEUE_FAILURES) throw error;
       }
     }
-    if (!lockFresh && usage !== null && !usage.full) return { type: "timeout" };
+    if (!lockFresh && usage !== null && !usage.full) {
+      await clearQueued(worktree);
+      return { type: "timeout" };
+    }
+    if (lockFresh || usage?.full) await markQueue(flowId, worktree);
     const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
     const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
     const waitRemaining = timeoutMs - (now() - commandStartedAt);
@@ -3921,7 +3924,7 @@ async function execDispatch(flowId, action) {
   } finally {
     await releaseDispatchReservation(slot);
   }
-  if (workerLimit !== null) await clearQueued(worktree);
+  await clearQueued(worktree);
   return {
     runId: receipt.runId,
     taskId: receipt.taskId,

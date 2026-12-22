@@ -1042,8 +1042,14 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
       return ensureRound()
         .then(flushDirty)
         .then(async () => {
-          const cached = Object.values(snapshot.pulls).find((record) => record.headBranch === branch);
-          if (cached !== undefined) return pullShape(cached);
+          // 同一分支可能先后有多个 PR（旧的关了没合并，resume 后又开新的）：
+          // REST head 列表取创建时间倒序的第一条，缓存同样取编号最大（最新）的记录。
+          let cached = null;
+          for (const record of Object.values(snapshot.pulls)) {
+            if (record.headBranch !== branch) continue;
+            if (cached === null || Number(record.number) > Number(cached.number)) cached = record;
+          }
+          if (cached !== null) return pullShape(cached);
           if (offline) return null;
           const repo = await api.repo();
           return livePullRequest(repo, branch, {

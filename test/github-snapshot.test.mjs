@@ -563,6 +563,41 @@ test("github snapshot: 已合并的 PR 经 REST 读成 MERGED，缓存不降级"
   assert.deepEqual(await makeTracker(github, stateDir).findPullRequest("flow-1"), expected);
 });
 
+test("github snapshot: 同分支旧 PR 关闭后再开新 PR，读的是最新一条", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-latest-"));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "flow", body: "", labels: [] }],
+    pulls: [
+      { number: 2, title: "old pr", state: "CLOSED", headBranch: "flow-1", headSha: "sha-2" },
+    ],
+  });
+  const tracker = makeTracker(github, stateDir);
+  assert.deepEqual(await tracker.findPullRequest("flow-1"), {
+    number: 2,
+    url: "https://github.com/o/r/pull/2",
+    state: "CLOSED",
+  });
+
+  const created = await tracker.createPullRequest({ base: "main", head: "flow-1", title: "new pr", body: "b" });
+  const expected = {
+    number: created.number,
+    url: `https://github.com/o/r/pull/${created.number}`,
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "UNKNOWN",
+    statusCheckRollup: [],
+  };
+
+  // 同一进程：新 PR 已标脏进缓存，取编号最大（最新）的那条，而不是先遇到的旧 PR。
+  assert.deepEqual(await tracker.findPullRequest("flow-1"), expected);
+
+  // fresh 实时读：REST head 列表按创建时间倒序，最新 PR 排第一。
+  assert.deepEqual(await tracker.findPullRequest("flow-1", { fresh: true }), expected);
+
+  // 下一个进程从持久化快照读，同样取最新 PR。
+  assert.deepEqual(await makeTracker(github, stateDir).findPullRequest("flow-1"), expected);
+});
+
 test("github snapshot: 没有 PR 的 Flow 分支缓存缺席结果，第二轮只发条件请求", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-absent-"));
   const github = fakeGithub({ issues: [{ number: 1, title: "flow", body: "", labels: [] }] });

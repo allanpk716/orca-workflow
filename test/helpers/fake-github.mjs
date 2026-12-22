@@ -165,7 +165,8 @@ function pullListing(state, url) {
     const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
     pulls = pulls.filter((pull) => pull.headBranch === branch);
   }
-  return pulls.map(restPullItem);
+  // REST /pulls 默认按创建时间倒序；PR 编号随创建递增，编号倒序即最新在前。
+  return [...pulls].sort((left, right) => right.number - left.number).map(restPullItem);
 }
 
 function restPullItem(pull) {

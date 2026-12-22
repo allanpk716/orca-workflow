@@ -361,6 +361,12 @@ export function fakeGithub({
       }
       Object.assign(headers, state.force.headers ?? {});
     }
+    if (!isGraphql
+      && url.pathname === `/repos/${state.owner}/${state.name}/issues`
+      && url.searchParams.get("since") === "") {
+      status = 422;
+      body = { message: "Validation Failed" };
+    }
     requests.push(
       isGraphql
         ? {

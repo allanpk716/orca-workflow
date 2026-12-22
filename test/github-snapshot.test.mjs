@@ -81,6 +81,19 @@ test("github snapshot: 第二轮 304 不发 GraphQL，读结果与上一轮相�
   assert.equal(graphqlRequests(github).length, 0);
 });
 
+test("github snapshot: 空仓库建好 issue 后下一轮能读到", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-empty-repository-"));
+  const github = fakeGithub();
+  await makeTracker(github, stateDir).listIssues({ state: "all" });
+
+  await github.gh(["issue", "create", "--title", "first issue", "--body", "first body"]);
+
+  const listed = await makeTracker(github, stateDir).listIssues({ state: "all" });
+  assert.deepEqual(listed.map(({ number, title }) => ({ number, title })), [
+    { number: 1, title: "first issue" },
+  ]);
+});
+
 test("github snapshot: 全量重建期间的旧改动不会被增量游标越过", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-rebuild-cursor-"));
   const issues = Array.from({ length: 15 }, (_, index) => ({

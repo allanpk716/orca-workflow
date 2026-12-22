@@ -715,6 +715,7 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
         const repo = await api.repo();
         const needsFull = stored === null
           || snapshot.cursor === null
+          || snapshot.cursor === ""
           || !Number.isFinite(snapshot.reconciledAt)
           || snapshot.reconciledAt <= 0
           || now() - snapshot.reconciledAt > SNAPSHOT_RECONCILE_MS;

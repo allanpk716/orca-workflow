@@ -79,7 +79,21 @@ test("throttledInterval keeps a finite interval when quota is depleted", () => {
     buckets: { core: { limit: 1000, remaining: 0, reset: now - 1, observedAt: now } },
     lastRoundCost: 15,
   };
-  assert.equal(throttledInterval(60_000, expired, () => now).intervalMs, 60_000);
+  assert.equal(throttledInterval(60_000, expired, () => now), null);
+});
+
+test("throttledInterval ignores a low quota bucket whose reset has passed", () => {
+  const now = 1_800_000_000_000;
+  const budget = {
+    version: 1,
+    buckets: {
+      core: { limit: 1000, remaining: 900, reset: now + 600_000, observedAt: now },
+      graphql: { limit: 5000, remaining: 120, reset: now - 7_200_000, observedAt: now },
+    },
+    lastRoundCost: 15,
+  };
+
+  assert.equal(throttledInterval(60_000, budget, () => now), null);
 });
 
 test("renderStatusText shows the shared throttle line and uses seconds under one minute", () => {

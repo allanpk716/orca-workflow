@@ -203,8 +203,10 @@ export function throttledInterval(baseMs, budget, now = Date.now) {
     const remaining = Number(value?.remaining);
     const reset = Number(value?.reset);
     if (![limit, remaining, reset].every(Number.isFinite)) continue;
+    // reset 已过的低额度是旧观测值；额度桶只有在下一次真实请求后才会刷新。
+    if (reset <= timestamp) continue;
     if (remaining >= limit * 0.2) continue;
-    // 剩余为 0（或 reset 已过）时不能用 Infinity：setTimeout 会把它变成 1ms 空转。
+    // 剩余为 0 时不能用 Infinity：setTimeout 会把它变成 1ms 空转。
     const rate = remaining / (reset - timestamp);
     const rawIntervalMs = rate > 0 ? roundCost / rate : Math.max(base, reset - timestamp);
     const intervalMs = Math.max(base, Math.min(rawIntervalMs, MAX_INTERVAL_MS));

@@ -3923,8 +3923,8 @@ async function execDispatch(flowId, action) {
     }
   } finally {
     await releaseDispatchReservation(slot);
+    await clearQueued(worktree);
   }
-  await clearQueued(worktree);
   return {
     runId: receipt.runId,
     taskId: receipt.taskId,

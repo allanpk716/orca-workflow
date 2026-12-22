@@ -133,7 +133,13 @@ async function queuedFlowRepository() {
       '    printf \'%s\\n\' "$*" >> "$ORCA_LOG"',
       '    : > "$GATE_RESOLVED_FILE"',
       '    echo \'{"ok":true}\' ;;',
-      '  orchestration:worker-start) cat > "$SPEC_LOG"; echo \'{"ok":true,"result":{"runId":"run_1","taskId":"task_1","dispatchId":"ctx_1"}}\' ;;',
+      '  orchestration:worker-start)',
+      '    cat > "$SPEC_LOG"',
+      '    if [ "$WORKER_START_MODE" = "timeout" ]; then',
+      '      echo "timed out after 120000 ms" >&2',
+      '      exit 1',
+      '    fi',
+      '    echo \'{"ok":true,"result":{"runId":"run_1","taskId":"task_1","dispatchId":"ctx_1"}}\' ;;',
       '  terminal:list) echo \'{"ok":true,"result":{"terminals":[]}}\' ;;',
       '  *) echo "unexpected orca call: $*" >&2; exit 2 ;;',
       "esac",
@@ -645,6 +651,32 @@ test("exec dispatch clears the marker after a successful start without a worker 
     assert.equal(run.status, 0, run.stderr);
     assert.equal(JSON.parse(run.stdout).dispatchId, "ctx_1");
     assert.equal((await fs.readFile(orcaLog, "utf8")).includes("orchestration worker-start"), true);
+    assert.equal(readQueued(worktree), null);
+  } finally {
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("exec dispatch clears a fresh queue marker when worker-start times out", async () => {
+  const { root, worktree, state, env } = await queuedFlowRepository();
+  const previousState = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(1, worktree);
+    const run = await runDispatch(root, {
+      ...env,
+      WORKER_COUNT: "0",
+      WORKER_START_MODE: "timeout",
+    });
+
+    assert.equal(run.status, 1, `${run.stdout}\n${run.stderr}`);
+    assert.match(JSON.parse(run.stdout).error, /timed out/i);
+    assert.equal(
+      await fs.stat(path.join(state, "orca-workflow", "dispatch.lock")).then(() => true).catch(() => false),
+      false,
+    );
     assert.equal(readQueued(worktree), null);
   } finally {
     if (previousState === undefined) delete process.env.XDG_STATE_HOME;

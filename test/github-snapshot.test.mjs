@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { join } from "node:path";
+import os from "node:os";
+import test from "node:test";
+
+import { fakeGithub } from "./helpers/fake-github.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+import { createTracker } from "../skills/flow/tracker.mjs";
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
+
+const NOW = 1_000;
+
+function makeTracker(github, stateDir) {
+  return githubTracker({ gh: github.gh, fetch: github.fetch, stateDir, now: () => NOW });
+}
+
+function graphqlRequests(github) {
+  return github.requests.filter((request) => request.kind === "graphql");
+}
+
+function snapshotFile(stateDir) {
+  return join(stateDir, "status-cache", "github.com__o__r.json");
+}
+
+function fixture() {
+  return fakeGithub({
+    owner: "o",
+    name: "r",
+    issues: [
+      {
+        number: 1,
+        title: "Flow 1",
+        body: "Flow body",
+        labels: ["flow:feature", "flow:active"],
+        comments: [
+          { id: 101, body: "first", createdAt: "2026-12-21T00:00:00Z", url: "https://github.com/o/r/issues/1#issuecomment-101" },
+        ],
+      },
+      { number: 2, title: "ticket", body: "ticket body", labels: ["flow:active"], parent: 1 },
+      { number: 3, title: "closed ticket", body: "closed body", labels: ["flow:done"], parent: 1, state: "CLOSED" },
+      { number: 4, title: "standalone", body: "standalone body" },
+    ],
+    pulls: [
+      {
+        number: 5,
+        title: "PR 1",
+        body: "PR body",
+        state: "OPEN",
+        headBranch: "flow-1",
+        headSha: "sha-5",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        checks: [{ conclusion: "SUCCESS", state: "COMPLETED", detailsUrl: "https://ci.example/5" }],
+      },
+    ],
+  });
+}
+
+test("github snapshot: 第二轮 304 不发 GraphQL，读结果与上一轮相同", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-304-"));
+  const github = fixture();
+  const first = makeTracker(github, stateDir);
+  const before = await first.getIssue(1);
+  await first.findPullRequest("flow-1");
+
+  github.requests.length = 0;
+  const second = makeTracker(github, stateDir);
+  const after = await second.getIssue(1);
+
+  assert.deepEqual(after, before);
+  assert.deepEqual(
+    github.requests.map((request) => ({ kind: request.kind, status: request.status })),
+    [
+      { kind: "rest", status: 304 },
+      { kind: "rest", status: 304 },
+      { kind: "rest", status: 304 },
+    ],
+  );
+  assert.equal(graphqlRequests(github).length, 0);
+});
+
+test("github snapshot: statusModel 读调用一轮 GraphQL ≤ 2，稳定轮为 0", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-budget-"));
+  const github = fakeGithub({
+    issues: [
+      { number: 1, title: "Flow 1", body: "", labels: ["flow:active"] },
+      { number: 2, title: "ticket", body: "", labels: ["flow:active"], parent: 1 },
+      { number: 3, title: "Flow 3", body: "", labels: ["flow:active"] },
+      { number: 4, title: "ticket", body: "", parent: 3 },
+      { number: 5, title: "Flow 5", body: "", labels: ["flow:active"] },
+      { number: 6, title: "ticket", body: "", parent: 5 },
+    ],
+    pulls: [
+      { number: 7, title: "PR 1", state: "OPEN", headBranch: "flow-1", headSha: "sha-7", mergeable: "MERGEABLE" },
+      { number: 8, title: "PR 3", state: "OPEN", headBranch: "flow-3", headSha: "sha-8", mergeable: "MERGEABLE" },
+      { number: 9, title: "PR 5", state: "OPEN", headBranch: "flow-5", headSha: "sha-9", mergeable: "MERGEABLE" },
+    ],
+  });
+  const readStatusCalls = async (tracker) => {
+    await tracker.listIssues({ state: "open", label: "flow:active" });
+    await tracker.listIssues({ state: "open", label: "flow:ready" });
+    await tracker.listIssues({ state: "open", withComments: true });
+    for (const flowId of [1, 3, 5]) {
+      await tracker.getIssue(flowId);
+      await tracker.listTickets(flowId);
+      await tracker.ticketSummary(flowId);
+      await tracker.issueStates([flowId, flowId === 1 ? 2 : flowId === 3 ? 4 : 6]);
+      await tracker.findPullRequest(`flow-${flowId}`);
+    }
+  };
+
+  await readStatusCalls(makeTracker(github, stateDir));
+  assert.ok(graphqlRequests(github).length <= 2, `first round used ${graphqlRequests(github).length} graphql`);
+
+  github.requests.length = 0;
+  await readStatusCalls(makeTracker(github, stateDir));
+  assert.equal(graphqlRequests(github).length, 0, "steady round should not use graphql");
+});
+
+test("github snapshot: 假 gh 写评论后，下一轮只重读该 issue", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-comment-"));
+  const github = fixture();
+  await makeTracker(github, stateDir).getIssue(4);
+
+  await github.gh(["issue", "comment", "4", "--body", "new comment"]);
+
+  github.requests.length = 0;
+  const shown = await makeTracker(github, stateDir).getIssue(4);
+  assert.deepEqual(shown.comments.map(({ body }) => body), ["new comment"]);
+
+  const requests = graphqlRequests(github);
+  assert.equal(requests.length, 1);
+  assert.equal(Object.keys(requests[0].variables).filter((key) => key.startsWith("number")).length, 1);
+  assert.equal(requests[0].variables.number0, 4);
+});
+
+test("github snapshot: 子 issue 变化时顺带重读 parent 的票拓扑", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-parent-"));
+  const github = fixture();
+  const first = makeTracker(github, stateDir);
+  assert.deepEqual((await first.listTickets(1)).map((ticket) => ticket.title), ["ticket", "closed ticket"]);
+
+  github.state.issues[1].title = "renamed ticket";
+  github.state.touch(2);
+
+  github.requests.length = 0;
+  const second = makeTracker(github, stateDir);
+  assert.deepEqual((await second.listTickets(1)).map((ticket) => ticket.title), ["renamed ticket", "closed ticket"]);
+
+  const requests = graphqlRequests(github);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].variables, { owner: "o", name: "r", number0: 2 });
+  assert.deepEqual(requests[1].variables, { owner: "o", name: "r", number0: 1 });
+});
+
+test("github snapshot: 网页改动（touch 后）下一轮都能读到", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-web-"));
+  const github = fixture();
+  await makeTracker(github, stateDir).getIssue(4);
+
+  github.state.issues[1].labels.push("extra");
+  github.state.touch(2);
+  github.state.issues[3].state = "CLOSED";
+  github.state.touch(4);
+  github.state.issues.push({
+    number: 9,
+    title: "web issue",
+    body: "web body",
+    state: "OPEN",
+    labels: ["flow:active"],
+    comments: [],
+    parent: null,
+    blockedBy: [],
+    updatedAt: "2026-12-22T00:00:00Z",
+    url: "https://github.com/o/r/issues/9",
+  });
+  github.state.touch(9);
+  github.state.issues[3].comments.push({ id: 102, body: "依赖: #2", createdAt: "2026-12-21T01:00:00Z", url: "https://github.com/o/r/issues/4#issuecomment-102" });
+  github.state.touch(4);
+
+  const tracker = makeTracker(github, stateDir);
+  assert.deepEqual((await tracker.getIssue(2)).labels, ["flow:active", "extra"]);
+  assert.equal((await tracker.getIssue(4)).state, "CLOSED");
+  const listed = await tracker.listIssues({ state: "open" });
+  assert.ok(listed.some((issue) => issue.number === 9 && issue.title === "web issue"));
+  const withComments = await tracker.listIssues({ state: "all", withComments: true });
+  const standalone = withComments.find((issue) => issue.number === 4);
+  assert.deepEqual(standalone.comments.map(({ body }) => body), ["依赖: #2"]);
+});
+
+test("github snapshot: 只改 PR checks 不 touch 时下一轮重读，fresh 始终实时读", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-checks-"));
+  const github = fixture();
+  const tracker = makeTracker(github, stateDir);
+  const before = await tracker.findPullRequest("flow-1");
+  assert.equal(before.statusCheckRollup.length, 1);
+
+  github.state.pulls[0].checks.push({ conclusion: "FAILURE", state: "COMPLETED", detailsUrl: "https://ci.example/fail" });
+
+  // fresh 跳过缓存：不做变化检测，直接实时读。
+  github.requests.length = 0;
+  const fresh = await tracker.findPullRequest("flow-1", { fresh: true });
+  assert.equal(fresh.statusCheckRollup.length, 2);
+  assert.equal(fresh.statusCheckRollup[1].conclusion, "FAILURE");
+  assert.ok(graphqlRequests(github).length > 0);
+  assert.ok(github.requests.some((request) => request.path.includes("/pulls?head=")));
+
+  // 下一轮：issues 探测 304（没 touch），靠 PR 条件请求发现 checks 变化并重读。
+  github.requests.length = 0;
+  const next = await makeTracker(github, stateDir).findPullRequest("flow-1");
+  assert.equal(next.statusCheckRollup.length, 2);
+  assert.equal(github.requests[0].status, 304);
+  assert.ok(graphqlRequests(github).length > 0);
+});
+
+test("github snapshot: 缓存损坏、版本不符、超过 6 小时未对账时全量重建", async () => {
+  for (const [label, mutate] of [
+    ["corrupt", async (file) => fs.writeFile(file, "{not json")],
+    ["version", async (file) => {
+      const value = JSON.parse(await fs.readFile(file, "utf8"));
+      value.version = 2;
+      await fs.writeFile(file, JSON.stringify(value));
+    }],
+    ["stale", async (file) => {
+      const value = JSON.parse(await fs.readFile(file, "utf8"));
+      value.reconciledAt = NOW - 7 * 60 * 60 * 1000;
+      await fs.writeFile(file, JSON.stringify(value));
+    }],
+  ]) {
+    const stateDir = await trackedMkdtemp(join(os.tmpdir(), `github-snapshot-rebuild-${label}-`));
+    const github = fixture();
+    await makeTracker(github, stateDir).getIssue(1);
+
+    await mutate(snapshotFile(stateDir));
+    github.requests.length = 0;
+    const tracker = makeTracker(github, stateDir);
+    const issue = await tracker.getIssue(1);
+    assert.equal(issue.title, "Flow 1");
+    const requests = graphqlRequests(github);
+    assert.ok(requests.length > 0, `${label}: expected a rebuild`);
+    assert.match(requests[0].query, /issues\(first:100,states:OPEN,after:\$issueAfter\)/);
+  }
+});
+
+test("github snapshot: 缓存文件里没有 token", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-token-"));
+  const github = fixture();
+  await makeTracker(github, stateDir).getIssue(1);
+  const text = await fs.readFile(snapshotFile(stateDir), "utf8");
+  assert.doesNotMatch(text, /ghp_fake_token|ghp_|github_pat_/);
+});
+
+test("github snapshot: 评论超过 100 条时按 issue 分页", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-comments-"));
+  const comments = Array.from({ length: 150 }, (_, index) => ({
+    id: 1000 + index,
+    body: `comment ${index}`,
+    createdAt: new Date(Date.parse("2026-12-21T00:00:00Z") + index * 1000).toISOString(),
+    url: `https://github.com/o/r/issues/1#issuecomment-${1000 + index}`,
+  }));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "long", body: "", labels: [], comments }],
+  });
+
+  const issue = await makeTracker(github, stateDir).getIssue(1);
+  assert.equal(issue.comments.length, 150);
+  assert.deepEqual(issue.comments.map(({ body }) => body).slice(0, 2), ["comment 0", "comment 1"]);
+  const pagination = graphqlRequests(github).filter((request) => /comments\(first:100,after/.test(request.query));
+  assert.equal(pagination.length, 1);
+});
+
+test("github snapshot: 写方法标脏，本进程内的下一次读取能看到新数据", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-dirty-"));
+  const github = fixture();
+  const tracker = makeTracker(github, stateDir);
+  await tracker.getIssue(2);
+
+  await tracker.setLabels(2, { add: ["new-label"] });
+  assert.deepEqual((await tracker.getIssue(2)).labels, ["flow:active", "new-label"]);
+
+  await tracker.editIssueBody(2, "new body");
+  assert.equal((await tracker.getIssue(2)).body, "new body");
+
+  const comment = await tracker.addComment(2, "hello");
+  const shown = await tracker.getIssue(2);
+  assert.deepEqual(shown.comments.map(({ body }) => body), ["hello"]);
+  assert.equal(shown.comments[0].id, comment.id);
+  assert.equal(comment.url, "https://github.com/o/r/issues/2#issuecomment-9000");
+});
+
+test("github snapshot: findPullRequest 返回开/关两种形状，找不到时为 null", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-shape-"));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "flow", body: "", labels: [] }],
+    pulls: [
+      { number: 2, title: "open pr", state: "OPEN", headBranch: "flow-1", headSha: "sha-2", isDraft: true, mergeable: "CONFLICTING", checks: [] },
+      { number: 3, title: "merged pr", state: "MERGED", headBranch: "flow-9", headSha: "sha-3" },
+    ],
+  });
+  const tracker = makeTracker(github, stateDir);
+
+  assert.deepEqual(await tracker.findPullRequest("flow-1"), {
+    number: 2,
+    url: "https://github.com/o/r/pull/2",
+    state: "OPEN",
+    isDraft: true,
+    mergeable: "CONFLICTING",
+    statusCheckRollup: [],
+  });
+  assert.deepEqual(await tracker.findPullRequest("flow-9"), {
+    number: 3,
+    url: "https://github.com/o/r/pull/3",
+    state: "MERGED",
+  });
+  assert.equal(await tracker.findPullRequest("flow-404"), null);
+});
+
+test("github snapshot: 新建的 PR 标脏进缓存，网页新建的 PR 由变化检测发现", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-new-pr-"));
+  const github = fixture();
+  const tracker = makeTracker(github, stateDir);
+  await tracker.getIssue(1);
+
+  const created = await tracker.createPullRequest({ base: "main", head: "flow-2", title: "PR 2", body: "b" });
+  const shown = await tracker.findPullRequest("flow-2");
+  assert.deepEqual(shown, {
+    number: created.number,
+    url: `https://github.com/o/r/pull/${created.number}`,
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "UNKNOWN",
+    statusCheckRollup: [],
+  });
+
+  github.state.pulls.push({
+    number: 20,
+    title: "web PR",
+    body: "",
+    state: "OPEN",
+    headBranch: "flow-3",
+    headSha: "sha-20",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    checks: [],
+    updatedAt: "2026-12-22T00:00:00Z",
+    url: "https://github.com/o/r/pull/20",
+  });
+  github.state.touch(20);
+  const discovered = await makeTracker(github, stateDir).findPullRequest("flow-3");
+  assert.equal(discovered.number, 20);
+  assert.equal(discovered.title, undefined);
+  assert.equal(discovered.mergeable, "MERGEABLE");
+});
+
+test("github snapshot: createTracker 透传 fetch，读路径走 API", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-create-tracker-"));
+  const github = fixture();
+  const ghCalls = [];
+  const gh = async (args, options) => {
+    ghCalls.push(args);
+    return github.gh(args, options);
+  };
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+  try {
+    const tracker = createTracker("github", { gh, fetch: github.fetch });
+
+    const issue = await tracker.getIssue(1);
+    assert.equal(issue.title, "Flow 1");
+    assert.ok(github.requests.some((request) => request.kind === "rest" && request.path.includes("/issues?")));
+    assert.ok(github.requests.some((request) => request.kind === "graphql"));
+    assert.ok(ghCalls.every((args) => !(args[0] === "issue" && args[1] === "view")));
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});

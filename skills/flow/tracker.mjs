@@ -75,8 +75,8 @@ export async function firstFileTrackerNumber({ cwd, git }) {
   return numbers.length === 0 ? 1 : Math.max(...numbers) + 1;
 }
 
-export function createTracker(kind, { cwd, gh, git } = {}) {
-  if (kind === "github") return githubTracker({ gh });
+export function createTracker(kind, { cwd, gh, git, fetch } = {}) {
+  if (kind === "github") return githubTracker({ gh, fetch });
   if (kind === "files") {
     if (typeof git !== "function") throw new TypeError("files tracker needs a git function");
     return filesTracker({

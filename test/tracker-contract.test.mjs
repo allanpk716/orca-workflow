@@ -9,7 +9,9 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { filesTracker, withLock } from "../skills/flow/tracker-files.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import { defineTrackerContractTests } from "./tracker-contract-cases.mjs";
 
 const execFile = promisify(execFileCallback);
@@ -78,6 +80,76 @@ defineTrackerContractTests({
     flowLabel: "flow:feature",
     missingNumber: 999,
     refPattern: new RegExp(`^/flow issue show ${flow.number}$`),
+  },
+});
+
+const githubState = fakeGithub({
+  owner: "o",
+  name: "r",
+  issues: [
+    {
+      number: 1,
+      title: "Flow contract",
+      body: "Flow body",
+      labels: ["flow:feature", "flow:active"],
+      comments: [
+        {
+          id: 101,
+          body: "first",
+          createdAt: "2026-12-21T00:00:00Z",
+          url: "https://github.com/o/r/issues/1#issuecomment-101",
+        },
+        {
+          id: 102,
+          body: "second",
+          createdAt: "2026-12-21T00:01:00Z",
+          url: "https://github.com/o/r/issues/1#issuecomment-102",
+        },
+      ],
+    },
+    { number: 2, title: "blocker", body: "blocker body" },
+    {
+      number: 3,
+      title: "open ticket",
+      body: "open ticket body",
+      labels: ["flow:active"],
+      parent: 1,
+      blockedBy: [2],
+    },
+    {
+      number: 4,
+      title: "closed ticket",
+      body: "closed ticket body",
+      labels: ["flow:done"],
+      parent: 1,
+      state: "CLOSED",
+    },
+  ],
+  pulls: [],
+});
+const githubStateDir = await trackedMkdtemp(path.join(os.tmpdir(), "github-tracker-contract-"));
+const githubApiTracker = githubTracker({
+  gh: githubState.gh,
+  fetch: githubState.fetch,
+  stateDir: githubStateDir,
+  now: () => 1_000,
+});
+
+defineTrackerContractTests({
+  name: "github api tracker",
+  tracker: githubApiTracker,
+  writable: true,
+  urlPattern: /^https:\/\/github\.com\/o\/r\/(issues|pull)\/\d+(#issuecomment-\d+)?$/,
+  fixture: {
+    kind: "github",
+    supportsPullRequests: true,
+    flowId: 1,
+    issueWithComments: 1,
+    openLabel: "flow:active",
+    closedLabel: "flow:done",
+    flowLabel: "flow:feature",
+    missingNumber: 999,
+    refPattern: /^https:\/\/github\.com\/o\/r\/issues\/1$/,
   },
 });
 

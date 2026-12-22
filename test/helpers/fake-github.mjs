@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-function normalizeEntry(entry, fallbackNumber, isPull = false) {
+function normalizeEntry(entry, fallbackNumber, owner, name, isPull = false) {
   const number = Number(entry?.number ?? fallbackNumber);
   return {
     number,
@@ -12,6 +12,7 @@ function normalizeEntry(entry, fallbackNumber, isPull = false) {
     parent: entry?.parent ?? null,
     blockedBy: [...(entry?.blockedBy ?? [])],
     updatedAt: entry?.updatedAt ?? "2026-12-22T00:00:00Z",
+    url: entry?.url ?? `https://github.com/${owner}/${name}/${isPull ? "pull" : "issues"}/${number}`,
     ...(isPull ? {
       headBranch: entry?.headBranch ?? `pr-${number}`,
       headSha: entry?.headSha ?? `sha-${number}`,
@@ -35,7 +36,175 @@ function nextNumber(state) {
   return Math.max(0, ...numbers) + 1;
 }
 
-function graphqlData(state) {
+function labelConnection(labels) {
+  return { nodes: (labels ?? []).map((name) => ({ name })) };
+}
+
+function blockedByConnection(blockedBy) {
+  return { nodes: (blockedBy ?? []).map((number) => ({ number })) };
+}
+
+function commentConnection(comments, offset = 0) {
+  const nodes = comments.slice(offset, offset + 100);
+  return {
+    nodes,
+    pageInfo: {
+      hasNextPage: offset + 100 < comments.length,
+      endCursor: String(offset + nodes.length),
+    },
+  };
+}
+
+function subIssueNode(issue) {
+  return {
+    number: issue.number,
+    title: issue.title,
+    state: issue.state,
+    url: issue.url,
+    body: issue.body,
+    updatedAt: issue.updatedAt,
+    labels: labelConnection(issue.labels),
+    blockedBy: blockedByConnection(issue.blockedBy),
+  };
+}
+
+function issueNode(state, issue) {
+  return {
+    number: issue.number,
+    title: issue.title,
+    state: issue.state,
+    url: issue.url,
+    body: issue.body,
+    updatedAt: issue.updatedAt,
+    comments: commentConnection(issue.comments ?? []),
+    labels: labelConnection(issue.labels),
+    parent: issue.parent === null ? null : { number: issue.parent },
+    blockedBy: blockedByConnection(issue.blockedBy),
+    subIssues: { nodes: state.issues.filter((entry) => entry.parent === issue.number).map(subIssueNode) },
+  };
+}
+
+function pullNode(pull) {
+  return {
+    number: pull.number,
+    title: pull.title,
+    state: pull.state,
+    url: pull.url,
+    updatedAt: pull.updatedAt,
+    labels: labelConnection(pull.labels),
+    headRefName: pull.headBranch,
+    headRefOid: pull.headSha,
+    isDraft: pull.isDraft,
+    mergeable: pull.mergeable ?? "UNKNOWN",
+    statusCheckRollup: {
+      state: (pull.checks ?? []).length === 0 ? "SUCCESS" : "PENDING",
+      contexts: pull.checks ?? [],
+    },
+  };
+}
+
+function pageNumber(url, name, fallback) {
+  const value = Number(url.searchParams.get(name) ?? fallback);
+  return Number.isFinite(value) && value > 0 ? value : Number(fallback);
+}
+
+function timeValue(text) {
+  const value = Date.parse(text);
+  return Number.isFinite(value) ? value : null;
+}
+
+function restIssueItem(entry, isPull = false) {
+  return {
+    number: entry.number,
+    title: entry.title,
+    state: entry.state === "OPEN" ? "open" : "closed",
+    updated_at: entry.updatedAt,
+    ...(isPull ? { pull_request: { url: entry.url } } : {}),
+  };
+}
+
+function issueListing(state, url) {
+  const stateParam = (url.searchParams.get("state") ?? "open").toLowerCase();
+  const since = url.searchParams.get("since");
+  let items = [
+    ...state.issues.map((issue) => restIssueItem(issue)),
+    ...state.pulls.map((pull) => restIssueItem(pull, true)),
+  ];
+  if (stateParam === "open") items = items.filter((item) => item.state === "open");
+  else if (stateParam === "closed") items = items.filter((item) => item.state === "closed");
+  if (since !== null) {
+    const sinceValue = timeValue(since) ?? 0;
+    items = items.filter((item) => (timeValue(item.updated_at) ?? 0) > sinceValue);
+  }
+  items.sort((left, right) => {
+    const leftTime = timeValue(left.updated_at) ?? 0;
+    const rightTime = timeValue(right.updated_at) ?? 0;
+    if (leftTime !== rightTime) return rightTime - leftTime;
+    return left.number - right.number;
+  });
+  const perPage = pageNumber(url, "per_page", 30);
+  const page = pageNumber(url, "page", 1);
+  return items.slice((page - 1) * perPage, page * perPage);
+}
+
+function pullListing(state, url) {
+  const stateParam = (url.searchParams.get("state") ?? "open").toLowerCase();
+  const head = url.searchParams.get("head");
+  let pulls = state.pulls;
+  if (stateParam === "open") pulls = pulls.filter((pull) => pull.state === "OPEN");
+  else if (stateParam === "closed") pulls = pulls.filter((pull) => pull.state !== "OPEN");
+  if (head !== null) {
+    const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
+    pulls = pulls.filter((pull) => pull.headBranch === branch);
+  }
+  return pulls;
+}
+
+function graphqlResponse(state, query, variables) {
+  const repository = {};
+  const listing = /issues\(first:100(?:,states:(OPEN|CLOSED))?(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
+  if (listing !== null) {
+    const wanted = listing[1];
+    const offset = listing[2] !== undefined ? Number(variables[listing[2]] ?? 0) || 0 : 0;
+    const filtered = state.issues.filter((issue) => wanted === undefined || issue.state === wanted);
+    repository.issues = {
+      pageInfo: {
+        hasNextPage: offset + 100 < filtered.length,
+        endCursor: String(Math.min(offset + 100, filtered.length)),
+      },
+      nodes: filtered.slice(offset, offset + 100).map((issue) => issueNode(state, issue)),
+    };
+  }
+  const pullListingMatch = /pullRequests\(first:100,states:OPEN(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
+  if (pullListingMatch !== null) {
+    const offset = pullListingMatch[1] !== undefined ? Number(variables[pullListingMatch[1]] ?? 0) || 0 : 0;
+    const open = state.pulls.filter((pull) => pull.state === "OPEN");
+    repository.pullRequests = {
+      pageInfo: {
+        hasNextPage: offset + 100 < open.length,
+        endCursor: String(Math.min(offset + 100, open.length)),
+      },
+      nodes: open.slice(offset, offset + 100).map(pullNode),
+    };
+  }
+  const comments = /issue\(number:\$(\w+)\)\{comments\(first:100(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
+  if (comments !== null) {
+    const issue = state.issues.find((entry) => entry.number === Number(variables[comments[1]]));
+    const offset = comments[2] !== undefined ? Number(variables[comments[2]] ?? 0) || 0 : 0;
+    repository.issue = { comments: commentConnection(issue?.comments ?? [], offset) };
+  }
+  const alias = /(\w+):\s*(issueOrPullRequest|issue|pullRequest)\(number:\$(\w+)\)/g;
+  for (const match of String(query ?? "").matchAll(alias)) {
+    const [, name, field, numberVariable] = match;
+    const number = Number(variables[numberVariable]);
+    const issue = state.issues.find((entry) => entry.number === number);
+    const pull = state.pulls.find((entry) => entry.number === number);
+    if (field === "issue") repository[name] = issue === undefined ? null : issueNode(state, issue);
+    else if (field === "pullRequest") repository[name] = pull === undefined ? null : pullNode(pull);
+    else if (issue !== undefined) repository[name] = { __typename: "Issue", ...issueNode(state, issue) };
+    else if (pull !== undefined) repository[name] = { __typename: "PullRequest", ...pullNode(pull) };
+    else repository[name] = null;
+  }
   const graphql = state.rateLimit.graphql;
   return {
     rateLimit: {
@@ -43,10 +212,7 @@ function graphqlData(state) {
       remaining: graphql.remaining,
       resetAt: new Date(graphql.reset * 1000).toISOString(),
     },
-    repository: {
-      issues: { nodes: state.issues },
-      pulls: { nodes: state.pulls },
-    },
+    repository,
   };
 }
 
@@ -73,12 +239,12 @@ function restBody(state, url) {
   if (parts[0] === "repos" && parts[1] === state.owner && parts[2] === state.name) {
     const number = Number(parts[4]);
     if (parts[3] === "issues" && parts.length === 4) {
-      return state.issues.filter((issue) => url.searchParams.get("state") !== "closed" || issue.state !== "CLOSED");
+      return issueListing(state, url);
     }
     if (parts[3] === "issues" && Number.isInteger(number)) {
       return state.issues.find((issue) => issue.number === number) ?? {};
     }
-    if (parts[3] === "pulls" && parts.length === 4) return state.pulls;
+    if (parts[3] === "pulls" && parts.length === 4) return pullListing(state, url);
     if (parts[3] === "pulls" && Number.isInteger(number)) {
       return state.pulls.find((pull) => pull.number === number) ?? {};
     }
@@ -112,8 +278,8 @@ export function fakeGithub({
       core: { limit: 5000, remaining: 5000, reset: 1_900_000_000, ...(rateLimit.core ?? {}) },
       graphql: { limit: 5000, remaining: 5000, reset: 1_900_000_000, ...(rateLimit.graphql ?? {}) },
     },
-    issues: issues.map((issue, index) => normalizeEntry(issue, index + 1)),
-    pulls: pulls.map((pull, index) => normalizeEntry(pull, index + 1, true)),
+    issues: issues.map((issue, index) => normalizeEntry(issue, index + 1, owner, name)),
+    pulls: pulls.map((pull, index) => normalizeEntry(pull, index + 1, owner, name, true)),
     touch(number) {
       state.sequence += 1;
       for (const entry of [...state.issues, ...state.pulls]) {
@@ -129,8 +295,14 @@ export function fakeGithub({
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     const isGraphql = url.pathname === "/graphql";
     const requestPath = isGraphql ? "graphql" : `${url.pathname}${url.search}`;
-    if (isGraphql) state.rateLimit.graphql.remaining = Math.max(0, state.rateLimit.graphql.remaining - 1);
-    let body = isGraphql ? { data: graphqlData(state) } : restBody(state, url);
+    let payload = null;
+    if (isGraphql) {
+      state.rateLimit.graphql.remaining = Math.max(0, state.rateLimit.graphql.remaining - 1);
+      payload = JSON.parse(init.body ?? "{}");
+    }
+    let body = isGraphql
+      ? { data: graphqlResponse(state, payload.query, payload.variables ?? {}) }
+      : restBody(state, url);
     let headers = {};
     if (isGraphql) {
       const rateLimit = state.rateLimit.graphql;
@@ -176,7 +348,18 @@ export function fakeGithub({
       }
       Object.assign(headers, state.force.headers ?? {});
     }
-    requests.push({ kind: isGraphql ? "graphql" : "rest", method, path: requestPath, status });
+    requests.push(
+      isGraphql
+        ? {
+            kind: "graphql",
+            method,
+            path: requestPath,
+            status,
+            query: payload.query,
+            variables: payload.variables ?? {},
+          }
+        : { kind: "rest", method, path: requestPath, status },
+    );
     return response(status, body, headers);
   };
 
@@ -194,7 +377,7 @@ export function fakeGithub({
       });
     }
     if (args[0] === "label" && args[1] === "list") {
-      return JSON.stringify(state.labels.map((name) => ({ name })));
+      return JSON.stringify(state.labels.map((label) => ({ name: label })));
     }
     if (args[0] === "label" && args[1] === "create") {
       state.labels.push(flagValue(args, "create") ?? args[args.length - 1]);
@@ -209,10 +392,10 @@ export function fakeGithub({
         labels: (flagValue(args, "--label") ?? "").split(",").filter(Boolean),
         parent: Number(flagValue(args, "--parent")) || null,
         blockedBy: (flagValue(args, "--blocked-by") ?? "").split(",").filter(Boolean).map(Number),
-      }, number);
+      }, number, state.owner, state.name);
       state.issues.push(issue);
       state.touch(number);
-      return `https://github.com/${state.owner}/${state.name}/issues/${number}`;
+      return issue.url;
     }
     if (args[0] === "issue" && args[1] === "edit") {
       const number = Number(args[2]);
@@ -230,14 +413,31 @@ export function fakeGithub({
       const number = Number(args[2]);
       const issue = state.issues.find((entry) => entry.number === number);
       if (issue === undefined) throw new Error(`issue ${number} not found`);
-      issue.comments.push({ id: 9000 + issue.comments.length, body: flagValue(args, "--body") ?? "" });
       state.touch(number);
+      const id = 9000 + issue.comments.length;
+      issue.comments.push({
+        id,
+        body: flagValue(args, "--body") ?? "",
+        createdAt: issue.updatedAt,
+        url: `${issue.url}#issuecomment-${id}`,
+      });
       return "";
     }
     if (args[0] === "issue" && args[1] === "close") {
       const number = Number(args[2]);
       const issue = state.issues.find((entry) => entry.number === number);
       if (issue === undefined) throw new Error(`issue ${number} not found`);
+      const comment = flagValue(args, "--comment");
+      if (comment !== null) {
+        state.touch(number);
+        const id = 9000 + issue.comments.length;
+        issue.comments.push({
+          id,
+          body: comment,
+          createdAt: issue.updatedAt,
+          url: `${issue.url}#issuecomment-${id}`,
+        });
+      }
       issue.state = "CLOSED";
       state.touch(number);
       return "";
@@ -252,14 +452,15 @@ export function fakeGithub({
     }
     if (args[0] === "pr" && args[1] === "create") {
       const number = nextNumber(state);
-      state.pulls.push(normalizeEntry({
+      const pull = normalizeEntry({
         number,
         title: flagValue(args, "--title") ?? `#${number}`,
         body: flagValue(args, "--body") ?? "",
         headBranch: flagValue(args, "--head") ?? `pr-${number}`,
-      }, number, true));
+      }, number, state.owner, state.name, true);
+      state.pulls.push(pull);
       state.touch(number);
-      return `https://github.com/${state.owner}/${state.name}/pull/${number}`;
+      return pull.url;
     }
     if (args[0] === "pr" && args[1] === "merge") {
       const number = Number(args[2]);

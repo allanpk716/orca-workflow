@@ -8,11 +8,12 @@ import { fakeGithub } from "./helpers/fake-github.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
+import { readGithubBudget } from "../skills/flow/github-api.mjs";
 
 const NOW = 1_000;
 
 function makeTracker(github, stateDir) {
-  return githubTracker({ gh: github.gh, fetch: github.fetch, stateDir, now: () => NOW });
+  return githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch, stateDir, now: () => NOW });
 }
 
 function graphqlRequests(github) {
@@ -135,6 +136,36 @@ test("github snapshot: 假 gh 写评论后，下一轮只重读该 issue", async
   assert.equal(requests[0].variables.number0, 4);
 });
 
+test("github snapshot: 每轮结束后把实际花费写进共享预算", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-round-cost-"));
+  const github = fixture();
+  await makeTracker(github, stateDir).getIssue(1);
+
+  const spent = github.requests.filter((request) => request.kind === "graphql").length
+    + github.requests.filter((request) => request.kind === "rest" && request.status !== 304).length;
+  assert.ok(spent > 1, `expected real round spend, got ${spent}`);
+  assert.equal(readGithubBudget({ stateDir, now: () => NOW }).lastRoundCost, spent);
+
+  github.requests.length = 0;
+  await makeTracker(github, stateDir).getIssue(1);
+  assert.ok(github.requests.length > 0);
+  assert.ok(github.requests.every((request) => request.status === 304));
+  assert.equal(readGithubBudget({ stateDir, now: () => NOW }).lastRoundCost, spent);
+});
+
+test("github snapshot: resetRound 让同一进程的下一次读取重新做变化检测", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-reset-round-"));
+  const github = fixture();
+  const tracker = makeTracker(github, stateDir);
+  assert.deepEqual((await tracker.listTickets(1)).map((ticket) => ticket.state), ["OPEN", "CLOSED"]);
+
+  github.state.issues[1].state = "CLOSED";
+  github.state.touch(2);
+
+  await tracker.resetRound();
+  assert.deepEqual((await tracker.listTickets(1)).map((ticket) => ticket.state), ["CLOSED", "CLOSED"]);
+});
+
 test("github snapshot: 子 issue 变化时顺带重读 parent 的票拓扑", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-parent-"));
   const github = fixture();
@@ -187,6 +218,27 @@ test("github snapshot: 网页改动（touch 后）下一轮都能读到", async 
   const withComments = await tracker.listIssues({ state: "all", withComments: true });
   const standalone = withComments.find((issue) => issue.number === 4);
   assert.deepEqual(standalone.comments.map(({ body }) => body), ["依赖: #2"]);
+});
+
+test("github snapshot: 全量对账清掉已删除或转移的 issue", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-deleted-"));
+  const github = fixture();
+  await makeTracker(github, stateDir).getIssue(1);
+  assert.ok((await makeTracker(github, stateDir).listIssues({ state: "all" })).some((issue) => issue.number === 2));
+
+  github.state.issues = github.state.issues.filter((issue) => issue.number !== 2);
+  const file = snapshotFile(stateDir);
+  const snapshot = JSON.parse(await fs.readFile(file, "utf8"));
+  snapshot.reconciledAt = NOW - 7 * 60 * 60 * 1000;
+  await fs.writeFile(file, `${JSON.stringify(snapshot)}\n`);
+
+  const tracker = makeTracker(github, stateDir);
+  const listed = await tracker.listIssues({ state: "all" });
+  assert.deepEqual(listed.map((issue) => issue.number), [1, 3, 4]);
+  await assert.rejects(() => tracker.getIssue(2), /GitHub issue #2 not found/);
+  const stored = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.ok(stored.missing.includes(2));
+  assert.equal(stored.issues[2], undefined);
 });
 
 test("github snapshot: 只改 PR checks 不 touch 时下一轮重读，fresh 始终实时读", async () => {
@@ -289,6 +341,31 @@ test("github snapshot: 写方法标脏，本进程内的下一次读取能看到
   assert.equal(comment.url, "https://github.com/o/r/issues/2#issuecomment-9000");
 });
 
+test("github snapshot: editComment 按评论编号标脏，同进程立即可见", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-edit-comment-"));
+  const github = fakeGithub({
+    issues: [{
+      number: 1,
+      title: "flow",
+      body: "",
+      labels: [],
+      comments: [{
+        id: "IC_kwDO_fake",
+        databaseId: 101,
+        body: "old",
+        createdAt: "2026-12-21T00:00:00Z",
+        url: "https://github.com/o/r/issues/1#issuecomment-101",
+      }],
+    }],
+  });
+  const tracker = makeTracker(github, stateDir);
+  assert.equal((await tracker.getIssue(1)).comments[0].id, 101);
+  assert.equal((await tracker.getIssue(1)).comments[0].body, "old");
+
+  await tracker.editComment(101, "new");
+  assert.equal((await tracker.getIssue(1)).comments[0].body, "new");
+});
+
 test("github snapshot: findPullRequest 返回开/关两种形状，找不到时为 null", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-shape-"));
   const github = fakeGithub({
@@ -314,6 +391,38 @@ test("github snapshot: findPullRequest 返回开/关两种形状，找不到时�
     state: "MERGED",
   });
   assert.equal(await tracker.findPullRequest("flow-404"), null);
+});
+
+test("github snapshot: 没有 PR 的 Flow 分支缓存缺席结果，第二轮只发条件请求", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-absent-"));
+  const github = fakeGithub({ issues: [{ number: 1, title: "flow", body: "", labels: [] }] });
+  const first = makeTracker(github, stateDir);
+  assert.equal(await first.findPullRequest("flow-1"), null);
+
+  github.requests.length = 0;
+  const second = makeTracker(github, stateDir);
+  assert.equal(await second.findPullRequest("flow-1"), null);
+  const headRequests = github.requests.filter((request) => request.path.includes("/pulls?head="));
+  assert.deepEqual(headRequests.map((request) => request.status), [304]);
+});
+
+test("github snapshot: 只对 Flow PR 做条件请求，依赖机器人的 PR 不探测", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-flow-pulls-"));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "flow", body: "", labels: [] }],
+    pulls: [
+      { number: 2, title: "flow pr", state: "OPEN", headBranch: "flow-1", headSha: "sha-2", checks: [] },
+      { number: 3, title: "dependabot", state: "OPEN", headBranch: "dependabot/npm", headSha: "sha-3", checks: [] },
+    ],
+  });
+  await makeTracker(github, stateDir).getIssue(1);
+
+  github.requests.length = 0;
+  await makeTracker(github, stateDir).getIssue(1);
+  const conditional = github.requests
+    .filter((request) => request.kind === "rest" && /\/(pulls\/\d+|commits\/[^/]+\/check-runs)$/.test(request.path))
+    .map((request) => request.path);
+  assert.deepEqual(conditional, ["/repos/o/r/pulls/2", "/repos/o/r/commits/sha-2/check-runs"]);
 });
 
 test("github snapshot: 新建的 PR 标脏进缓存，网页新建的 PR 由变化检测发现", async () => {
@@ -364,7 +473,7 @@ test("github snapshot: createTracker 透传 fetch，读路径走 API", async () 
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = stateDir;
   try {
-    const tracker = createTracker("github", { gh, fetch: github.fetch });
+    const tracker = createTracker("github", { gh, git: github.git, fetch: github.fetch });
 
     const issue = await tracker.getIssue(1);
     assert.equal(issue.title, "Flow 1");
@@ -390,7 +499,7 @@ test("github snapshot: 不注入 fetch 时默认用 globalThis.fetch，读路径
   const previousFetch = globalThis.fetch;
   globalThis.fetch = github.fetch;
   try {
-    const tracker = githubTracker({ gh });
+    const tracker = githubTracker({ gh, git: github.git });
 
     const issue = await tracker.getIssue(1);
     assert.equal(issue.title, "Flow 1");
@@ -419,8 +528,34 @@ test("github snapshot: offline 只读仓库快照，不发请求并给出数据�
   await fs.writeFile(file, `${JSON.stringify(snapshot)}\n`);
   github.requests.length = 0;
 
-  const offline = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir, now: () => NOW, offline: true });
+  const offline = githubTracker({
+    gh: github.gh,
+    git: github.git,
+    fetch: github.fetch,
+    stateDir,
+    now: () => NOW,
+    offline: true,
+  });
   assert.deepEqual(await offline.getIssue(1), expected);
   assert.equal(await offline.snapshotGeneratedAt(), generatedAt);
+  assert.deepEqual(github.requests, []);
+});
+
+test("github snapshot: offline 有多个仓库快照时用 git origin 定位当前仓库", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-offline-multi-"));
+  const github = fixture();
+  const expected = await makeTracker(github, stateDir).getIssue(1);
+  await fs.writeFile(join(stateDir, "status-cache", "github.com__other__repo.json"), "{}\n");
+  github.requests.length = 0;
+
+  const offline = githubTracker({
+    gh: github.gh,
+    git: github.git,
+    fetch: github.fetch,
+    stateDir,
+    now: () => NOW,
+    offline: true,
+  });
+  assert.deepEqual(await offline.getIssue(1), expected);
   assert.deepEqual(github.requests, []);
 });

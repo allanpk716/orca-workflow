@@ -2121,15 +2121,15 @@ export const callGh = captureTool("gh");
 let commandTracker = null;
 let commandTrackerBound = false;
 let missingTrackerError = null;
-const trackerFor = (gh = callGh) => {
+const trackerFor = (gh = callGh, git = callGit) => {
   if (commandTrackerBound) {
     if (missingTrackerError !== null) throw missingTrackerError;
     return commandTracker;
   }
   // 未经 CLI 绑定时（单测直接注入 gh）保持原来的回退行为。
-  return commandTracker ?? createTracker("github", { cwd: process.cwd(), gh, git: callGit });
+  return commandTracker ?? createTracker("github", { cwd: process.cwd(), gh, git });
 };
-const callGit = captureTool("git");
+export const callGit = captureTool("git");
 const callSsh = captureTool("ssh");
 
 async function bindCommandTracker() {
@@ -2984,7 +2984,7 @@ export async function collectSnapshot(
     globalUsage = globalWorkerUsage,
   } = {},
 ) {
-  const selectedTracker = tracker ?? trackerFor(gh);
+  const selectedTracker = tracker ?? trackerFor(gh, git);
   const { issue, flow } = await loadFlow(flowId, selectedTracker);
   const baseBranch = await resolveBaseBranch(flow, issue, { git, tracker: selectedTracker });
   const mode = await trackerMode(selectedTracker, { git });
@@ -3435,7 +3435,7 @@ async function collectFlowRows(
 export async function statusFlows(issues, io = {}) {
   const rows = await collectFlowRows(issues.map((issue) => flowFromIssue(issue.number, issue)), {
     ...io,
-    tracker: io.tracker ?? trackerFor(io.gh ?? callGh),
+    tracker: io.tracker ?? trackerFor(io.gh ?? callGh, io.git ?? callGit),
   });
   return rows.map(({ flow, info, error }) =>
     error === undefined ? flowStatusLine(flow, info) : `#${flow.id}  ${flow.title}  查询失败：${error}`,
@@ -3443,7 +3443,7 @@ export async function statusFlows(issues, io = {}) {
 }
 
 export async function mergeFlow(flowId, { orca = callOrca, gh = callGh, git = callGit, tracker } = {}) {
-  const selectedTracker = tracker ?? trackerFor(gh);
+  const selectedTracker = tracker ?? trackerFor(gh, git);
   const { issue, flow } = await loadFlow(flowId, selectedTracker);
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
   if (flow.status === "active")
@@ -4016,7 +4016,7 @@ export async function watchStatus({
 }
 
 async function stopFlow(flowId, { orca = callOrca, gh = callGh, git = callGit } = {}) {
-  const tracker = trackerFor(gh);
+  const tracker = trackerFor(gh, git);
   const { issue, flow } = await loadFlow(flowId, tracker);
   if (flow.kind === null) throw new Error(`Flow #${flowId} 不是 Flow issue`);
   if (flow.status !== "active" && flow.status !== "ready")
@@ -4056,7 +4056,8 @@ async function flowWorkers(flowId, runList, worktree, orca) {
 
 export async function stopFlows(flowId, io = {}) {
   if (flowId !== null && flowId !== undefined) return [await stopFlow(flowId, io)];
-  const issues = await trackerFor(io.gh ?? callGh).listIssues({ state: "open", label: "flow:active" });
+  const issues = await trackerFor(io.gh ?? callGh, io.git ?? callGit)
+    .listIssues({ state: "open", label: "flow:active" });
   if (issues.length === 0) return ["没有进行中的 Flow"];
   if (issues.length === 1) return [await stopFlow(issues[0].number, io)];
   return [...(await statusFlows(issues, io)), "有多个进行中的 Flow，请用 /flow stop <ID> 指定"];
@@ -4679,7 +4680,11 @@ export async function runWait(
   const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
   const watchTickets = globallyQueued || marker === undefined
     ? []
-    : await awaitedHumanTickets(flowId, marker.tickets);
+    : await awaitedHumanTickets(
+      flowId,
+      marker.tickets,
+      (id) => fetchFlowTickets(id, tracker),
+    );
   const timeoutMs = Math.min(remaining, waitLimitMs);
   const humanThrottle = tracker.kind === "github"
     ? throttledInterval(HUMAN_TICKET_POLL_MS, readGithubBudget({ now }), now)
@@ -4702,8 +4707,11 @@ export async function runWait(
         humanTickets: watchTickets,
         timeoutMs,
         check: waitCheck,
-        checkTickets: async (tickets) =>
-          (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+        checkTickets: async (tickets) => {
+          // 人工票可能在网页上被关闭：每次轮询都重开一轮变化检测，而不是沿用本进程的快照。
+          await tracker.resetRound?.();
+          return (await fetchFlowTickets(flowId, tracker)).filter((entry) => tickets.includes(entry.number));
+        },
         pollIntervalMs: humanThrottle?.intervalMs ?? HUMAN_TICKET_POLL_MS,
         sleep,
       });
@@ -5120,9 +5128,9 @@ export async function finishStart(
     launch = launchCoordinator,
   } = {},
 ) {
-  const mode = await trackerMode(tracker ?? trackerFor(gh), { git, cwd: root });
+  const mode = await trackerMode(tracker ?? trackerFor(gh, git), { git, cwd: root });
   const baseBranch = await detectDefaultBranch(git, { cwd: root, localFallback: !mode.origin });
-  await rememberBase(flowId, baseBranch, tracker ?? trackerFor(gh));
+  await rememberBase(flowId, baseBranch, tracker ?? trackerFor(gh, git));
   await createWorktree(flowId, root, { fromMain: true, baseBranch, mode, orca, git });
   const worktree = await requiredFlowWorktree(flowId, git);
   await launch(flowId, issueUrl, worktree, routes);

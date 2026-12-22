@@ -79,6 +79,7 @@ function makeStatusIo({ issues = [], pulls = [], gates = {} } = {}) {
   gh.fetch = github.fetch;
   const git = async (args) => {
     calls.push({ tool: "git", command: args[0], args });
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
     if (args[0] === "worktree" && args[1] === "list") {
       return "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\nworktree /worktrees/flow-8\nbranch refs/heads/flow-8\n";
@@ -125,6 +126,8 @@ test("ciFailureSummary lists two failed checks and counts the rest", () => {
 
 test("status 在未选 Tracker 时把 4 项编号菜单排在最前且跳过 Tracker 查询", async () => {
   const io = makeStatusIo();
+  const githubOrigin = io.git;
+  io.git = async (args) => (args[0] === "remote" ? "" : githubOrigin(args));
   const lines = await collectStatus({ ...io, trackerSetting: null });
   assert.deepEqual(lines, [
     "需要你处理：",
@@ -533,7 +536,7 @@ test("statusModel moves issues with unresolved dependencies into waiting", async
   const listingQuery = io.github.requests
     .find((request) => request.kind === "graphql" && /issues\(first:10,states:OPEN/.test(String(request.query ?? "")))?.query;
   assert.match(String(listingQuery), /body/);
-  assert.match(String(listingQuery), /comments\(first:100\)\{nodes\{id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
+  assert.match(String(listingQuery), /comments\(first:100\)\{nodes\{databaseId id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
   assert.deepEqual(model.unclaimed.items.map((item) => item.number), [22, 23]);
   assert.deepEqual(model.waiting.items, [{
     number: 21,

@@ -32,7 +32,12 @@ function makeGithubTracker({ issues = [], pulls = [] } = {}) {
   return {
     calls,
     github,
-    tracker: githubTracker({ gh, fetch: github.fetch, stateDir: path.join(testState, `repo-${++fakeRepoSequence}`) }),
+    tracker: githubTracker({
+      gh,
+      git: github.git,
+      fetch: github.fetch,
+      stateDir: path.join(testState, `repo-${++fakeRepoSequence}`),
+    }),
   };
 }
 

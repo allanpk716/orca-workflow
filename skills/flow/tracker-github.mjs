@@ -26,10 +26,11 @@ const SNAPSHOT_LOCK_TTL_MS = 120_000;
 // GitHub 单条 GraphQL 上限 500,000 个可能节点：深列表每页取 10，alias 重读每批取 25。
 const DEEP_ISSUE_PAGE_SIZE = 10;
 const RECORD_BATCH_SIZE = 25;
+const FLOW_PULL_BRANCH_RE = /^flow-\d+$/;
 
 const ISSUE_FIELDS = `
   number title url body state updatedAt
-  comments(first:100){nodes{id body createdAt url}pageInfo{hasNextPage endCursor}}
+  comments(first:100){nodes{databaseId id body createdAt url}pageInfo{hasNextPage endCursor}}
   labels(first:20){nodes{name}}
   parent{number}
   blockedBy(first:50){nodes{number}}
@@ -51,7 +52,10 @@ const PULL_FIELDS = `
 const COMMENTS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
   rateLimit{cost remaining resetAt}
   repository(owner:$owner,name:$name){
-    issue(number:$number){comments(first:100,after:$after){nodes{id body createdAt url}pageInfo{hasNextPage endCursor}}}
+    issue(number:$number){comments(first:100,after:$after){
+      nodes{databaseId id body createdAt url}
+      pageInfo{hasNextPage endCursor}
+    }}
   }
 }`;
 const CLOSED_LISTING_QUERY = `query($owner:String!,$name:String!,$after:String){
@@ -93,12 +97,15 @@ function issueNumberFromUrl(url) {
 
 function commentShape(comment) {
   return {
-    id: comment?.id ?? null,
+    // flowctl 从评论 URL 里解析的是 databaseId；对外统一用它，避免和 GraphQL 节点 id 混淆。
+    id: comment?.databaseId ?? comment?.id ?? null,
     body: comment?.body ?? null,
     createdAt: comment?.createdAt ?? null,
     url: comment?.url ?? null,
   };
 }
+
+const isFlowPullBranch = (branch) => FLOW_PULL_BRANCH_RE.test(String(branch ?? ""));
 
 function isRateLimitError(error) {
   return String(error?.message ?? "").split(/\r?\n/).some((line) =>
@@ -166,6 +173,7 @@ function emptySnapshot() {
     generatedAt: 0,
     issues: {},
     pulls: {},
+    pullHeadEtags: {},
     dirty: { issues: [], pulls: [] },
     missing: [],
     coverage: { open: false, closed: false },
@@ -184,6 +192,10 @@ function normalizeSnapshot(value) {
     generatedAt: Number(value.generatedAt ?? 0),
     issues: { ...value.issues },
     pulls: { ...value.pulls },
+    pullHeadEtags: Object.fromEntries(
+      Object.entries(value.pullHeadEtags !== null && typeof value.pullHeadEtags === "object" ? value.pullHeadEtags : {})
+        .map(([branch, etag]) => [String(branch), etag === null ? null : String(etag)]),
+    ),
     dirty: {
       issues: [...new Set(Array.isArray(value.dirty?.issues) ? value.dirty.issues.map(Number) : [])],
       pulls: [...new Set(Array.isArray(value.dirty?.pulls) ? value.dirty.pulls.map(Number) : [])],
@@ -215,6 +227,7 @@ function serializeSnapshot(snapshot) {
     generatedAt: snapshot.generatedAt,
     issues: snapshot.issues,
     pulls: snapshot.pulls,
+    pullHeadEtags: { ...snapshot.pullHeadEtags },
     dirty: {
       issues: [...new Set(snapshot.dirty.issues)],
       pulls: [...new Set(snapshot.dirty.pulls)],
@@ -335,31 +348,55 @@ function subIssueRecord(node) {
   };
 }
 
-function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false }) {
-  // 冷却中不允许任何可能触发网络的 gh 回退（gh repo view 会打 API），只信本地配置和快照。
-  const offlineGh = offline
-    ? async (args, options = {}) => {
-        if (args?.[0] === "repo" && args?.[1] === "view") throw new Error("offline tracker cannot resolve repo view");
-        return gh(args, options);
-      }
-    : gh;
-  const api = createGithubApi({ gh: offlineGh, fetch, stateDir, now });
+function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = false }) {
+  // 仓库解析只用本地命令（gh repo set-default --view 和 git remote get-url origin），
+  // 冷却中的 offline 读取也不会因此联网。
+  const api = createGithubApi({ gh, git, fetch, stateDir, now });
   let snapshot = null;
   let snapshotFilePromise = null;
   let roundPromise = null;
   let flushChain = Promise.resolve();
+  let roundUsage = { graphqlCost: 0, restCount: 0, billed: false };
+
+  // runRound/rebuild 结束时把本轮实际花费交给预算文件；304 不计费，全 304 的轮次不覆盖上一轮。
+  const trackedRest = async (target, options = {}) => {
+    const response = await api.rest(target, options);
+    if (response.status !== 304) {
+      roundUsage.restCount += 1;
+      roundUsage.billed = true;
+    }
+    return response;
+  };
+  const trackedGraphql = async (query, variables = {}) => {
+    const data = await api.graphql(query, variables);
+    const cost = Number(data?.rateLimit?.cost);
+    roundUsage.graphqlCost += Number.isFinite(cost) && cost > 0 ? cost : 0;
+    roundUsage.billed = true;
+    return data;
+  };
+
+  async function recordRoundUsage() {
+    const usage = roundUsage;
+    roundUsage = { graphqlCost: 0, restCount: 0, billed: false };
+    if (!usage.billed) return;
+    const cost = usage.graphqlCost + usage.restCount;
+    await api.recordRoundCost(Math.max(1, cost)).catch(() => {});
+  }
 
   const snapshotFile = () => {
     snapshotFilePromise ??= (async () => {
       const directory = path.join(stateDir, "status-cache");
-      if (offline) {
-        // 冷却中优先用本地快照文件本身定位仓库，避免为了找文件再发可能联网的 gh 命令。
+      try {
+        const repo = await api.repo();
+        return path.join(directory, `${repo.host}__${repo.owner}__${repo.name}.json`);
+      } catch (error) {
+        if (!offline) throw error;
+        // 仓库解析失败时退回文件扫描：只有本机恰好只有一个仓库快照时才可靠。
         const names = await fs.readdir(directory).catch(() => []);
         const snapshots = names.filter((name) => name.startsWith("github.com__") && name.endsWith(".json"));
         if (snapshots.length === 1) return path.join(directory, snapshots[0]);
+        throw error;
       }
-      const repo = await api.repo();
-      return path.join(directory, `${repo.host}__${repo.owner}__${repo.name}.json`);
     })();
     return snapshotFilePromise;
   };
@@ -384,6 +421,13 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     return roundPromise;
   }
 
+  // wait 等人工票时同一进程会反复读取：每轮重开变化检测，才能看到网页上的改动。
+  async function resetRound() {
+    if (offline || roundPromise === null) return;
+    await roundPromise.catch(() => {});
+    roundPromise = null;
+  }
+
   function restPath(repo, suffix) {
     return `/repos/${repo.owner}/${repo.name}${suffix}`;
   }
@@ -397,7 +441,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
         repo,
         `/issues?state=all&sort=updated&direction=desc&since=${encodeURIComponent(cursor)}&per_page=100&page=${page}`,
       );
-      const response = await api.rest(target);
+      const response = await trackedRest(target);
       const list = Array.isArray(response.body) ? response.body : [];
       items.push(...list);
       if (list.length < 100) break;
@@ -417,7 +461,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     let page = 1;
     for (;;) {
       const target = restPath(repo, `/pulls?state=open&per_page=100&page=${page}`);
-      const response = await api.rest(target);
+      const response = await trackedRest(target);
       const list = Array.isArray(response.body) ? response.body : [];
       pulls.push(...list);
       if (list.length < 100) break;
@@ -430,11 +474,11 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
   // 因为记录本身刚从 GraphQL 拉回，正是新的。
   async function probePull(repo, record, changed) {
     const hadPullEtag = record.pullEtag != null;
-    const pull = await api.rest(restPath(repo, `/pulls/${record.number}`), { etag: record.pullEtag ?? null });
+    const pull = await trackedRest(restPath(repo, `/pulls/${record.number}`), { etag: record.pullEtag ?? null });
     record.pullEtag = pull.etag ?? record.pullEtag;
     if (pull.status === 200 && hadPullEtag) changed.set(record.number, "pull");
     const hadCheckEtag = record.checkEtag != null;
-    const checks = await api.rest(restPath(repo, `/commits/${record.headSha}/check-runs`), {
+    const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs`), {
       etag: record.checkEtag ?? null,
     });
     record.checkEtag = checks.etag ?? record.checkEtag;
@@ -446,10 +490,16 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
       if (kind !== "pull") continue;
       const previous = snapshot.pulls[number];
       if (previous?.pullEtag != null) continue;
-      const response = await api.rest(restPath(repo, `/pulls/${number}`));
+      // 条件请求只覆盖 Flow PR；其他机器人的 PR 不需要 check 状态，不花二级限流额度。
+      if (previous?.headBranch != null && !isFlowPullBranch(previous.headBranch)) continue;
+      const response = await trackedRest(restPath(repo, `/pulls/${number}`));
       const provisional = restPullRecord(response.body, previous);
       provisional.pullEtag = response.etag ?? null;
-      const checks = await api.rest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
+      if (!isFlowPullBranch(provisional.headBranch)) {
+        snapshot.pulls[number] = provisional;
+        continue;
+      }
+      const checks = await trackedRest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
       provisional.checkEtag = checks.etag ?? null;
       snapshot.pulls[number] = provisional;
     }
@@ -460,7 +510,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     let nodes = comments?.nodes ?? [];
     while (comments?.pageInfo?.hasNextPage === true) {
       const repo = await api.repo();
-      const data = await api.graphql(COMMENTS_QUERY, {
+      const data = await trackedGraphql(COMMENTS_QUERY, {
         owner: repo.owner,
         name: repo.name,
         number: node.number,
@@ -529,7 +579,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     });
     const query = `query(${declarations.join(",")}){rateLimit{cost remaining resetAt} ` +
       `repository(owner:$owner,name:$name){${aliases.join(" ")}}}`;
-    const data = await api.graphql(query, variables);
+    const data = await trackedGraphql(query, variables);
     const repository = data?.repository ?? {};
     const fetched = [];
     for (const [index, [number, kind]] of list.entries()) {
@@ -537,7 +587,12 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
       const pullNode = kind === "unknown" ? repository[`n${index}p`] : undefined;
       const node = kind === "unknown" ? (issueNode ?? pullNode ?? null) : repository[`n${index}`];
       if (node === null || node === undefined) {
-        if (persist && !snapshot.missing.includes(Number(number))) snapshot.missing.push(Number(number));
+        if (persist) {
+          // 编号确认不存在（删除或转移）时清掉旧缓存，否则 6 小时对账也纠正不回来。
+          delete snapshot.issues[number];
+          delete snapshot.pulls[number];
+          if (!snapshot.missing.includes(Number(number))) snapshot.missing.push(Number(number));
+        }
         continue;
       }
       const isPull = kind === "pull" || (kind === "unknown" && issueNode == null);
@@ -579,10 +634,11 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     for (const restPull of openPulls) {
       const number = Number(restPull.number);
       if (!Number.isInteger(number)) continue;
-      const response = await api.rest(restPath(repo, `/pulls/${number}`));
+      if (!isFlowPullBranch(restPull.head?.ref ?? restPull.headBranch)) continue;
+      const response = await trackedRest(restPath(repo, `/pulls/${number}`));
       const record = restPullRecord(response.body, snapshot.pulls[number]);
       record.pullEtag = response.etag ?? null;
-      const checks = await api.rest(restPath(repo, `/commits/${record.headSha}/check-runs`));
+      const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs`));
       record.checkEtag = checks.etag ?? null;
       snapshot.pulls[number] = record;
       fetchedPulls.add(number);
@@ -596,7 +652,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
       pullBatch.forEach((number, index) => {
         variables[`pullNumber${index}`] = number;
       });
-      const data = await api.graphql(query, variables);
+      const data = await trackedGraphql(query, variables);
       const repository = data?.repository ?? {};
       const page = repository.issues;
       for (const node of page?.nodes ?? []) {
@@ -611,6 +667,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
           const record = normalizePullRecord(node, snapshot.pulls[number]);
           snapshot.pulls[number] = record;
           snapshot.missing = snapshot.missing.filter((entry) => entry !== number);
+          fetchedPulls.add(number);
         }
       });
       pullBatch = [];
@@ -659,58 +716,63 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     if (marker !== null) throw cooldownError(marker);
     const file = await snapshotFile();
     await withSnapshotLock(file, { now }, async () => {
-      const stored = await loadSnapshot(file);
-      snapshot = stored ?? emptySnapshot();
-      const repo = await api.repo();
-      const needsFull = stored === null
-        || snapshot.cursor === null
-        || !Number.isFinite(snapshot.reconciledAt)
-        || snapshot.reconciledAt <= 0
-        || now() - snapshot.reconciledAt > SNAPSHOT_RECONCILE_MS;
+      try {
+        const stored = await loadSnapshot(file);
+        snapshot = stored ?? emptySnapshot();
+        const repo = await api.repo();
+        const needsFull = stored === null
+          || snapshot.cursor === null
+          || !Number.isFinite(snapshot.reconciledAt)
+          || snapshot.reconciledAt <= 0
+          || now() - snapshot.reconciledAt > SNAPSHOT_RECONCILE_MS;
 
-      // 1. 变化检测：304 且没有脏编号时，这一轮不再发 GraphQL。
-      const probeTarget = restPath(repo, "/issues?state=all&sort=updated&direction=desc&per_page=1");
-      const probe = await api.rest(probeTarget, { etag: needsFull ? null : snapshot.etag });
-      if (needsFull) {
-        await rebuild(repo, probe);
-        return;
-      }
-
-      // 2. 有变化时列出变化的编号（REST issues 端点同时包含 PR）。
-      const changed = new Map();
-      let cursor = snapshot.cursor;
-      let cursorValue = isoTimeValue(cursor);
-      if (probe.status === 200) {
-        for (const item of await listChangedSince(repo, cursor)) {
-          changed.set(item.number, item.pullRequest ? "pull" : "issue");
-          const value = isoTimeValue(item.updatedAt);
-          if (value !== null && (cursorValue === null || value > cursorValue)) {
-            cursor = item.updatedAt;
-            cursorValue = value;
-          }
-          snapshot.missing = snapshot.missing.filter((entry) => entry !== item.number);
+        // 1. 变化检测：304 且没有脏编号时，这一轮不再发 GraphQL。
+        const probeTarget = restPath(repo, "/issues?state=all&sort=updated&direction=desc&per_page=1");
+        const probe = await trackedRest(probeTarget, { etag: needsFull ? null : snapshot.etag });
+        if (needsFull) {
+          await rebuild(repo, probe);
+          return;
         }
-      }
 
-      // 3. 开着的 PR 每轮做两次条件请求；checks 变化不 touch issue，只能靠这里发现。
-      for (const record of Object.values(snapshot.pulls)) {
-        if (String(record.state ?? "").toUpperCase() !== "OPEN") continue;
-        await probePull(repo, record, changed);
-      }
+        // 2. 有变化时列出变化的编号（REST issues 端点同时包含 PR）。
+        const changed = new Map();
+        let cursor = snapshot.cursor;
+        let cursorValue = isoTimeValue(cursor);
+        if (probe.status === 200) {
+          for (const item of await listChangedSince(repo, cursor)) {
+            changed.set(item.number, item.pullRequest ? "pull" : "issue");
+            const value = isoTimeValue(item.updatedAt);
+            if (value !== null && (cursorValue === null || value > cursorValue)) {
+              cursor = item.updatedAt;
+              cursorValue = value;
+            }
+            snapshot.missing = snapshot.missing.filter((entry) => entry !== item.number);
+          }
+        }
 
-      // 4. 待重读集合 = 变了的 + 脏的；一条带 alias 的 GraphQL 取回，子 issue 变化时补 parent 拓扑。
-      for (const number of snapshot.dirty.issues) if (!changed.has(number)) changed.set(number, "issue");
-      for (const number of snapshot.dirty.pulls) if (!changed.has(number)) changed.set(number, "pull");
-      if (changed.size > 0) {
-        await seedPullEtags(repo, changed);
-        const fetched = await fetchRecords(repo, changed);
-        await fetchParents(repo, fetched, new Set(changed.keys()));
-        snapshot.dirty = { issues: [], pulls: [] };
+        // 3. 开着的 Flow PR 每轮做两次条件请求；checks 变化不 touch issue，只能靠这里发现。
+        for (const record of Object.values(snapshot.pulls)) {
+          if (String(record.state ?? "").toUpperCase() !== "OPEN") continue;
+          if (!isFlowPullBranch(record.headBranch)) continue;
+          await probePull(repo, record, changed);
+        }
+
+        // 4. 待重读集合 = 变了的 + 脏的；一条带 alias 的 GraphQL 取回，子 issue 变化时补 parent 拓扑。
+        for (const number of snapshot.dirty.issues) if (!changed.has(number)) changed.set(number, "issue");
+        for (const number of snapshot.dirty.pulls) if (!changed.has(number)) changed.set(number, "pull");
+        if (changed.size > 0) {
+          await seedPullEtags(repo, changed);
+          const fetched = await fetchRecords(repo, changed);
+          await fetchParents(repo, fetched, new Set(changed.keys()));
+          snapshot.dirty = { issues: [], pulls: [] };
+        }
+        snapshot.cursor = cursor ?? snapshot.cursor;
+        if (probe.status === 200) snapshot.etag = probe.etag ?? snapshot.etag;
+        // 304 也代表 GitHub 确认过这份数据仍然新鲜；落盘 generatedAt 供冷却展示数据年龄。
+        await save();
+      } finally {
+        await recordRoundUsage();
       }
-      snapshot.cursor = cursor ?? snapshot.cursor;
-      if (probe.status === 200) snapshot.etag = probe.etag ?? snapshot.etag;
-      // 304 也代表 GitHub 确认过这份数据仍然新鲜；落盘 generatedAt 供冷却展示数据年龄。
-      await save();
     });
   }
 
@@ -776,7 +838,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     const repo = await api.repo();
     let after = null;
     do {
-      const data = await api.graphql(CLOSED_LISTING_QUERY, { owner: repo.owner, name: repo.name, after });
+      const data = await trackedGraphql(CLOSED_LISTING_QUERY, { owner: repo.owner, name: repo.name, after });
       const page = data?.repository?.issues;
       for (const node of page?.nodes ?? []) {
         const record = await completeIssueRecord(node);
@@ -789,11 +851,17 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
     await save();
   }
 
-  async function livePullRequest(repo, branch, { persist }) {
+  async function livePullRequest(repo, branch, { persist, etag = null }) {
     const target = restPath(repo, `/pulls?head=${encodeURIComponent(`${repo.owner}:${branch}`)}&state=all`);
-    const response = await api.rest(target);
+    const response = await trackedRest(target, { etag });
+    // 304：head 列表和上次查“没有 PR”时一样，缺席结果继续有效且不花额度。
+    if (response.status === 304) return null;
     const listed = Array.isArray(response.body) ? response.body[0] ?? null : null;
-    if (listed === null) return null;
+    if (persist) snapshot.pullHeadEtags[branch] = response.etag ?? null;
+    if (listed === null) {
+      if (persist) await save();
+      return null;
+    }
     const number = Number(listed.number);
     const state = String(listed.state ?? "").toUpperCase();
     const url = listed.html_url ?? listed.url ?? null;
@@ -805,14 +873,16 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
       return { number, url, state };
     }
     if (persist) {
-      // 先喂好条件请求的 ETag 再拉 GraphQL 记录：种子 ETag 对应的状态不晚于记录本身，
-      // 之后的变化一定会在下一轮条件请求中现形。
-      const pullResponse = await api.rest(restPath(repo, `/pulls/${number}`));
-      const provisional = restPullRecord(pullResponse.body, snapshot.pulls[number]);
-      provisional.pullEtag = pullResponse.etag ?? null;
-      const checks = await api.rest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
-      provisional.checkEtag = checks.etag ?? null;
-      snapshot.pulls[number] = provisional;
+      // 先给 Flow PR 喂好条件请求的 ETag 再拉 GraphQL 记录：种子 ETag 不晚于记录本身，
+      // 之后的变化会在下一轮条件请求中现形；其他分支按需读一次，不每轮探测。
+      if (isFlowPullBranch(branch)) {
+        const pullResponse = await trackedRest(restPath(repo, `/pulls/${number}`));
+        const provisional = restPullRecord(pullResponse.body, snapshot.pulls[number]);
+        provisional.pullEtag = pullResponse.etag ?? null;
+        const checks = await trackedRest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
+        provisional.checkEtag = checks.etag ?? null;
+        snapshot.pulls[number] = provisional;
+      }
     }
     const fetched = await fetchRecords(repo, new Map([[number, "pull"]]), { persist });
     if (persist) await save();
@@ -835,6 +905,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
   return {
     api,
     ensureRound,
+    resetRound,
     flushDirty,
     markDirty,
     async snapshotGeneratedAt() {
@@ -963,7 +1034,10 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
           if (cached !== undefined) return pullShape(cached);
           if (offline) return null;
           const repo = await api.repo();
-          return livePullRequest(repo, branch, { persist: true });
+          return livePullRequest(repo, branch, {
+            persist: true,
+            etag: snapshot.pullHeadEtags[branch] ?? null,
+          });
         });
     },
   };
@@ -971,6 +1045,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false
 
 export function githubTracker({
   gh,
+  git = null,
   fetch = null,
   stateDir = flowStateDir(),
   now = Date.now,
@@ -992,7 +1067,7 @@ export function githubTracker({
     ?? (typeof gh?.fetch === "function" ? gh.fetch : null)
     ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
   if (typeof resolvedFetch !== "function") throw new TypeError("githubTracker needs a fetch implementation");
-  const reader = createSnapshotReader({ gh, fetch: resolvedFetch, stateDir, now, learn, offline });
+  const reader = createSnapshotReader({ gh, git, fetch: resolvedFetch, stateDir, now, learn, offline });
 
   const markDirtySafe = (kind, number) => reader.markDirty(kind, number).catch(() => {});
 
@@ -1016,6 +1091,10 @@ export function githubTracker({
 
     snapshotGeneratedAt() {
       return reader.snapshotGeneratedAt();
+    },
+
+    resetRound() {
+      return reader.resetRound();
     },
 
     async check() {

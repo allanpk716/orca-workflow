@@ -10,6 +10,9 @@ const USAGE_FILE = "github-usage.jsonl";
 const COOLDOWN_FILE = "github-cooldown.json";
 const COOLDOWN_MAX_DELAY_MS = 15 * 60_000;
 const USAGE_MAX_LINES = 5000;
+const USAGE_TRIM_INTERVAL = 500;
+const USAGE_LOCK_TTL_MS = 30_000;
+const MAX_INTERVAL_MS = 2_147_483_647;
 const TOKEN_PATTERN = /\b(?:gh[opsu]_|github_pat_)[A-Za-z0-9_]+\b/g;
 
 function githubError(code, message, properties = {}) {
@@ -46,6 +49,29 @@ async function writeTextFileAtomic(file, text) {
     await fs.rm(temporary, { force: true }).catch(() => {});
     throw error;
   }
+}
+
+async function claimUsageLock(lock) {
+  const token = randomUUID();
+  try {
+    await fs.mkdir(lock);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    return null;
+  }
+  try {
+    await fs.writeFile(path.join(lock, "token"), token, "utf8");
+    return token;
+  } catch (error) {
+    await fs.rm(lock, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function releaseUsageLock(lock, token) {
+  const held = await fs.readFile(path.join(lock, "token"), "utf8").catch(() => null);
+  if (held !== token) return;
+  await fs.rm(lock, { recursive: true, force: true }).catch(() => {});
 }
 
 function cooldownFile(stateDir) {
@@ -177,8 +203,10 @@ export function throttledInterval(baseMs, budget, now = Date.now) {
     const reset = Number(value?.reset);
     if (![limit, remaining, reset].every(Number.isFinite)) continue;
     if (remaining >= limit * 0.2) continue;
+    // 剩余为 0（或 reset 已过）时不能用 Infinity：setTimeout 会把它变成 1ms 空转。
     const rate = remaining / (reset - timestamp);
-    const intervalMs = Math.max(base, rate > 0 ? roundCost / rate : Number.POSITIVE_INFINITY);
+    const rawIntervalMs = rate > 0 ? roundCost / rate : Math.max(base, reset - timestamp);
+    const intervalMs = Math.max(base, Math.min(rawIntervalMs, MAX_INTERVAL_MS));
     if (selected === null || intervalMs > selected.intervalMs) {
       selected = {
         intervalMs,
@@ -303,18 +331,36 @@ function responseHeaderValue(headers, name) {
 }
 
 function rateLimitUntil({ headers, graphqlRateLimit, now }) {
+  // 二级限流带 Retry-After 时，它比主额度的 reset 更准（通常也更短）。
+  const retryAfterText = responseHeaderValue(headers, "retry-after");
+  const retryAfter = retryAfterText === null || retryAfterText === "" ? null : Number(retryAfterText);
+  if (retryAfter !== null && Number.isFinite(retryAfter) && retryAfter >= 0) return now() + retryAfter * 1000;
   const reset = epochValue(responseHeaderValue(headers, "x-ratelimit-reset") ?? graphqlRateLimit?.resetAt);
   if (reset !== null) return reset;
-  const retryAfter = Number(responseHeaderValue(headers, "retry-after"));
-  if (Number.isFinite(retryAfter) && retryAfter >= 0) return now() + retryAfter * 1000;
   return null;
 }
 
-function isRateLimitResponse({ status, headers, graphqlRateLimit }) {
-  if (status === 403 || status === 429) return true;
+function rateLimitBodyText(body) {
+  if (body === null || body === undefined) return "";
+  if (typeof body === "string") return body;
+  const messages = [];
+  if (typeof body.message === "string") messages.push(body.message);
+  for (const error of Array.isArray(body.errors) ? body.errors : []) {
+    if (typeof error?.message === "string") messages.push(error.message);
+  }
+  return messages.join("\n");
+}
+
+function isRateLimitResponse({ status, headers, graphqlRateLimit, body }) {
   const remaining = headerNumber(headers, "x-ratelimit-remaining");
   if (remaining === 0) return true;
-  return Number(graphqlRateLimit?.remaining) === 0;
+  if (status === 429) return true;
+  if (Number(graphqlRateLimit?.remaining) === 0) return true;
+  if (status !== 403) return false;
+  // 403 也可能是权限不足；只有 GitHub 明说限流（额度耗尽、Retry-After、正文）才进入冷却。
+  const retryAfter = responseHeaderValue(headers, "retry-after");
+  if (retryAfter !== null && retryAfter !== "") return true;
+  return /rate\s*limit/i.test(rateLimitBodyText(body));
 }
 
 function parseGraphqlRateLimit(body) {
@@ -335,6 +381,7 @@ async function responseJson(response, { status }) {
 
 export function createGithubApi({
   gh,
+  git = null,
   fetch,
   stateDir = flowStateDir(),
   now = Date.now,
@@ -348,6 +395,7 @@ export function createGithubApi({
   const enqueueUsageWrite = createSerializedFileWrites();
   let tokenPromise = null;
   let repoPromise = null;
+  let usageAppendCount = 0;
 
   async function getToken() {
     tokenPromise ??= (async () => {
@@ -364,21 +412,25 @@ export function createGithubApi({
 
   async function resolveRepo() {
     repoPromise ??= (async () => {
+      const ghHost = String(process.env?.GH_HOST ?? "").trim().toLowerCase();
+      if (ghHost !== "" && ghHost !== "github.com") throw unsupportedHostError(ghHost);
       let reference = null;
       try {
         reference = parseRepoReference(await gh(["repo", "set-default", "--view"]));
       } catch {
         reference = null;
       }
-      if (reference === null) {
-        let view = null;
+      let origin = null;
+      if (typeof git === "function") {
         try {
-          view = JSON.parse(await gh(["repo", "view", "--json", "nameWithOwner,url"]));
+          origin = parseRepoReference(await git(["remote", "get-url", "origin"]));
         } catch {
-          view = null;
+          origin = null;
         }
-        reference = parseRepoReference(view?.url ?? view?.nameWithOwner ?? null);
       }
+      // set-default 只输出 owner/name（默认 github.com）；origin 的 host 可以纠正这个默认值。
+      if (origin !== null && origin.host !== "github.com") throw unsupportedHostError(origin.host);
+      reference ??= origin;
       if (reference === null) {
         throw githubError("github_host_unsupported", "暂只支持 github.com（当前 host：(missing)）");
       }
@@ -420,11 +472,37 @@ export function createGithubApi({
       command: command === null || command === undefined ? null : sanitizeGitHubText(command),
     };
     await enqueueUsageWrite(async () => {
-      const text = await fs.readFile(path.join(stateDir, USAGE_FILE), "utf8").catch(() => "");
-      const lines = text.split("\n").filter((value) => value !== "");
-      lines.push(JSON.stringify(line));
-      await writeTextFileAtomic(path.join(stateDir, USAGE_FILE), `${lines.slice(-USAGE_MAX_LINES).join("\n")}\n`);
+      const file = path.join(stateDir, USAGE_FILE);
+      await fs.mkdir(stateDir, { recursive: true });
+      // appendFile 依赖 O_APPEND：多个进程同时记录不会互相覆盖；截断只在偶尔发生。
+      await fs.appendFile(file, `${JSON.stringify(line)}\n`, "utf8");
+      usageAppendCount += 1;
+      if (usageAppendCount === 1 || usageAppendCount % USAGE_TRIM_INTERVAL === 0) {
+        await trimUsageFile(file, now).catch(() => {});
+      }
     });
+  }
+
+  async function trimUsageFile(file, now) {
+    const lock = path.join(stateDir, `${USAGE_FILE}.lock`);
+    let token = await claimUsageLock(lock);
+    if (token === null) {
+      const stats = await fs.stat(lock).catch(() => null);
+      if (stats !== null && now() - stats.mtimeMs > USAGE_LOCK_TTL_MS) {
+        await fs.rm(lock, { recursive: true, force: true }).catch(() => {});
+        token = await claimUsageLock(lock);
+      }
+    }
+    // 拿不到锁说明另一个进程正在截断；它完成后本进程的追加仍会保留。
+    if (token === null) return;
+    try {
+      const text = await fs.readFile(file, "utf8").catch(() => "");
+      const lines = text.split("\n").filter((value) => value !== "");
+      if (lines.length <= USAGE_MAX_LINES) return;
+      await writeTextFileAtomic(file, `${lines.slice(-USAGE_MAX_LINES).join("\n")}\n`);
+    } finally {
+      await releaseUsageLock(lock, token);
+    }
   }
 
   async function request(url, init) {
@@ -441,19 +519,20 @@ export function createGithubApi({
     if (marker !== null) throw cooldownError(marker);
   }
 
-  async function establishResponseCooldown({ status, headers, graphqlRateLimit, now: timestamp }) {
+  async function establishResponseCooldown({ status, headers, graphqlRateLimit, now }) {
     const until = rateLimitUntil({ headers, graphqlRateLimit, now });
     if (until !== null) {
       const marker = { until, level: 0, reason: sanitizeGitHubText(`GitHub HTTP ${status} rate limit`) };
       await writeCooldownMarker(marker, stateDir);
       throw cooldownError(marker);
     }
-    throw await establishCooldown(new Error(`GitHub HTTP ${status} rate limit`), {
+    const marker = await establishCooldown(new Error(`GitHub HTTP ${status} rate limit`), {
       gh,
       stateDir,
-      now: () => timestamp,
+      now,
       skipRateLimitProbe: true,
     });
+    throw cooldownError(marker);
   }
 
   async function rest(pathOrUrl, { etag = null } = {}) {
@@ -471,13 +550,13 @@ export function createGithubApi({
     const bucket = await updateBudget(bucketFromHeaders(response.headers, "core"));
     await recordUsage({ repo, kind: "rest", requestPath: path, status, cost: null, bucket });
     if (status === 401) throw githubError("github_auth", "GitHub token 无效或已过期：运行 gh auth login");
-    if (isRateLimitResponse({ status, headers: response.headers })) {
+    const body = status === 304 ? null : await responseJson(response, { status });
+    if (isRateLimitResponse({ status, headers: response.headers, body })) {
       await establishResponseCooldown({ status, headers: response.headers, graphqlRateLimit: null, now });
     }
     if ((status < 200 || status >= 300) && status !== 304) {
       throw githubError("github_http", `GitHub 请求失败：HTTP ${status} ${path}`);
     }
-    const body = status === 304 ? null : await responseJson(response, { status });
     return { status, etag: responseHeaderValue(response.headers, "etag"), body, headers: response.headers };
   }
 
@@ -512,7 +591,7 @@ export function createGithubApi({
       bucket,
     });
     if (status === 401) throw githubError("github_auth", "GitHub token 无效或已过期：运行 gh auth login");
-    if (isRateLimitResponse({ status, headers: response.headers, graphqlRateLimit })) {
+    if (isRateLimitResponse({ status, headers: response.headers, graphqlRateLimit, body })) {
       await establishResponseCooldown({ status, headers: response.headers, graphqlRateLimit, now });
     }
     if (status < 200 || status >= 300) throw githubError("github_http", `GitHub 请求失败：HTTP ${status} graphql`);

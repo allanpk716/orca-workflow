@@ -300,6 +300,7 @@ function makeIo({
     gh,
     git: async (args) => {
       record("git", args[0], args);
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
       if (args[0] === "worktree" && args[1] === "list") {
         if (rebase) return `worktree ${WORKTREE}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`;
         return worktree !== null || created ? `worktree ${WORKTREE}\nbranch refs/heads/flow-7\n` : "";
@@ -361,6 +362,8 @@ test("resumeFlow：preflight 未带文本时读取实际 Route table", async () 
 
 test("resumeFlow 未选 Tracker 时拒绝且不产生 Tracker 副作用", async () => {
   const io = makeIo();
+  const githubOrigin = io.git;
+  io.git = async (args) => (args[0] === "remote" ? "" : githubOrigin(args));
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
   const lines = [];

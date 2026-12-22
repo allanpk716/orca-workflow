@@ -27,7 +27,7 @@ async function makeGithub({ issues = [], pulls = [], now } = {}) {
   return {
     github,
     stateDir,
-    tracker: githubTracker({ gh, fetch: github.fetch, stateDir, ...(now === undefined ? {} : { now }) }),
+    tracker: githubTracker({ gh, git: github.git, fetch: github.fetch, stateDir, ...(now === undefined ? {} : { now }) }),
   };
 }
 
@@ -139,7 +139,12 @@ test("githubTracker.getIssue：REST 403 主限流进入整机冷却", async () =
   const { github, stateDir, tracker } = await makeGithub({
     issues: [{ number: 7, title: "Flow #7", labels: ["flow:active"] }],
   });
-  github.state.force = { status: 403, headers: { "x-ratelimit-reset": String(Math.floor(until / 1000)) } };
+  github.state.force = {
+    status: 403,
+    body: { message: "API rate limit exceeded" },
+    headers: { "x-ratelimit-reset": String(Math.floor(until / 1000)) },
+    noRateHeaders: true,
+  };
 
   await assert.rejects(() => tracker.getIssue(7), (error) => {
     assert.equal(error.code, "github_cooldown");
@@ -175,7 +180,7 @@ test("githubTracker：冷却中读写直接失败，到点后读取会忽略过�
 
   now.value = until + 1;
   await fs.writeFile(markerFile, `${JSON.stringify({ until: now.value - 1, level: 2, reason: "old" })}\n`);
-  const recovered = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir, now: () => now.value });
+  const recovered = githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch, stateDir, now: () => now.value });
   assert.deepEqual(await recovered.getIssue(7), {
     number: 7,
     title: "T",
@@ -389,7 +394,7 @@ test("githubTracker.listIssues：withComments 走 GraphQL 并归一化评论", a
   const query = String(github.requests.find((request) => request.kind === "graphql")?.query ?? "");
   assert.match(query, /issues\(first:10,states:OPEN,after:\$issueAfter\)/);
   assert.match(query, /body/);
-  assert.match(query, /comments\(first:100\)\{nodes\{id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
+  assert.match(query, /comments\(first:100\)\{nodes\{databaseId id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
 });
 
 test("githubTracker.listTickets：走 API 读取并归一化行", async () => {

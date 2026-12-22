@@ -383,12 +383,6 @@ export function fakeGithub({
       if (state.defaultRepo !== null) return state.defaultRepo;
       throw new Error("no default repository has been set");
     }
-    if (args[0] === "repo" && args[1] === "view" && args[2] === "--json" && args[3] === "nameWithOwner,url") {
-      return JSON.stringify({
-        nameWithOwner: `${state.owner}/${state.name}`,
-        url: state.origin,
-      });
-    }
     if (args[0] === "label" && args[1] === "list") {
       return JSON.stringify(state.labels.map((label) => ({ name: label })));
     }
@@ -427,12 +421,14 @@ export function fakeGithub({
       const issue = state.issues.find((entry) => entry.number === number);
       if (issue === undefined) throw new Error(`issue ${number} not found`);
       state.touch(number);
-      const id = 9000 + issue.comments.length;
+      const databaseId = 9000 + issue.comments.length;
       issue.comments.push({
-        id,
+        // 真实 GitHub 的评论有两个 id：GraphQL 节点 id（IC_…）和 URL 里的 databaseId。
+        id: `IC_fake_${databaseId}`,
+        databaseId,
         body: flagValue(args, "--body") ?? "",
         createdAt: issue.updatedAt,
-        url: `${issue.url}#issuecomment-${id}`,
+        url: `${issue.url}#issuecomment-${databaseId}`,
       });
       return "";
     }
@@ -443,12 +439,13 @@ export function fakeGithub({
       const comment = flagValue(args, "--comment");
       if (comment !== null) {
         state.touch(number);
-        const id = 9000 + issue.comments.length;
+        const databaseId = 9000 + issue.comments.length;
         issue.comments.push({
-          id,
+          id: `IC_fake_${databaseId}`,
+          databaseId,
           body: comment,
           createdAt: issue.updatedAt,
-          url: `${issue.url}#issuecomment-${id}`,
+          url: `${issue.url}#issuecomment-${databaseId}`,
         });
       }
       issue.state = "CLOSED";
@@ -457,7 +454,8 @@ export function fakeGithub({
     }
     if (args[0] === "api" && args[1] === "-X" && args[2] === "PATCH") {
       const id = Number(/comments\/(\d+)$/.exec(args[3] ?? "")?.[1]);
-      const comment = state.issues.flatMap((issue) => issue.comments).find((entry) => entry.id === id);
+      const comment = state.issues.flatMap((issue) => issue.comments)
+        .find((entry) => Number(entry.databaseId ?? entry.id) === id);
       if (comment === undefined) throw new Error(`comment ${id} not found`);
       const bodyFlag = args.find((value) => value.startsWith("body="));
       comment.body = bodyFlag === undefined ? comment.body : bodyFlag.slice(5);
@@ -487,5 +485,11 @@ export function fakeGithub({
   };
 
   gh.fetch = fetch;
-  return { gh, fetch, state, requests };
+
+  const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${state.origin}\n`;
+    throw new Error(`fake git does not support: ${args.join(" ")}`);
+  };
+
+  return { gh, git, fetch, state, requests };
 }

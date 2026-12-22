@@ -76,6 +76,7 @@ function makeIo({ issue = flowIssue(), prView = {}, mergeError = null } = {}) {
     gh,
     git: async (args) => {
       record("git", args[0], args);
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
       if (args[0] === "worktree" && args[1] === "list") return "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n";
       if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
       return "";
@@ -95,6 +96,7 @@ test("merge squash-merges a no-CI PR and runs cleanup in order", async () => {
     "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
   ]);
   assert.deepEqual(io.calls.map(commandText), [
+    "git remote get-url origin",
     "gh pr merge 9 --squash",
     "git worktree list --porcelain",
     "orca worktree rm --worktree path:/worktrees/flow-7 --json",
@@ -137,7 +139,7 @@ test("merge rejects each failed preflight and never merges", async () => {
 
 test("merge always reads the PR live for the pre-merge check", async () => {
   const io = makeIo();
-  const tracker = githubTracker({ gh: io.gh });
+  const tracker = githubTracker({ gh: io.gh, git: io.git });
   await tracker.findPullRequest("flow-7");
   io.github.requests.length = 0;
 

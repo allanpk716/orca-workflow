@@ -118,6 +118,7 @@ function makeIo({
     gh,
     git: async (args) => {
       record("git", args[0], args);
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
       if (args[0] === "worktree" && args[1] === "list") {
         if (worktree === null) return "";
         return rebase
@@ -581,6 +582,7 @@ test("collectStatus counts global workers once for every queued Flow", async () 
     });
     io.git = async (args) => {
       io.calls.push({ tool: "git", command: args[0], args });
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${io.github.state.origin}\n`;
       if (args[0] === "worktree" && args[1] === "list") {
         return "worktree /repo-a/flow-7\nbranch refs/heads/flow-7\n" +
           "worktree /repo-b/flow-8\nbranch refs/heads/flow-8\n";
@@ -654,6 +656,7 @@ test("merged Flow cleanup calls the steps in order and reports success", async (
     .filter((call) => call.tool !== "gh" || ["edit", "close"].includes(call.args[1]))
     .map(commandText), [
     "git worktree list --porcelain",
+    "git remote get-url origin",
     "orca worktree rm --worktree path:/worktrees/flow-7 --json",
     "git branch --list flow-7 --format=%(refname:short)",
     "git branch -D flow-7",

@@ -30,7 +30,7 @@ let fakeRepoSequence = 0;
 
 function makeGithub(issues) {
   const github = fakeGithub({ owner: "example", name: `test${++fakeRepoSequence}`, issues });
-  return { github, tracker: githubTracker({ gh: github.gh, fetch: github.fetch }) };
+  return { github, tracker: githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch }) };
 }
 
 test("collectSnapshot：git log 出错时经自身 rejection 抛出，不产生未处理的 rejection", async () => {
@@ -91,6 +91,7 @@ test("collectSnapshot：修复 Flow 也取子 issue，识别取舍人工票", as
     throw new Error(`unexpected orca call: ${args.join(" ")}`);
   };
   const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "worktree" && args[1] === "list") return "";
     if (args[0] === "log") return "";
     throw new Error(`unexpected git call: ${args.join(" ")}`);
@@ -126,6 +127,7 @@ test("collectSnapshot：仓库没变化时第二轮不发 GraphQL", async () => 
     throw new Error(`unexpected orca call: ${args.join(" ")}`);
   };
   const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "worktree" && args[1] === "list") return "";
     if (args[0] === "log") return "";
     throw new Error(`unexpected git call: ${args.join(" ")}`);
@@ -158,6 +160,7 @@ test("collectSnapshot：变化检测失败时报错，不拿快照推进", async
     throw new Error(`unexpected orca call: ${args.join(" ")}`);
   };
   const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "worktree" && args[1] === "list") return "";
     if (args[0] === "log") return "";
     throw new Error(`unexpected git call: ${args.join(" ")}`);

@@ -58,6 +58,30 @@ test("throttledInterval uses the slowest low-quota bucket and returns null at or
   assert.equal(throttledInterval(60_000, { ...budget, lastRoundCost: 1 }, () => now).intervalMs, 60_000);
 });
 
+test("throttledInterval keeps a finite interval when quota is depleted", () => {
+  const now = 1_800_000_000_000;
+  const budget = {
+    version: 1,
+    buckets: {
+      core: { limit: 1000, remaining: 0, reset: now + 600_000, observedAt: now },
+    },
+    lastRoundCost: 15,
+  };
+
+  assert.deepEqual(throttledInterval(60_000, budget, () => now), {
+    intervalMs: 600_000,
+    bucket: "core",
+    percent: 0,
+    resetAt: now + 600_000,
+  });
+  const expired = {
+    version: 1,
+    buckets: { core: { limit: 1000, remaining: 0, reset: now - 1, observedAt: now } },
+    lastRoundCost: 15,
+  };
+  assert.equal(throttledInterval(60_000, expired, () => now).intervalMs, 60_000);
+});
+
 test("renderStatusText shows the shared throttle line and uses seconds under one minute", () => {
   const resetAt = new Date(2026, 11, 22, 14, 5).getTime();
   const now = resetAt - 15 * 60_000;
@@ -168,6 +192,70 @@ test("runWatchLoop sleeps for the throttled Watch interval", async () => {
   }), /stop test/);
 
   assert.deepEqual(sleeps, [112_500, 112_500]);
+});
+
+test("runWatchLoop sleeps until reset instead of spinning when quota is depleted", async () => {
+  const now = 1_800_000_000_000;
+  await fs.writeFile(path.join(flowStateDir(), "github-budget.json"), `${JSON.stringify({
+    version: 1,
+    buckets: {
+      core: { limit: 1000, remaining: 0, reset: now + 600_000, observedAt: now },
+    },
+    lastRoundCost: 15,
+  })}\n`);
+  const sleeps = [];
+
+  await assert.rejects(() => runWatchLoop({
+    readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+    status: async () => [],
+    sleep: async (ms) => {
+      assert.ok(Number.isFinite(ms));
+      assert.ok(ms >= 60_000);
+      sleeps.push(ms);
+      if (sleeps.length === 2) throw new Error("stop test");
+    },
+    print: () => {},
+    now: () => now,
+  }), /stop test/);
+
+  assert.deepEqual(sleeps, [600_000, 600_000]);
+});
+
+test("runWait resets the GitHub tracker round before checking human tickets", async () => {
+  const resetCalls = [];
+  const tracker = {
+    kind: "github",
+    resetRound: async () => {
+      resetCalls.push("reset");
+    },
+    listTickets: async () => [{ number: 63, state: "OPEN" }],
+  };
+
+  await runWait(42, {
+    tracker,
+    view: async () => ({
+      comments: [
+        { body: "<!-- flow:progress reported=1000 stages= -->" },
+        { body: "<!-- flow:await-human tickets=63 -->" },
+      ],
+    }),
+    readRoutes: async () => ({ routes: { reportInterval: "30m" } }),
+    wait: async (options) => {
+      assert.deepEqual(await options.checkTickets([63]), [{
+        number: 63,
+        state: "open",
+        skipped: false,
+        human: false,
+        blockedBy: [],
+      }]);
+      return { type: "timeout" };
+    },
+    print: () => {},
+    now: () => 1_000,
+    worktree: "/worktrees/flow-42",
+  });
+
+  assert.deepEqual(resetCalls, ["reset"]);
 });
 
 test("statusModel and Watch fill model.throttle from the shared budget", async () => {

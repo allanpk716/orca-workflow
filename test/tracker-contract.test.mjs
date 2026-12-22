@@ -130,6 +130,7 @@ const githubState = fakeGithub({
 const githubStateDir = await trackedMkdtemp(path.join(os.tmpdir(), "github-tracker-contract-"));
 const githubApiTracker = githubTracker({
   gh: githubState.gh,
+  git: githubState.git,
   fetch: githubState.fetch,
   stateDir: githubStateDir,
   now: () => 1_000,

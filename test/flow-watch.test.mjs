@@ -69,6 +69,7 @@ function makeStatusIo({
     gh,
     git: async (args) => {
       record("git", args[0], args);
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
       if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
       return args[0] === "worktree" ? "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n" : "";
     },
@@ -452,6 +453,8 @@ test("renderWatch never truncates link lines", () => {
 
 test("watchStatus 在未选 Tracker 时只显示最前面的 4 项编号选择", async () => {
   const io = makeStatusIo();
+  const githubOrigin = io.git;
+  io.git = async (args) => (args[0] === "remote" ? "" : githubOrigin(args));
   const lines = await watchStatus({
     ...io,
     trackerSetting: null,

@@ -28,6 +28,7 @@ test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断",
     execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe", env }).toString();
   try {
     execFileSync("git", ["init", "-q", "-b", "main", main], { stdio: "pipe", env });
+    sh(main, "remote", "add", "origin", "https://github.com/example/rebase.git");
     sh(main, "config", "user.email", "t@t");
     sh(main, "config", "user.name", "t");
     writeFileSync(join(main, "f"), "base\n");

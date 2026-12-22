@@ -81,7 +81,12 @@ export async function hasGithubRemote({ cwd, git }) {
 }
 
 export function createTracker(kind, { cwd, gh, git, fetch, offline = false, now } = {}) {
-  if (kind === "github") return githubTracker({ gh, fetch, offline, ...(now === undefined ? {} : { now }) });
+  if (kind === "github") {
+    const resolveGit = typeof git === "function" && cwd !== undefined && cwd !== null
+      ? (args, options = {}) => git(args, { cwd, ...options })
+      : git;
+    return githubTracker({ gh, git: resolveGit, fetch, offline, ...(now === undefined ? {} : { now }) });
+  }
   if (kind === "files") {
     if (typeof git !== "function") throw new TypeError("files tracker needs a git function");
     return filesTracker({

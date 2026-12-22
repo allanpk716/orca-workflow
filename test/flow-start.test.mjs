@@ -177,7 +177,7 @@ test("GitHub 写成功后快照标脏失败不把写当失败", async () => {
     body: "正文",
     comments: [],
   };
-  const { gh: githubGh, ghCalls } = makeGithub({ issues: [existingIssue] });
+  const { gh: githubGh, github, ghCalls } = makeGithub({ issues: [existingIssue] });
   const cacheDirectory = path.join(testState, "orca-workflow", "status-cache");
   const gh = async (args, options = {}) => {
     if (args[0] === "issue" && args[1] === "edit") chmodSync(cacheDirectory, 0o500);
@@ -185,6 +185,7 @@ test("GitHub 写成功后快照标脏失败不把写当失败", async () => {
   };
   gh.fetch = githubGh.fetch;
   const git = async (args) => {
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "worktree" && args[1] === "list")
       return "worktree /worktrees/flow-12\nbranch refs/heads/flow-12\n";
     return "";

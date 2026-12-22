@@ -453,6 +453,7 @@ test("GitHub tracker snapshots use the same local worker limit decision", async 
     });
     const tracker = githubTracker({
       gh: github.gh,
+      git: github.git,
       fetch: github.fetch,
       stateDir: path.join(testState, `repo-${++fakeRepoSequence}`),
     });
@@ -527,7 +528,7 @@ test("GitHub tracker exec dispatch rechecks the worker limit and queues", async 
       url: "https://example.invalid/repo/issues/1",
     }],
   });
-  const tracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
+  const tracker = githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch, stateDir: flowStateDir() });
   try {
     const result = await execDispatch(1, dispatchAction(), { tracker });
 
@@ -770,7 +771,7 @@ test("a retry Gate resolves first, records the intent, and queues without losing
       url: "https://example.invalid/repo/issues/1",
     }],
   });
-  const baseTracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
+  const baseTracker = githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch, stateDir: flowStateDir() });
   const options = {
     collect: async () => gateSnapshot,
     tracker: {
@@ -909,7 +910,7 @@ test("未设 Worker 上限时选 retry 不新增重试意图评论，行为与�
       url: "https://example.invalid/repo/issues/1",
     }],
   });
-  const baseTracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
+  const baseTracker = githubTracker({ gh: github.gh, git: github.git, fetch: github.fetch, stateDir: flowStateDir() });
   const options = {
     collect: async () => gateSnapshot,
     tracker: {
@@ -1488,6 +1489,7 @@ test("GitHub tracker wait polls only local Orca while globally queued", async ()
   });
   const tracker = githubTracker({
     gh: github.gh,
+    git: github.git,
     fetch: github.fetch,
     stateDir: path.join(testState, `repo-${++fakeRepoSequence}`),
   });

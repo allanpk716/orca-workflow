@@ -217,7 +217,7 @@ test("tracker 子命令写全局或本仓库配置并显示来源", async () => 
 });
 
 test("tracker set 拒绝切换还有开着的 Flow 的 GitHub Tracker 且不写配置", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env, git } = isolatedGit(root);
   const openFlow = {
     number: 7,
@@ -245,7 +245,7 @@ test("tracker set 拒绝切换还有开着的 Flow 的 GitHub Tracker 且不写�
 });
 
 test("tracker set 切换护栏按 Flow label 查询 GitHub 开着的 Flow", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env, git } = isolatedGit(root);
   const featureFlow = {
     number: 4,
@@ -295,7 +295,7 @@ test("tracker set 切换护栏按 Flow label 查询 GitHub 开着的 Flow", asyn
 });
 
 test("tracker set 有开着的 Flow 时经 CLI 非零退出", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env } = isolatedGit(root);
   const bin = path.join(root, "bin");
   try {
@@ -331,7 +331,7 @@ test("tracker set 有开着的 Flow 时经 CLI 非零退出", async () => {
 });
 
 test("tracker set 没有开着的 Flow 时放行", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env, git } = isolatedGit(root);
   try {
     await runGit(root, ["config", "flow.tracker", "github"], env);
@@ -348,7 +348,7 @@ test("tracker set 没有开着的 Flow 时放行", async () => {
 });
 
 test("tracker set 查不了旧 Tracker 时拒绝", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env, git } = isolatedGit(root);
   try {
     await runGit(root, ["config", "flow.tracker", "github"], env);
@@ -361,6 +361,69 @@ test("tracker set 查不了旧 Tracker 时拒绝", async () => {
       },
     );
     assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在没有 GitHub 远端的仓库跳过 GitHub 检查", async () => {
+  for (const origin of [null, "https://gitlab.example/example/repo.git"]) {
+    const root = await repository(origin);
+    const { env, git } = isolatedGit(root);
+    const globalConfig = path.join(root, "empty-git-config");
+    try {
+      await fs.writeFile(globalConfig, "", "utf8");
+      await runGit(root, ["config", "--global", "flow.tracker", "github"], env);
+      const gh = fakeGh({ error: new Error("must not query") });
+      const lines = await captureTrackerOutput(
+        ["set", "files"],
+        { cwd: root, git, gh: gh.gh },
+      );
+      assert.deepEqual(lines, ["Tracker：文件 Tracker（本仓库）"]);
+      assert.deepEqual(gh.calls, []);
+      assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "files\n");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("tracker set --global 在没有 GitHub 远端的仓库跳过当前仓库检查", async () => {
+  const root = await repository();
+  const { env, git } = isolatedGit(root);
+  const globalConfig = path.join(root, "empty-git-config");
+  try {
+    await fs.writeFile(globalConfig, "", "utf8");
+    await runGit(root, ["config", "--global", "flow.tracker", "github"], env);
+    const gh = fakeGh({ error: new Error("must not query") });
+    const lines = await captureTrackerOutput(
+      ["set", "files", "--global"],
+      { cwd: root, git, gh: gh.gh },
+    );
+    assert.deepEqual(lines, [
+      "Tracker：文件 Tracker（全局）",
+      "提醒：其他依赖全局默认、还有开着的 Flow 的仓库，先在那些仓库里单独设定 Tracker",
+    ]);
+    assert.deepEqual(gh.calls, []);
+    assert.equal(await fs.readFile(globalConfig, "utf8"), "[flow]\n\ttracker = files\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在指向 github.com 的 ssh 远端仓库仍检查", async () => {
+  const root = await repository("git@github.com:example/repo.git");
+  const { env, git } = isolatedGit(root);
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    const gh = fakeGh({ error: new Error("gh is down") });
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh }),
+      {
+        message:
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（gh is down），恢复访问后再切换",
+      },
+    );
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -408,7 +471,7 @@ test("tracker set 重设同种 Tracker 时不检查旧 Tracker", async () => {
 });
 
 test("tracker set --global 只在当前仓库使用全局设置时检查", async () => {
-  const root = await repository();
+  const root = await repository("https://github.com/example/repo.git");
   const { env, git } = isolatedGit(root);
   const globalConfig = path.join(root, "empty-git-config");
   try {

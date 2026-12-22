@@ -2085,11 +2085,33 @@ async function insideGitRepository({ cwd, git }) {
   }
 }
 
+function gitRemoteHost(remoteUrl) {
+  const text = String(remoteUrl ?? "").trim();
+  const matched =
+    /^git@([^:/?#]+)(?::|\/)/.exec(text) ??
+    /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(text);
+  return (matched?.[1] ?? "")
+    .replace(/^[^@/]+@/, "")
+    .replace(/:\d+$/, "")
+    .toLowerCase();
+}
+
+async function hasGitHubRemote({ cwd, git }) {
+  const remotes = await git(["remote", "-v"], { cwd });
+  return remotes
+    .split("\n")
+    .some((line) => gitRemoteHost(line.split(/\s+/)[1]) === "github.com");
+}
+
 async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
   if (setting === null || setting.kind === kind) return false;
-  if (global) return setting.scope === "global" && insideGitRepository({ cwd, git });
-  if (setting.scope === "local") return true;
-  return insideGitRepository({ cwd, git });
+  if (global) {
+    if (setting.scope !== "global" || !(await insideGitRepository({ cwd, git }))) return false;
+  } else if (setting.scope !== "local" && !(await insideGitRepository({ cwd, git }))) {
+    return false;
+  }
+  if (setting.kind === "github" && !(await hasGitHubRemote({ cwd, git }))) return false;
+  return true;
 }
 
 async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh }) {

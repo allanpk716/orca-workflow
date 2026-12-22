@@ -3,34 +3,53 @@
 
 import path from "node:path";
 import { githubTracker } from "./tracker-github.mjs";
-import { localTracker } from "./tracker-local.mjs";
+import { filesTracker } from "./tracker-files.mjs";
 
-export const TRACKER_KINDS = ["github", "local"];
+export const TRACKER_KINDS = ["github", "files"];
+export const TRACKER_ALIASES = { local: "files" };
+
+export function normalizeTrackerKind(value) {
+  const kind = String(value ?? "").trim();
+  if (TRACKER_KINDS.includes(kind)) return kind;
+  return TRACKER_ALIASES[kind] ?? null;
+}
+
+export function trackerDisplayName(kind) {
+  if (kind === "github") return "GitHub";
+  if (kind === "files") return "文件 Tracker";
+  return String(kind ?? "(missing)");
+}
 
 export async function readTrackerSetting({ cwd, git }) {
   const text = await git(["config", "--show-scope", "--get", "flow.tracker"], { cwd }).catch(() => "");
   const [scope, kind] = String(text).trim().split(/\s+/);
-  if (!TRACKER_KINDS.includes(kind) || !["local", "global"].includes(scope)) return null;
-  return { kind, scope };
+  const normalized = normalizeTrackerKind(kind);
+  if (normalized === null || !["local", "global"].includes(scope)) return null;
+  return { kind: normalized, scope };
 }
 
 export function trackerSettingLabel(setting) {
   if (setting === null || setting === undefined) return "当前 Tracker：未设置";
-  return `当前 Tracker：${setting.kind}（${setting.scope === "local" ? "本仓库" : "全局"}）`;
+  return `当前 Tracker：${trackerDisplayName(setting.kind)}（${setting.scope === "local" ? "本仓库" : "全局"}）`;
 }
 
 export function trackerMenu(setting, { recommendGithub = false } = {}) {
   const options = [
-    { number: 1, text: "本仓库用本地模式", command: "/flow tracker local", recommendsLocal: true },
-    { number: 2, text: "本仓库用 GitHub", command: "/flow tracker github", recommendsLocal: false },
-    { number: 3, text: "所有仓库默认用本地模式", command: "/flow tracker local --global", recommendsLocal: true },
-    { number: 4, text: "所有仓库默认用 GitHub", command: "/flow tracker github --global", recommendsLocal: false },
+    { number: 1, text: "本仓库用文件 Tracker（不用 GitHub）", command: "/flow tracker files", recommendsFiles: true },
+    { number: 2, text: "本仓库用 GitHub", command: "/flow tracker github", recommendsFiles: false },
+    {
+      number: 3,
+      text: "所有仓库默认用文件 Tracker（不用 GitHub）",
+      command: "/flow tracker files --global",
+      recommendsFiles: true,
+    },
+    { number: 4, text: "所有仓库默认用 GitHub", command: "/flow tracker github --global", recommendsFiles: false },
   ];
   return {
     title: trackerSettingLabel(setting),
-    items: options.map(({ recommendsLocal, ...item }) => ({
+    items: options.map(({ recommendsFiles, ...item }) => ({
       ...item,
-      recommended: recommendGithub ? recommendsLocal === false : recommendsLocal === true,
+      recommended: recommendGithub ? recommendsFiles === false : recommendsFiles === true,
     })),
   };
 }
@@ -49,9 +68,9 @@ export async function hasGithubRemote({ cwd, git }) {
 
 export function createTracker(kind, { cwd, gh, git } = {}) {
   if (kind === "github") return githubTracker({ gh });
-  if (kind === "local") {
-    if (typeof git !== "function") throw new TypeError("local tracker needs a git function");
-    return localTracker({
+  if (kind === "files") {
+    if (typeof git !== "function") throw new TypeError("files tracker needs a git function");
+    return filesTracker({
       root: async () => {
         const output = await git(["rev-parse", "--git-common-dir"], { cwd });
         const commonDir = path.resolve(cwd ?? process.cwd(), String(output).trim());

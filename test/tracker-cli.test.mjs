@@ -158,7 +158,7 @@ test("issue comment/edit/close：写操作走 Tracker 并映射 not-planned", as
   ]);
 });
 
-test("pr create：GitHub 沿用 gh 命令，本地模式报错", async () => {
+test("pr create：GitHub 沿用 gh 命令，文件模式报错", async () => {
   const { calls, gh } = ghRecording(["https://github.com/o/r/pull/9\n"]);
   const lines = await runPrCommand(
     ["create", "--base", "main", "--head", "flow-7", "--title", "标题", "--body-file", "-"],
@@ -170,10 +170,10 @@ test("pr create：GitHub 沿用 gh 命令，本地模式报错", async () => {
   }]);
   assert.deepEqual(lines, ["#9 https://github.com/o/r/pull/9"]);
 
-  const local = { kind: "local", supportsPullRequests: false };
+  const files = { kind: "files", supportsPullRequests: false };
   await assert.rejects(
-    () => runPrCommand(["create", "--base", "main", "--head", "flow-7", "--title", "标题", "--body-file", "-"], { tracker: local }),
-    /^Error: 本地模式没有 PR$/,
+    () => runPrCommand(["create", "--base", "main", "--head", "flow-7", "--title", "标题", "--body-file", "-"], { tracker: files }),
+    /^Error: 文件模式没有 PR$/,
   );
 });
 

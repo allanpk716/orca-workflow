@@ -153,10 +153,10 @@ test("judgeCredentialHelper mirrors preflight for https origins only", () => {
 
 test("judgeTracker reports the selected kind and source, and fails when unset", () => {
   assert.deepEqual(judgeTracker({ kind: "github", scope: "global" }), {
-    id: "tracker", status: "ok", summary: "Tracker：github（全局）",
+    id: "tracker", status: "ok", summary: "Tracker：GitHub（全局）",
   });
-  assert.deepEqual(judgeTracker({ kind: "local", scope: "local" }), {
-    id: "tracker", status: "ok", summary: "Tracker：local（本仓库）",
+  assert.deepEqual(judgeTracker({ kind: "files", scope: "local" }), {
+    id: "tracker", status: "ok", summary: "Tracker：文件 Tracker（本仓库）",
   });
   assert.deepEqual(judgeTracker(null), {
     id: "tracker", status: "fail", summary: "Tracker：未设置", fix: "运行 /flow tracker",
@@ -178,11 +178,13 @@ test("doctor CLI reads the repository Tracker setting and fails when unset", asy
       id: "tracker", status: "fail", summary: "Tracker：未设置", fix: "运行 /flow tracker",
     });
 
-    await runGit(["config", "flow.tracker", "local"]);
-    const selected = JSON.parse((await runDoctor(fixture.env, repository)).stdout);
-    assert.deepEqual(selected.results.find((result) => result.id === "tracker"), {
-      id: "tracker", status: "ok", summary: "Tracker：local（本仓库）",
-    });
+    for (const kind of ["local", "files"]) {
+      await runGit(["config", "flow.tracker", kind]);
+      const selected = JSON.parse((await runDoctor(fixture.env, repository)).stdout);
+      assert.deepEqual(selected.results.find((result) => result.id === "tracker"), {
+        id: "tracker", status: "ok", summary: "Tracker：文件 Tracker（本仓库）",
+      });
+    }
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }

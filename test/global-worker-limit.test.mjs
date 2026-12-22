@@ -8,7 +8,7 @@ import { realpathSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { localTracker } from "../skills/flow/tracker-local.mjs";
+import { filesTracker } from "../skills/flow/tracker-files.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import {
   acquireDispatchLock,
@@ -77,7 +77,7 @@ async function queuedFlowRepository() {
   await git(["commit", "--message", "initial"], root);
 
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
     title: "全局排队",
     body: "<!-- flow:base-branch=main -->",
@@ -367,7 +367,7 @@ test("decideNext turns a full worker pool into the shared global wait action", (
   );
 });
 
-test("flowctl next queues in Local mode without gh and writes the worktree marker", async () => {
+test("flowctl next queues in file mode without gh and writes the worktree marker", async () => {
   const { root, worktree, env } = await queuedFlowRepository();
   const previousState = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
@@ -907,7 +907,7 @@ test("未设 Worker 上限时选 retry 不新增重试意图评论，行为与�
 test("retry Gate 排队期间不重复询问，名额空出后从 next 自动派出", async () => {
   const { root, worktree, state, orcaLog, env, tasksFile, gatesFile } = await queuedFlowRepository();
   const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.addComment(1, "<!-- flow:progress reported=0 stages= -->");
   await fs.writeFile(tasksFile, `${JSON.stringify({
     ok: true,
@@ -1153,7 +1153,7 @@ test("释放派发锁时先就地核对令牌，不碰被接管的锁", async ()
 test("two Flows share one Worker slot and resume after a polling cycle", async () => {
   const { root, worktree: firstWorktree, state, orcaLog, env } = await queuedFlowRepository();
   const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const secondFlow = await tracker.createIssue({
     title: "全局排队 2",
     body: "<!-- flow:base-branch=main -->",

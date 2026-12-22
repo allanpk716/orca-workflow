@@ -18,9 +18,10 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs tracker --json` first.
   - Show the title and the four numbered items exactly; ask the user to reply
     with a number. Execute the command shown on that exact line, translated to
-    `tracker set <github|local> [--global]`.
-  - `/flow tracker <github|local> [--global]` is a direct form; run the
-    corresponding `tracker set` command immediately.
+    `tracker set <github|files> [--global]`.
+  - `/flow tracker <github|files> [--global]` is a direct form; run the
+    corresponding `tracker set` command immediately. `/flow tracker local` is
+    an alias and runs `tracker set files`.
   - If this menu appeared because `/flow <description>`, `/flow #<issue>`,
     `/flow fix`, or `/flow resume <ID>` was refused, rerun that original
     command once after setting the Tracker.

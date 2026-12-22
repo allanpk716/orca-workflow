@@ -34,7 +34,7 @@
 
 用 `/flow routes set max_workers <N>` 限制本机同时运行的 supervised Worker 数，`N`
 必须是正整数；不写 `max_workers` 这一行时默认不限。要取消限制，编辑 Route table，
-删掉这一行。上限跨 Flow、跨仓库共用，Local tracker 下同样生效。
+删掉这一行。上限跨 Flow、跨仓库共用，文件 Tracker 下同样生效。
 
 已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
 也可能来自请求速率或 token 速率限制，并发上限只能削峰。

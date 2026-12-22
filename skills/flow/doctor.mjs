@@ -11,7 +11,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MATTPCCOCK_SKILLS, parseRoutes } from "./flowctl.mjs";
-import { TRACKER_KINDS, readTrackerSetting } from "./tracker.mjs";
+import { TRACKER_KINDS, readTrackerSetting, trackerDisplayName } from "./tracker.mjs";
 
 const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SKILL_DIR, "../..");
@@ -138,7 +138,7 @@ export function judgeTracker(setting) {
       `Tracker 配置无效：${setting.kind ?? "(missing)"}（${setting.scope ?? "(missing)"}）`,
       "运行 /flow tracker",
     );
-  return ok("tracker", `Tracker：${setting.kind}（${setting.scope === "local" ? "本仓库" : "全局"}）`);
+  return ok("tracker", `Tracker：${trackerDisplayName(setting.kind)}（${setting.scope === "local" ? "本仓库" : "全局"}）`);
 }
 
 // upstream 是 UPSTREAM 文件解析出的 { sha, version }；source 为 null 表示两条来源路线都没找到。

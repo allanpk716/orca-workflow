@@ -11,7 +11,9 @@ import {
   TRACKER_KINDS,
   createTracker as createBaseTracker,
   hasGithubRemote,
+  normalizeTrackerKind,
   readTrackerSetting,
+  trackerDisplayName,
   trackerMenu,
   trackerMenuLines,
 } from "./tracker.mjs";
@@ -605,7 +607,7 @@ export function resumePlan({
   }
   const remove = flow.status === "stopped" ? ["flow:stopped"] : flow.status === "ready" ? ["flow:ready"] : [];
   const add = ["flow:active"];
-  // stage:pr 上再次冲突时不能再删 stage:pr：Local tracker 先合并 add 再按 remove 过滤，会把它删掉。
+  // stage:pr 上再次冲突时不能再删 stage:pr：文件 Tracker 先合并 add 再按 remove 过滤，会把它删掉。
   if (!supportsPullRequests && flow.status === "ready" && flow.stage !== null && flow.stage !== "pr") {
     add.push("stage:pr");
     remove.push(`stage:${flow.stage}`);
@@ -2071,7 +2073,7 @@ const ISSUE_EDIT_USAGE = "usage: issue edit <N> --body-file <path|->";
 const ISSUE_CLOSE_USAGE = "usage: issue close <N> [--reason completed|not-planned] [--comment <text>]";
 const ISSUE_TICKETS_USAGE = "usage: issue tickets <N>";
 const PR_USAGE = "usage: pr create --base <B> --head <H> --title <T> --body-file <path|->";
-const TRACKER_USAGE = "usage: tracker [--json] | tracker set <github|local> [--global]";
+const TRACKER_USAGE = "usage: tracker [--json] | tracker set <github|files> [--global]";
 const ISSUE_COMMANDS = new Set(["new", "show", "list", "comment", "edit", "close", "tickets"]);
 const ISSUE_STATES = new Set(["open", "closed", "all"]);
 const CLOSE_REASONS = new Set(["completed", "not-planned"]);
@@ -2283,7 +2285,7 @@ export async function runPrCommand(
   { gh = callGh, tracker = trackerFor(gh), readBodyFile: readBody = readBodyFile } = {},
 ) {
   const parsed = parsePrCommand(args);
-  if (!tracker.supportsPullRequests) throw new Error("本地模式没有 PR");
+  if (!tracker.supportsPullRequests) throw new Error("文件模式没有 PR");
   const pullRequest = await tracker.createPullRequest({
     base: parsed.base,
     head: parsed.head,
@@ -2305,16 +2307,17 @@ export async function runTrackerCommand(args = [], { git = callGit, cwd = proces
     return;
   }
   const options = args.slice(2);
+  const kind = normalizeTrackerKind(args[1]);
   if (
     args[0] !== "set" ||
-    !TRACKER_KINDS.includes(args[1]) ||
+    kind === null ||
     options.length > 1 ||
     options.some((arg) => arg !== "--global")
   )
     throw new Error(TRACKER_USAGE);
   const global = options[0] === "--global";
-  await git(["config", ...(global ? ["--global"] : []), "flow.tracker", args[1]], { cwd });
-  console.log(`Tracker：${args[1]}（${global ? "全局" : "本仓库"}）`);
+  await git(["config", ...(global ? ["--global"] : []), "flow.tracker", kind], { cwd });
+  console.log(`Tracker：${trackerDisplayName(kind)}（${global ? "全局" : "本仓库"}）`);
 }
 
 export const gitEnvironment = () => {
@@ -4262,7 +4265,7 @@ async function execDispatch(flowId, action) {
         fetchStep: mode.origin ? `git fetch origin ${baseBranch}` : "没有 origin，跳过 fetch",
         pushStep: tracker.supportsPullRequests
           ? `git push --force-with-lease origin flow-${flowId}`
-          : "不要 push：本地模式从不 push",
+          : "不要 push：文件模式从不 push",
       }),
     );
     const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
@@ -4973,8 +4976,8 @@ async function installSymlink(source, target) {
   await fs.symlink(source, target);
 }
 
-const INSTALL_TRACKER_PROMPT = "选择默认 Tracker：1. GitHub  2. 本地模式  3. 先跳过";
-const INSTALL_TRACKER_REMINDER = "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或本地模式";
+const INSTALL_TRACKER_PROMPT = "选择默认 Tracker：1. GitHub  2. 文件 Tracker（不用 GitHub）  3. 先跳过";
+const INSTALL_TRACKER_REMINDER = "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或文件 Tracker";
 
 async function configureInstallTracker({ stdin = process.stdin, stdout = process.stdout, git = callGit } = {}) {
   if (stdin.isTTY !== true) {
@@ -4988,9 +4991,9 @@ async function configureInstallTracker({ stdin = process.stdin, stdout = process
     break;
   }
   if (choice === "1" || choice === "2") {
-    const kind = choice === "1" ? "github" : "local";
+    const kind = choice === "1" ? "github" : "files";
     await git(["config", "--global", "flow.tracker", kind]);
-    stdout.write(`Tracker：${kind}（全局）\n`);
+    stdout.write(`Tracker：${trackerDisplayName(kind)}（全局）\n`);
     return;
   }
   stdout.write(`${INSTALL_TRACKER_REMINDER}\n`);
@@ -5163,7 +5166,7 @@ async function launchCoordinator(flowId, issueUrl, worktree, routes) {
 }
 
 const START_USAGE = 'usage: start fix|feature "<description>" | start adopt <N> [--kind feature|fix]';
-const TRACKER_REFUSAL = "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：";
+const TRACKER_REFUSAL = "本仓库还没选 Tracker（GitHub 还是文件 Tracker），请先选：";
 
 async function refuseMissingTracker({ git = callGit } = {}) {
   const menu = trackerMenu(null, { recommendGithub: await hasGithubRemote({ cwd: process.cwd(), git }) });

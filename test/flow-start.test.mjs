@@ -57,11 +57,11 @@ test("start feature/fix/adopt 未选 Tracker 时拒绝且不产生 Tracker 副�
     const { calls, lines, exitCode } = await captureStartRefusal(kind, args);
     assert.equal(exitCode, 1);
     assert.deepEqual(lines, [
-      "本仓库还没选 Tracker（GitHub 还是本地模式），请先选：",
+      "本仓库还没选 Tracker（GitHub 还是文件 Tracker），请先选：",
       "当前 Tracker：未设置",
-      "1. 本仓库用本地模式 → /flow tracker local",
+      "1. 本仓库用文件 Tracker（不用 GitHub） → /flow tracker files",
       "2. 本仓库用 GitHub（推荐） → /flow tracker github",
-      "3. 所有仓库默认用本地模式 → /flow tracker local --global",
+      "3. 所有仓库默认用文件 Tracker（不用 GitHub） → /flow tracker files --global",
       "4. 所有仓库默认用 GitHub（推荐） → /flow tracker github --global",
     ]);
     assert.deepEqual(calls, [{ tool: "git", args: ["remote", "get-url", "origin"] }]);

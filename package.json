@@ -5,6 +5,6 @@
     "contract": "node --test 'contract/*.test.mjs'",
     "try": "node e2e/try.mjs",
     "smoke": "node --test --test-concurrency=1 e2e/smoke.test.mjs",
-    "local-smoke": "node --test --test-concurrency=1 e2e/local-mode.test.mjs"
+    "file-smoke": "node --test --test-concurrency=1 e2e/file-mode.test.mjs"
   }
 }

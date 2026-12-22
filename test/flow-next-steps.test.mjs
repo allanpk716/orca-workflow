@@ -96,9 +96,9 @@ test("status 在未选 Tracker 时把 4 项编号菜单排在最前且跳过 Tra
   const lines = await collectStatus({ ...io, trackerSetting: null });
   assert.deepEqual(lines, [
     "需要你处理：",
-    "1. 本仓库用本地模式（推荐） → /flow tracker local",
+    "1. 本仓库用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files",
     "2. 本仓库用 GitHub → /flow tracker github",
-    "3. 所有仓库默认用本地模式（推荐） → /flow tracker local --global",
+    "3. 所有仓库默认用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files --global",
     "4. 所有仓库默认用 GitHub → /flow tracker github --global",
   ]);
   assert.equal(io.calls.some(({ tool }) => tool === "gh" || tool === "orca"), false);

@@ -6,7 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { hasGithubRemote, readTrackerSetting, trackerMenu } from "../skills/flow/tracker.mjs";
+import {
+  hasGithubRemote,
+  normalizeTrackerKind,
+  readTrackerSetting,
+  trackerMenu,
+} from "../skills/flow/tracker.mjs";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
 
@@ -35,18 +40,42 @@ function run(args, env, cwd) {
 async function repository(origin = null) {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-tracker-cli-"));
   await fs.mkdir(path.join(root, "bin"), { recursive: true });
-  const runGit = (args) => new Promise((resolve) => {
-    const child = spawn("git", args, { cwd: root });
-    child.on("close", (code) => resolve(code));
-  });
-  await runGit(["init", "--initial-branch=main"]);
-  if (origin !== null) await runGit(["remote", "add", "origin", origin]);
+  await runGit(root, ["init", "--initial-branch=main"]);
+  if (origin !== null) await runGit(root, ["remote", "add", "origin", origin]);
   return root;
 }
 
-test("readTrackerSetting 解析来源并拒绝未知值", async () => {
+function runGit(cwd, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, { cwd });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(stderr))));
+  });
+}
+
+test("tracker 显示和 JSON 对 local 与 files 配置都归一成 files", async () => {
+  const root = await repository();
+  const env = { GIT_CONFIG_GLOBAL: path.join(root, "empty-git-config"), GIT_CONFIG_NOSYSTEM: "1" };
+  try {
+    for (const kind of ["local", "files"]) {
+      await runGit(root, ["config", "flow.tracker", kind]);
+      const human = await run(["tracker"], env, root);
+      assert.equal(human.code, 0);
+      assert.equal(human.stdout.split("\n")[0], "当前 Tracker：文件 Tracker（本仓库）");
+      const json = JSON.parse((await run(["tracker", "--json"], env, root)).stdout);
+      assert.deepEqual(json.setting, { kind: "files", scope: "local" });
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("readTrackerSetting 解析来源、归一别名并拒绝未知值", async () => {
   const local = gitRecorder("local local\n");
-  assert.deepEqual(await readTrackerSetting({ cwd: "/repo", git: local.git }), { kind: "local", scope: "local" });
+  assert.deepEqual(await readTrackerSetting({ cwd: "/repo", git: local.git }), { kind: "files", scope: "local" });
   assert.deepEqual(local.calls, [{ args: ["config", "--show-scope", "--get", "flow.tracker"], options: { cwd: "/repo" } }]);
 
   const global = gitRecorder("global github\n");
@@ -57,13 +86,27 @@ test("readTrackerSetting 解析来源并拒绝未知值", async () => {
   }
 });
 
+test("normalizeTrackerKind 只认 github、files 和 local 别名", () => {
+  assert.equal(normalizeTrackerKind("github"), "github");
+  assert.equal(normalizeTrackerKind("files"), "files");
+  assert.equal(normalizeTrackerKind("local"), "files");
+  assert.equal(normalizeTrackerKind("gitlab"), null);
+  assert.equal(normalizeTrackerKind(""), null);
+  assert.equal(normalizeTrackerKind(null), null);
+});
+
 test("trackerMenu 按远程推荐并保留共享文案", () => {
   assert.deepEqual(trackerMenu({ kind: "github", scope: "global" }, { recommendGithub: true }), {
-    title: "当前 Tracker：github（全局）",
+    title: "当前 Tracker：GitHub（全局）",
     items: [
-      { number: 1, text: "本仓库用本地模式", command: "/flow tracker local", recommended: false },
+      { number: 1, text: "本仓库用文件 Tracker（不用 GitHub）", command: "/flow tracker files", recommended: false },
       { number: 2, text: "本仓库用 GitHub", command: "/flow tracker github", recommended: true },
-      { number: 3, text: "所有仓库默认用本地模式", command: "/flow tracker local --global", recommended: false },
+      {
+        number: 3,
+        text: "所有仓库默认用文件 Tracker（不用 GitHub）",
+        command: "/flow tracker files --global",
+        recommended: false,
+      },
       { number: 4, text: "所有仓库默认用 GitHub", command: "/flow tracker github --global", recommended: true },
     ],
   });
@@ -72,7 +115,7 @@ test("trackerMenu 按远程推荐并保留共享文案", () => {
   assert.equal(local.title, "当前 Tracker：未设置");
   assert.deepEqual(local.items.map((item) => item.recommended), [true, false, true, false]);
   assert.deepEqual(local.items.map((item) => item.command), [
-    "/flow tracker local", "/flow tracker github", "/flow tracker local --global", "/flow tracker github --global",
+    "/flow tracker files", "/flow tracker github", "/flow tracker files --global", "/flow tracker github --global",
   ]);
 });
 
@@ -98,9 +141,9 @@ test("tracker 子命令写全局或本仓库配置并显示来源", async () => 
     assert.equal(human.code, 0);
     assert.deepEqual(human.stdout.split("\n").filter(Boolean), [
       "当前 Tracker：未设置",
-      "1. 本仓库用本地模式 → /flow tracker local",
+      "1. 本仓库用文件 Tracker（不用 GitHub） → /flow tracker files",
       "2. 本仓库用 GitHub（推荐） → /flow tracker github",
-      "3. 所有仓库默认用本地模式 → /flow tracker local --global",
+      "3. 所有仓库默认用文件 Tracker（不用 GitHub） → /flow tracker files --global",
       "4. 所有仓库默认用 GitHub（推荐） → /flow tracker github --global",
     ]);
 
@@ -113,13 +156,29 @@ test("tracker 子命令写全局或本仓库配置并显示来源", async () => 
 
     const setGlobal = await run(["tracker", "set", "github", "--global"], env, root);
     assert.equal(setGlobal.code, 0);
-    assert.equal(setGlobal.stdout, "Tracker：github（全局）\n");
+    assert.equal(setGlobal.stdout, "Tracker：GitHub（全局）\n");
     assert.equal(await fs.readFile(globalConfig, "utf8"), "[flow]\n\ttracker = github\n");
 
-    await run(["tracker", "set", "local"], env, root);
+    const setGlobalAlias = await run(["tracker", "set", "local", "--global"], env, root);
+    assert.equal(setGlobalAlias.code, 0);
+    assert.equal(setGlobalAlias.stdout, "Tracker：文件 Tracker（全局）\n");
+    assert.equal(await fs.readFile(globalConfig, "utf8"), "[flow]\n\ttracker = files\n");
+
+    const setAlias = await run(["tracker", "set", "local"], env, root);
+    assert.equal(setAlias.code, 0);
+    assert.equal(setAlias.stdout, "Tracker：文件 Tracker（本仓库）\n");
+    assert.match(await fs.readFile(path.join(root, ".git", "config"), "utf8"), /tracker = files/);
     const changed = await run(["tracker", "--json"], env, root);
-    assert.deepEqual(JSON.parse(changed.stdout).setting, { kind: "local", scope: "local" });
-    assert.match(changed.stdout, /"title":\s*"当前 Tracker：local（本仓库）"/);
+    assert.deepEqual(JSON.parse(changed.stdout).setting, { kind: "files", scope: "local" });
+    assert.match(changed.stdout, /"title":\s*"当前 Tracker：文件 Tracker（本仓库）"/);
+
+    const setCanonical = await run(["tracker", "set", "files"], env, root);
+    assert.equal(setCanonical.code, 0);
+    assert.equal(setCanonical.stdout, "Tracker：文件 Tracker（本仓库）\n");
+
+    const unknown = await run(["tracker", "set", "sqlite"], env, root);
+    assert.equal(unknown.code, 1);
+    assert.equal(unknown.stderr, "flowctl: usage: tracker [--json] | tracker set <github|files> [--global]\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -142,7 +201,7 @@ test("start 和 resume 在未选 Tracker 时经 CLI 拒绝且不调用外部工�
       const result = await run(args, env, root);
       assert.equal(result.code, 1);
       assert.equal(result.stderr, "");
-      assert.match(result.stdout, /^本仓库还没选 Tracker（GitHub 还是本地模式），请先选：$/m);
+      assert.match(result.stdout, /^本仓库还没选 Tracker（GitHub 还是文件 Tracker），请先选：$/m);
       assert.match(result.stdout, /^4\. 所有仓库默认用 GitHub → \/flow tracker github --global$/m);
     }
   } finally {
@@ -168,7 +227,7 @@ test("issue 和 merge 在未选 Tracker 时拒绝而不是悄悄回落 GitHub", 
       const output = `${result.stdout}${result.stderr}`;
 
       assert.equal(result.code, 1, JSON.stringify(result));
-      assert.match(output, /本仓库还没选 Tracker（GitHub 还是本地模式），请先选：/);
+      assert.match(output, /本仓库还没选 Tracker（GitHub 还是文件 Tracker），请先选：/);
       assert.match(output, /^4\. 所有仓库默认用 GitHub → \/flow tracker github --global$/m);
       assert.doesNotMatch(output, /unexpected (gh|orca) call/);
     }

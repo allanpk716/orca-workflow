@@ -6,11 +6,17 @@ import fs from "node:fs/promises";
 import test from "node:test";
 
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
-import { TRACKER_KINDS, createTracker, readTrackerSetting } from "../skills/flow/tracker.mjs";
+import {
+  TRACKER_KINDS,
+  createTracker,
+  normalizeTrackerKind,
+  readTrackerSetting,
+  trackerDisplayName,
+} from "../skills/flow/tracker.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
-test("TRACKER_KINDS：只有 github 和 local", () => {
-  assert.deepEqual(TRACKER_KINDS, ["github", "local"]);
+test("TRACKER_KINDS：只有 github 和 files", () => {
+  assert.deepEqual(TRACKER_KINDS, ["github", "files"]);
 });
 
 test("createTracker：github 返回 GitHub 适配器", () => {
@@ -19,11 +25,23 @@ test("createTracker：github 返回 GitHub 适配器", () => {
   assert.equal(tracker.supportsPullRequests, true);
 });
 
-test("createTracker：local 返回 Local 适配器，未知类型报错", () => {
-  const tracker = createTracker("local", { git: async () => "/tmp/repo/.git" });
-  assert.equal(tracker.kind, "local");
+test("createTracker：files 返回文件 Tracker 适配器，未知类型报错", () => {
+  const tracker = createTracker("files", { git: async () => "/tmp/repo/.git" });
+  assert.equal(tracker.kind, "files");
   assert.equal(tracker.supportsPullRequests, false);
   assert.throws(() => createTracker("gitlab", {}), /gitlab/);
+});
+
+test("normalizeTrackerKind：local 别名归一为 files，未知值为 null", () => {
+  assert.equal(normalizeTrackerKind("github"), "github");
+  assert.equal(normalizeTrackerKind("files"), "files");
+  assert.equal(normalizeTrackerKind("local"), "files");
+  assert.equal(normalizeTrackerKind("svn"), null);
+});
+
+test("trackerDisplayName：用显示名而不是配置值", () => {
+  assert.equal(trackerDisplayName("github"), "GitHub");
+  assert.equal(trackerDisplayName("files"), "文件 Tracker");
 });
 
 test("readTrackerSetting：解析带 scope 的 git config 输出", async () => {
@@ -38,7 +56,7 @@ test("readTrackerSetting：解析带 scope 的 git config 输出", async () => {
 
 test("readTrackerSetting：global scope、未设置和非法值", async () => {
   const global = async () => "global\tlocal\n";
-  assert.deepEqual(await readTrackerSetting({ git: global }), { kind: "local", scope: "global" });
+  assert.deepEqual(await readTrackerSetting({ git: global }), { kind: "files", scope: "global" });
   const unset = async () => {
     throw new Error("exit code 1");
   };

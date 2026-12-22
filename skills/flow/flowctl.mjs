@@ -2571,6 +2571,10 @@ export async function acquireDispatchLock({ stateDir = flowStateDir(), now = Dat
 
 export async function releaseDispatchLock({ stateDir = flowStateDir(), token } = {}) {
   const lock = path.join(stateDir, "dispatch.lock");
+  // 先就地核对令牌：锁已被别人接管时直接返回，连 rename 都不做，不给第三个进程留下拿锁的空窗。
+  const held = await dispatchLockIdentity(lock);
+  if (held === null) return;
+  if (token !== undefined && held.token !== token) return;
   const abandoned = `${lock}.release-${randomUUID()}`;
   try {
     await fs.rename(lock, abandoned);
@@ -2579,9 +2583,9 @@ export async function releaseDispatchLock({ stateDir = flowStateDir(), token } =
     throw error;
   }
   try {
-    const held = await dispatchLockIdentity(abandoned);
-    if (held !== null && token !== undefined && held.token !== token) {
-      // 锁已被别人接管，放回去，不删。
+    const taken = await dispatchLockIdentity(abandoned);
+    if (taken !== null && token !== undefined && taken.token !== token) {
+      // 就地核对之后、rename 之前被别人接管，放回去，不删。
       await restoreDispatchLock(abandoned, lock);
       return;
     }
@@ -4097,8 +4101,11 @@ export async function execResolveGate(
   if (choice === "retry" || choice === "reroute") {
     const configured = await readAndParseRoutes();
     const route = configured.routes.routes[gate.routeKey];
-    // 先把用户的选择记成 Flow 进度并 resolve Gate，再走正常派发排队，名额满也不会丢选择。
-    await tracker.addComment(flowId, retryIntentComment(snapshot.run?.id, gate.retry, choice));
+    const workerLimit = configured.routes.maxWorkers ?? null;
+    // 只有设了 Worker 上限才可能全局排队；此时先把选择记成 Flow 进度，名额满也不会丢。未设上限时不写。
+    if (workerLimit !== null) {
+      await tracker.addComment(flowId, retryIntentComment(snapshot.run?.id, gate.retry, choice));
+    }
     await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
     const dispatch = await execDispatch(flowId, { ...gate.retry, route });
     return {

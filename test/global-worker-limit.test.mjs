@@ -165,11 +165,9 @@ async function queuedFlowRepository() {
   };
 }
 
-async function githubQueuedFlowRepository() {
-  const fixture = await queuedFlowRepository();
-  await git(["config", "flow.tracker", "github"], fixture.root);
+async function writeIssueViewGh(root) {
   await fs.writeFile(
-    path.join(fixture.root, "bin", "gh"),
+    path.join(root, "bin", "gh"),
     [
       "#!/bin/sh",
       'case "$1:$2" in',
@@ -196,7 +194,13 @@ async function githubQueuedFlowRepository() {
     ].join("\n"),
     "utf8",
   );
-  await fs.chmod(path.join(fixture.root, "bin", "gh"), 0o755);
+  await fs.chmod(path.join(root, "bin", "gh"), 0o755);
+}
+
+async function githubQueuedFlowRepository() {
+  const fixture = await queuedFlowRepository();
+  await git(["config", "flow.tracker", "github"], fixture.root);
+  await writeIssueViewGh(fixture.root);
   return fixture;
 }
 
@@ -630,35 +634,7 @@ test("exec dispatch releases the lock and clears the marker after a successful s
 
 test("a retry Gate resolves first, records the intent, and queues without losing the choice", async () => {
   const { root, worktree, state, orcaLog, env } = await queuedFlowRepository();
-  await fs.writeFile(
-    path.join(root, "bin", "gh"),
-    [
-      "#!/bin/sh",
-      'case "$1:$2" in',
-      '  issue:view)',
-      "    cat <<'JSON'",
-      "{",
-      '      "number": 1,',
-      '      "title": "全局排队",',
-      '      "state": "OPEN",',
-      '      "labels": [',
-      '        {"name": "flow:feature"},',
-      '        {"name": "flow:active"},',
-      '        {"name": "stage:implement"}',
-      "      ],",
-      '      "body": "<!-- flow:base-branch=main -->",',
-      '      "url": "https://example.invalid/repo/issues/1",',
-      '      "comments": []',
-      "}",
-      "JSON",
-      "    ;;",
-      '  *) echo "unexpected gh call: $*" >&2; exit 2 ;;',
-      "esac",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-  await fs.chmod(path.join(root, "bin", "gh"), 0o755);
+  await writeIssueViewGh(root);
   const previous = {
     cwd: process.cwd(),
     state: process.env.XDG_STATE_HOME,
@@ -763,6 +739,99 @@ test("a retry Gate resolves first, records the intent, and queues without losing
       route: { agent: "claude", model: "opus", effort: "high" },
       previous: "worker crashed",
     });
+  } finally {
+    process.chdir(previous.cwd);
+    for (const [key, value] of Object.entries({
+      XDG_STATE_HOME: previous.state,
+      FLOW_ROUTES_FILE: previous.routes,
+      PATH: previous.path,
+      ORCA_LOG: previous.orcaLog,
+      SPEC_LOG: previous.specLog,
+      WORKER_COUNT: previous.workerCount,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("未设 Worker 上限时选 retry 不新增重试意图评论，行为与原来一致", async () => {
+  const { root, worktree, state, orcaLog, env } = await queuedFlowRepository();
+  await fs.writeFile(env.FLOW_ROUTES_FILE, ROUTE_TABLE_TEXT, "utf8");
+  await writeIssueViewGh(root);
+  const previous = {
+    cwd: process.cwd(),
+    state: process.env.XDG_STATE_HOME,
+    routes: process.env.FLOW_ROUTES_FILE,
+    path: process.env.PATH,
+    orcaLog: process.env.ORCA_LOG,
+    specLog: process.env.SPEC_LOG,
+    workerCount: process.env.WORKER_COUNT,
+  };
+  process.chdir(root);
+  Object.assign(process.env, {
+    XDG_STATE_HOME: state,
+    FLOW_ROUTES_FILE: env.FLOW_ROUTES_FILE,
+    PATH: env.PATH,
+    ORCA_LOG: env.ORCA_LOG,
+    SPEC_LOG: env.SPEC_LOG,
+    WORKER_COUNT: "1",
+  });
+  const orcaCalls = [];
+  const trackerComments = [];
+  const gateSnapshot = snapshot({
+    tickets: [ticket(2)],
+    tasks: [{
+      id: "task_1",
+      stage: "implement",
+      ticket: 2,
+      attempt: 2,
+      status: "failed",
+      result: "worker crashed",
+    }],
+    pendingGate: { id: "gate_9" },
+  });
+  const options = {
+    collect: async () => gateSnapshot,
+    tracker: {
+      addComment: async (flowId, body) => {
+        trackerComments.push({ flowId, body });
+        return {};
+      },
+    },
+    orca: async (command, args) => {
+      orcaCalls.push([command, ...args]);
+      return {};
+    },
+  };
+  try {
+    const result = await execResolveGate(1, { type: "resolve_gate", choice: "retry" }, options);
+
+    assert.deepEqual(result, {
+      choice: "retry",
+      runId: "run_1",
+      taskId: "task_1",
+      dispatchId: "ctx_1",
+      say: "已按 claude / opus / high 重新派发（第 3 次）",
+    });
+    assert.deepEqual(orcaCalls, [[
+      "orchestration",
+      "gate-resolve",
+      "--id",
+      "gate_9",
+      "--resolution",
+      "retry",
+      "--json",
+    ]]);
+    assert.deepEqual(trackerComments, []);
+    const calls = (await fs.readFile(orcaLog, "utf8")).split("\n").filter(Boolean);
+    assert.equal(calls.some((call) => call.startsWith("orchestration worker-start")), true);
+    assert.equal(readQueued(worktree), null);
+    assert.equal(
+      await fs.stat(path.join(state, "orca-workflow", "dispatch.lock")).then(() => true).catch(() => false),
+      false,
+    );
   } finally {
     process.chdir(previous.cwd);
     for (const [key, value] of Object.entries({
@@ -944,7 +1013,7 @@ test("a fresh dispatch lock queues, while a stale lock is reclaimed and dispatch
   }
 });
 
-test("释放派发锁时核对令牌，不删被接管的锁", async () => {
+test("释放派发锁时先就地核对令牌，不碰被接管的锁", async () => {
   await withStateDir(async () => {
     const lock = path.join(flowStateDir(), "dispatch.lock");
     const reservation = await acquireDispatchLock();
@@ -953,7 +1022,23 @@ test("释放派发锁时核对令牌，不删被接管的锁", async () => {
 
     // 进程 A 超时后锁被 B 接管：token 已换成 B 的。
     await fs.writeFile(path.join(lock, "token"), "token-b\n", "utf8");
-    await releaseDispatchLock({ token: reservation.token });
+    const before = await fs.stat(lock);
+    const originalRename = fs.rename;
+    const renames = [];
+    fs.rename = async (...args) => {
+      renames.push(args);
+      return originalRename(...args);
+    };
+    try {
+      await releaseDispatchLock({ token: reservation.token });
+    } finally {
+      fs.rename = originalRename;
+    }
+    // 先就地核对令牌，不一致就直接返回：连 rename 都不发生，锁目录 inode/mtime 原样不动。
+    assert.deepEqual(renames, []);
+    const after = await fs.stat(lock);
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeMs, before.mtimeMs);
     assert.equal(await fs.readFile(path.join(lock, "token"), "utf8"), "token-b\n");
 
     // 持锁的 B 自己释放才删除。

@@ -2094,17 +2094,21 @@ async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
 
 async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh }) {
   const oldTracker = createTracker(setting.kind, { cwd, gh, git });
-  let openFlows;
+  const openFlowsByNumber = new Map();
   try {
-    const issues = await oldTracker.listIssues({ state: "open" });
-    openFlows = issues
-      .filter((issue) => (issue.labels ?? []).some((label) => FLOW_KIND_LABELS.has(label)))
-      .sort((left, right) => left.number - right.number);
+    for (const label of FLOW_KIND_LABELS) {
+      const issues = await oldTracker.listIssues({ state: "open", label });
+      for (const issue of issues) {
+        openFlowsByNumber.set(issue.number, issue);
+      }
+    }
   } catch (error) {
     throw new Error(
       `不能切换 Tracker：查不了 ${trackerDisplayName(setting.kind)} 里的 Flow（${error.message}），恢复访问后再切换`,
     );
   }
+  const openFlows = [...openFlowsByNumber.values()]
+    .sort((left, right) => left.number - right.number);
   if (openFlows.length > 0) {
     throw new Error([
       `不能切换 Tracker：${trackerDisplayName(setting.kind)} 里还有开着的 Flow，先把它们做完或关闭：`,

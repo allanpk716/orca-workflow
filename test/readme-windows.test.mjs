@@ -80,6 +80,20 @@ test("README documents File tracker setup, storage, commands, differences, and r
   }
 });
 
+test("README documents the user commands that refuse an unsafe Tracker switch", async () => {
+  const fileTrackerSection = await readFileTrackerSection();
+  const normalized = fileTrackerSection.replace(/\s+/g, " ");
+
+  assert.ok(
+    normalized.includes("`/flow tracker files` / `/flow tracker github` refuses otherwise"),
+    "README must show the usable commands for the Tracker switch guard",
+  );
+  assert.ok(
+    !fileTrackerSection.includes("`/flow tracker set`"),
+    "README must not document the internal tracker set slash command",
+  );
+});
+
 test("README marks gh as a GitHub-mode prerequisite only", async () => {
   const readme = await readFile("README.md");
   const ghStep = readme

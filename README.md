@@ -427,8 +427,9 @@ choose before they start a Flow when no setting exists.
 
 The two File tracker options are recommended even when the repository's origin
 is GitHub. You may switch Tracker kinds only when the old Tracker has no open
-Flow issues; `/flow tracker set` refuses otherwise and leaves the setting
-unchanged. Switching affects new Flows only and does not import or move history
+Flow issues; `/flow tracker files` / `/flow tracker github` refuses otherwise
+and leaves the setting unchanged. Switching affects new Flows only and does not
+import or move history
 from the old Tracker.
 
 File tracker data is kept under `<git-common-dir>/flow/`, which you can print

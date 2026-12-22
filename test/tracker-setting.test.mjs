@@ -244,6 +244,56 @@ test("tracker set 拒绝切换还有开着的 Flow 的 GitHub Tracker 且不写�
   }
 });
 
+test("tracker set 切换护栏按 Flow label 查询 GitHub 开着的 Flow", async () => {
+  const root = await repository();
+  const { env, git } = isolatedGit(root);
+  const featureFlow = {
+    number: 4,
+    title: "Add import",
+    url: "https://example.test/issues/4",
+    state: "OPEN",
+    labels: [{ name: "flow:feature" }],
+    parent: null,
+  };
+  const fixFlow = {
+    number: 7,
+    title: "Fix login",
+    url: "https://example.test/issues/7",
+    state: "OPEN",
+    labels: [{ name: "flow:fix" }],
+    parent: null,
+  };
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    if (!args.includes("--label")) return "[]";
+    const labelIndex = args.indexOf("--label") + 1;
+    return JSON.stringify(args[labelIndex] === "flow:feature" ? [featureFlow] : [fixFlow]);
+  };
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh }),
+      {
+        message: [
+          "不能切换 Tracker：GitHub 里还有开着的 Flow，先把它们做完或关闭：",
+          "#4 Add import",
+          "#7 Fix login",
+        ].join("\n"),
+      },
+    );
+    assert.deepEqual(calls, [
+      ["issue", "list", "--state", "open", "--label", "flow:feature",
+        "--json", "number,title,labels,url,state,parent"],
+      ["issue", "list", "--state", "open", "--label", "flow:fix",
+        "--json", "number,title,labels,url,state,parent"],
+    ]);
+    assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("tracker set 有开着的 Flow 时经 CLI 非零退出", async () => {
   const root = await repository();
   const { env } = isolatedGit(root);

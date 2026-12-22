@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { parseReviewMarkers } from "../skills/flow/flowctl.mjs";
 import {
+  TOY_REPO,
   assertFlowClean,
   cleanup,
   collectFlowCleanBaseline,
@@ -23,6 +24,7 @@ import {
   log,
   makeDesignInteractor,
   pendingGates,
+  requireToyRepo,
   run,
   runListFor,
   seedCommit,
@@ -99,10 +101,11 @@ async function seedExclaim(worktree, flowId, { withTests }) {
 }
 
 async function setupTry(spec) {
+  await requireToyRepo();
   const routes = await createRoutesFile();
   const baseline = await collectFlowCleanBaseline();
   const context = {
-    cwd: "/Volumes/Datas/orca/orca-workflow-toy",
+    cwd: TOY_REPO,
     routes,
     routesFile: routes.file,
     terminalHandle: null,

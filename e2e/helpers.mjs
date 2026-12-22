@@ -8,7 +8,9 @@ const execFileAsync = promisify(execFile);
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 export const FLOWCTL = path.join(REPO_ROOT, "skills/flow/flowctl.mjs");
-export const TOY_REPO = "/Volumes/Datas/orca/orca-workflow-toy";
+export const TOY_REPO = path.resolve(
+  process.env.FLOW_E2E_TOY_REPO || "/Volumes/Datas/orca/orca-workflow-toy",
+);
 export const TOY_GITHUB = "allanpk716/orca-workflow-toy";
 export const PRESET_REPLY = "按 issue 正文里的预设回答决定，不要再问，直接定稿；只建 1 张票。";
 
@@ -69,6 +71,57 @@ export function parseJsonOutput(text) {
     try { return JSON.parse(line); } catch { /* Try the previous line. */ }
   }
   throw new Error(`output is not JSON:\n${value.slice(0, 2000)}`);
+}
+
+function toyRepoProblemText(dir, reason) {
+  return [
+    "e2e 前置缺失：",
+    `toy 仓库 ${dir} ${reason}。`,
+    `准备：gh repo clone ${TOY_GITHUB} ${dir}；或设 FLOW_E2E_TOY_REPO=<已克隆的路径>。`,
+    "（npm run file-smoke 不需要 toy 仓库）",
+  ].join("");
+}
+
+function isToyRepoOrigin(url) {
+  const normalized = String(url).trim().replace(/\.git$/, "");
+  return [
+    `https://github.com/${TOY_GITHUB}`,
+    `git@github.com:${TOY_GITHUB}`,
+    `ssh://git@github.com/${TOY_GITHUB}`,
+  ].includes(normalized);
+}
+
+export async function toyRepoProblem(dir = TOY_REPO) {
+  try {
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory()) return toyRepoProblemText(dir, "不是目录");
+  } catch (error) {
+    if (error.code === "ENOENT") return toyRepoProblemText(dir, "不存在");
+    return toyRepoProblemText(dir, `无法检查（${error.message}）`);
+  }
+  try {
+    await run("git", ["-C", dir, "rev-parse", "--show-toplevel"]);
+  } catch {
+    return toyRepoProblemText(dir, "不是 git 仓库");
+  }
+  let origin = "";
+  try {
+    origin = (await run("git", ["-C", dir, "remote", "get-url", "origin"])).trim();
+  } catch { /* A missing origin is reported by the check below. */ }
+  if (!isToyRepoOrigin(origin)) {
+    const actual = origin || "<未设置>";
+    return toyRepoProblemText(dir, `的 origin 不是 ${TOY_GITHUB}，实际是 ${actual}`);
+  }
+  return null;
+}
+
+export async function requireToyRepo() {
+  const problem = await toyRepoProblem();
+  if (problem) {
+    const error = new Error(problem);
+    error.stack = problem;
+    throw error;
+  }
 }
 
 export async function orca(args, options = {}) {

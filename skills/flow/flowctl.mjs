@@ -1945,6 +1945,7 @@ export function verifyRunnerPrompt(repoRoot, commands) {
     numberedCommands,
     "一条跑完再开始下一条，不要并行，也不要另开终端或 Worker 并行跑。",
     "某条失败也继续跑后面的；全部完成后逐条报告通过或失败，失败的附上输出末尾。",
+    "输出里带 `e2e 前置缺失：` 的失败报告成「本机跳过（<原因>）」，不要算作失败。",
   ].join("\n");
 }
 

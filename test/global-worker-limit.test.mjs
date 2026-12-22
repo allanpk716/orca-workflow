@@ -170,6 +170,7 @@ async function writeIssueViewGh(root) {
     path.join(root, "bin", "gh"),
     [
       "#!/bin/sh",
+      'if [ -n "$GH_LOG" ]; then printf \'%s\\n\' "$*" >> "$GH_LOG"; fi',
       'case "$1:$2" in',
       "  issue:view)",
       "    cat <<'JSON'",
@@ -986,6 +987,21 @@ test("a fresh dispatch lock queues, while a stale lock is reclaimed and dispatch
     assert.equal((await fs.readFile(fresh.orcaLog, "utf8")).includes("worker-start"), false);
     assert.equal(readQueued(fresh.worktree)?.flowId, 1);
     assert.equal((await fs.stat(lock).then(() => true).catch(() => false)), true);
+
+    const queuedNext = spawnSync(process.execPath, [flowctlPath, "next", "1"], {
+      cwd: fresh.root,
+      env: { ...fresh.env, WORKER_COUNT: "0" },
+      encoding: "utf8",
+    });
+    assert.equal(queuedNext.status, 0, queuedNext.stderr);
+    assert.deepEqual(JSON.parse(queuedNext.stdout), {
+      type: "wait",
+      reason: "global_worker_limit",
+      running: 0,
+      limit: 1,
+      retryAfterMs: 15_000,
+    });
+    assert.equal((await fs.readFile(fresh.orcaLog, "utf8")).includes("worker-start"), false);
   } finally {
     if (freshPrevious === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = freshPrevious;
@@ -1010,6 +1026,38 @@ test("a fresh dispatch lock queues, while a stale lock is reclaimed and dispatch
     if (stalePrevious === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = stalePrevious;
     await fs.rm(stale.root, { recursive: true, force: true });
+  }
+});
+
+test("flowctl next with a fresh lock does not query the Tracker again", async () => {
+  const { root, worktree, state, env } = await githubQueuedFlowRepository();
+  const ghLog = path.join(root, "gh.log");
+  const previousState = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await fs.writeFile(ghLog, "", "utf8");
+    await markQueued(1, worktree);
+    await fs.mkdir(path.join(state, "orca-workflow", "dispatch.lock"), { recursive: true });
+
+    const run = spawnSync(process.execPath, [flowctlPath, "next", "1"], {
+      cwd: root,
+      env: { ...env, WORKER_COUNT: "0", GH_LOG: ghLog },
+      encoding: "utf8",
+    });
+
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), {
+      type: "wait",
+      reason: "global_worker_limit",
+      running: 0,
+      limit: 1,
+      retryAfterMs: 15_000,
+    });
+    assert.equal(await fs.readFile(ghLog, "utf8"), "");
+  } finally {
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+    await fs.rm(root, { recursive: true, force: true });
   }
 });
 
@@ -1179,6 +1227,43 @@ test("runWait polls only local Orca while the Flow is globally queued", async ()
   assert.deepEqual(marks, [[7, "/repo/flow-7"], [7, "/repo/flow-7"]]);
   assert.deepEqual(sleeps, [16_500]);
   assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);
+});
+
+test("runWait keeps waiting while a fresh dispatch lock is held and usage is not full", async () => {
+  await withStateDir(async (state) => {
+    await fs.mkdir(path.join(state, "orca-workflow", "dispatch.lock"), { recursive: true });
+    let now = 1_000;
+    const checks = [];
+    const sleeps = [];
+    const printed = [];
+
+    await runWait(7, {
+      view: async () => ({ comments: [{ body: "<!-- flow:progress reported=0 stages= -->" }] }),
+      readRoutes: async () => ({ routes: { reportInterval: "30s", maxWorkers: 1 } }),
+      progress: async () => "progress report",
+      worktree: "/repo/flow-7",
+      readQueue: () => ({ flowId: 7, worktree: "/repo/flow-7", since: "2026-12-21T00:00:00Z" }),
+      globalUsage: async () => ({ running: 0, limit: 1, full: false }),
+      check: async (timeoutMs) => {
+        checks.push(timeoutMs);
+        return { type: "timeout" };
+      },
+      markQueue: async () => {},
+      random: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+      },
+      now: () => now,
+      print: (line) => printed.push(line),
+    });
+
+    assert.equal(checks.length, 2);
+    assert.equal(sleeps.length, 2);
+    assert.deepEqual(printed, [
+      JSON.stringify({ type: "report_due", report: "progress report" }),
+    ]);
+  });
 });
 
 test("GitHub tracker wait polls only local Orca while globally queued", async () => {

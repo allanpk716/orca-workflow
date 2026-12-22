@@ -1393,6 +1393,16 @@ function commitEvidence(snapshot) {
   return rows.length === 0 ? "flow 分支上没有新提交" : `flow 分支上最近的提交：\n${rows.join("\n")}`;
 }
 
+function globalWorkerWaitAction(globalWorkers) {
+  return {
+    type: "wait",
+    reason: "global_worker_limit",
+    running: globalWorkers.running ?? null,
+    limit: globalWorkers.limit ?? null,
+    retryAfterMs: 15_000,
+  };
+}
+
 export function decideNext(snapshot) {
   const action = decideNextCore(snapshot);
   if (
@@ -1404,13 +1414,7 @@ export function decideNext(snapshot) {
     return { type: "resolve_gate", choice: "stale", ...staleGatePlan(snapshot) };
   }
   if (action.type === "dispatch" && snapshot.globalWorkers?.full === true) {
-    return {
-      type: "wait",
-      reason: "global_worker_limit",
-      running: snapshot.globalWorkers.running ?? null,
-      limit: snapshot.globalWorkers.limit ?? null,
-      retryAfterMs: 15_000,
-    };
+    return globalWorkerWaitAction(snapshot.globalWorkers);
   }
   return action;
 }
@@ -1753,16 +1757,19 @@ async function waitGlobalQueue({
   let transientUsageFailures = 0;
   while (now() - commandStartedAt < timeoutMs) {
     await markQueue(flowId, worktree);
+    const lockFresh = await dispatchLockFresh({ now });
     let usage = null;
-    try {
-      usage = await globalUsage();
-      transientUsageFailures = 0;
-    } catch (error) {
-      // Orca 偶发瞬时错误时当作"仍满"继续轮询；持续失败才把错误交给上层。
-      const transient = TRANSIENT_ORCA_RE.test(String(error?.message ?? ""));
-      if (!transient || ++transientUsageFailures >= MAX_TRANSIENT_QUEUE_FAILURES) throw error;
+    if (!lockFresh) {
+      try {
+        usage = await globalUsage();
+        transientUsageFailures = 0;
+      } catch (error) {
+        // Orca 偶发瞬时错误时当作"仍满"继续轮询；持续失败才把错误交给上层。
+        const transient = TRANSIENT_ORCA_RE.test(String(error?.message ?? ""));
+        if (!transient || ++transientUsageFailures >= MAX_TRANSIENT_QUEUE_FAILURES) throw error;
+      }
     }
-    if (usage !== null && !usage.full) return { type: "timeout" };
+    if (!lockFresh && usage !== null && !usage.full) return { type: "timeout" };
     const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
     const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
     const waitRemaining = timeoutMs - (now() - commandStartedAt);
@@ -2594,6 +2601,20 @@ export async function releaseDispatchLock({ stateDir = flowStateDir(), token } =
     await restoreDispatchLock(abandoned, lock);
     throw error;
   }
+}
+
+async function dispatchLockFresh({ stateDir = flowStateDir(), now = Date.now } = {}) {
+  const held = await dispatchLockIdentity(path.join(stateDir, "dispatch.lock"));
+  return held !== null && Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS;
+}
+
+async function dispatchLockWaitAction(flowId) {
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) return null;
+  if (readQueued(worktree)?.flowId !== flowId) return null;
+  if (!(await dispatchLockFresh())) return null;
+  const usage = await globalWorkerUsage();
+  return globalWorkerWaitAction(usage);
 }
 
 async function restoreDispatchLock(abandoned, lock) {
@@ -4943,7 +4964,8 @@ async function runCli() {
     tracker: () => runTrackerCommand(process.argv.slice(3)),
     next: async () => {
       const flowId = flowIdArgument(first);
-      const action = decideNext(await collectSnapshot(flowId));
+      const lockQueuedAction = await dispatchLockWaitAction(flowId);
+      const action = lockQueuedAction ?? decideNext(await collectSnapshot(flowId));
       if (action.type === "wait" && action.reason === "global_worker_limit") {
         const worktree = await flowWorktree(flowId);
         if (worktree !== null) await markQueued(flowId, worktree);

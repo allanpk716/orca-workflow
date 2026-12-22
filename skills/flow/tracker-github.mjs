@@ -127,7 +127,7 @@ function firstErrorLine(error) {
 
 function isRateLimitError(error) {
   return String(error?.message ?? "").split(/\r?\n/).some((line) =>
-    /api rate limit exceeded/i.test(line)
+    /api rate limit (already )?exceeded/i.test(line)
     || /secondary rate limit/i.test(line)
     || /http 429/i.test(line)
     || (/http 403/i.test(line) && /rate limit/i.test(line))

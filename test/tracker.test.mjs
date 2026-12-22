@@ -119,6 +119,39 @@ test("githubTracker.getIssue：GraphQL 主限流进入整机冷却并记录恢�
   }
 });
 
+test("githubTracker.getIssue：识别 GitHub 真实主限流报错 already exceeded", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-already-exceeded-"));
+  const until = new Date(2027, 0, 1, 13, 45).getTime();
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    if (args[0] === "api" && args[1] === "rate_limit") {
+      return JSON.stringify({
+        resources: {
+          graphql: { remaining: 0, reset: Math.floor(until / 1000) },
+        },
+      });
+    }
+    throw new Error("GraphQL: API rate limit already exceeded for user ID 1176000.");
+  };
+  const tracker = githubTracker({ gh, stateDir: state });
+
+  await assert.rejects(() => tracker.getIssue(7), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, until);
+    return true;
+  });
+  assert.deepEqual(calls, [
+    ["issue", "view", "7", "--json", "labels,state,body,title,url,comments"],
+    ["api", "rate_limit"],
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(join(state, "github-cooldown.json"), "utf8")), {
+    until,
+    level: 0,
+    reason: "GraphQL: API rate limit already exceeded for user ID 1176000.",
+  });
+});
+
 test("githubTracker：冷却中读写直接失败，到点后首次成功调用清除标记", async () => {
   const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-active-"));
   const previous = process.env.XDG_STATE_HOME;

@@ -5,6 +5,7 @@ import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   createTracker,
@@ -13,8 +14,12 @@ import {
   trackerMenu,
 } from "../skills/flow/tracker.mjs";
 import { runTrackerCommand } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "tracker-setting-state-"));
+process.env.XDG_STATE_HOME = testState;
+let fakeGithubRepoSequence = 0;
 
 function gitRecorder(output = "") {
   const calls = [];
@@ -46,6 +51,31 @@ async function repository(origin = null) {
   return root;
 }
 
+async function githubCliStub(root, issues = []) {
+  const bin = path.join(root, "bin");
+  const helper = JSON.stringify(pathToFileURL(path.resolve("test/helpers/fake-github.mjs")).href);
+  const name = `repo${++fakeGithubRepoSequence}`;
+  const preload = path.join(bin, "github-fetch.mjs");
+  await fs.writeFile(
+    preload,
+    `import { fakeGithub } from ${helper};\n` +
+      `const github = fakeGithub({ owner: "example", name: ${JSON.stringify(name)}, issues: ${JSON.stringify(issues)} });\n` +
+      `github.state.defaultRepo = ${JSON.stringify(`example/${name}`)};\n` +
+      "globalThis.fetch = github.fetch;\n",
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(bin, "gh"),
+    `#!/bin/sh\ncase "$1" in auth) echo ghp_fake_token;; repo) echo example/${name};; *) exit 1;; esac\n`,
+    "utf8",
+  );
+  await fs.chmod(path.join(bin, "gh"), 0o755);
+  return {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    NODE_OPTIONS: `--import ${pathToFileURL(preload).href}`,
+  };
+}
+
 function runGit(cwd, args, env = process.env) {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, { cwd, env });
@@ -69,12 +99,21 @@ function isolatedGit(root) {
 
 function fakeGh({ issues = [], error = null } = {}) {
   const calls = [];
-  const gh = async (args) => {
+  const owner = "example";
+  const name = `repo${++fakeGithubRepoSequence}`;
+  const normalizedIssues = issues.map((issue) => ({
+    ...issue,
+    labels: (issue.labels ?? []).map((label) => label?.name ?? label),
+  }));
+  const github = fakeGithub({ owner, name, issues: normalizedIssues });
+  github.state.defaultRepo = `${owner}/${name}`;
+  if (error !== null) github.state.networkError = error;
+  const gh = async (args, options = {}) => {
     calls.push(args);
-    if (error !== null) throw error;
-    return JSON.stringify(issues);
+    return github.gh(args, options);
   };
-  return { calls, gh };
+  gh.fetch = github.fetch;
+  return { calls, gh, github };
 }
 
 function fakeSsh({ hostname = "example.test", error = null } = {}) {
@@ -165,29 +204,27 @@ test("trackerMenu 一律推荐文件 Tracker 并保留共享文案", () => {
 test("tracker 子命令写全局或本仓库配置并显示来源", async () => {
   const root = await repository("https://github.com/example/repo.git");
   const globalConfig = path.join(root, "git-config");
-  await fs.writeFile(path.join(root, "bin", "gh"), "#!/bin/sh\necho '[]'\n", "utf8");
-  await fs.chmod(path.join(root, "bin", "gh"), 0o755);
   const env = {
     GIT_CONFIG_GLOBAL: globalConfig,
     GIT_CONFIG_NOSYSTEM: "1",
-    PATH: `${path.join(root, "bin")}${path.delimiter}${process.env.PATH}`,
+    ...(await githubCliStub(root)),
   };
   try {
     const human = await run(["tracker"], env, root);
     assert.equal(human.code, 0);
     assert.deepEqual(human.stdout.split("\n").filter(Boolean), [
       "当前 Tracker：未设置",
-      "1. 本仓库用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files",
-      "2. 本仓库用 GitHub → /flow tracker github",
-      "3. 所有仓库默认用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files --global",
-      "4. 所有仓库默认用 GitHub → /flow tracker github --global",
+      "1. 本仓库用文件 Tracker（不用 GitHub） → /flow tracker files",
+      "2. 本仓库用 GitHub（推荐） → /flow tracker github",
+      "3. 所有仓库默认用文件 Tracker（不用 GitHub） → /flow tracker files --global",
+      "4. 所有仓库默认用 GitHub（推荐） → /flow tracker github --global",
     ]);
 
     const json = JSON.parse((await run(["tracker", "--json"], env, root)).stdout);
     assert.equal(json.setting, null);
-    assert.equal("recommendGithub" in json, false);
+    assert.equal(json.recommendGithub, true);
     assert.deepEqual(json.menu.items.at(-1), {
-      number: 4, text: "所有仓库默认用 GitHub", command: "/flow tracker github --global", recommended: false,
+      number: 4, text: "所有仓库默认用 GitHub", command: "/flow tracker github --global", recommended: true,
     });
 
     const setGlobal = await run(["tracker", "set", "github", "--global"], env, root);
@@ -273,13 +310,7 @@ test("tracker set 切换护栏按 Flow label 查询 GitHub 开着的 Flow", asyn
     labels: [{ name: "flow:fix" }],
     parent: null,
   };
-  const calls = [];
-  const gh = async (args) => {
-    calls.push(args);
-    if (!args.includes("--label")) return "[]";
-    const labelIndex = args.indexOf("--label") + 1;
-    return JSON.stringify(args[labelIndex] === "flow:feature" ? [featureFlow] : [fixFlow]);
-  };
+  const { gh, github } = fakeGh({ issues: [featureFlow, fixFlow] });
   try {
     await runGit(root, ["config", "flow.tracker", "github"], env);
     await assert.rejects(
@@ -292,12 +323,10 @@ test("tracker set 切换护栏按 Flow label 查询 GitHub 开着的 Flow", asyn
         ].join("\n"),
       },
     );
-    assert.deepEqual(calls, [
-      ["issue", "list", "--state", "open", "--label", "flow:feature",
-        "--json", "number,title,labels,url,state,parent"],
-      ["issue", "list", "--state", "open", "--label", "flow:fix",
-        "--json", "number,title,labels,url,state,parent"],
-    ]);
+    assert.equal(
+      github.requests.some((request) => request.kind === "graphql" && request.query.includes("states:OPEN")),
+      true,
+    );
     assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -310,23 +339,14 @@ test("tracker set 有开着的 Flow 时经 CLI 非零退出", async () => {
   const bin = path.join(root, "bin");
   try {
     await runGit(root, ["config", "flow.tracker", "github"], env);
-    await fs.mkdir(bin, { recursive: true });
-    await fs.writeFile(
-      path.join(bin, "gh"),
-      `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify([{
-        number: 7,
-        title: "Fix login",
-        url: "https://example.test/issues/7",
-        state: "OPEN",
-        labels: [{ name: "flow:fix" }],
-        parent: null,
-      }])}\nJSON\n`,
-      "utf8",
-    );
-    await fs.chmod(path.join(bin, "gh"), 0o755);
+    const stub = await githubCliStub(root, [{
+      number: 7,
+      title: "Fix login",
+      labels: ["flow:fix"],
+    }]);
     const result = await run(
       ["tracker", "set", "files"],
-      { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+      { ...env, ...stub },
       root,
     );
     assert.equal(result.code, 1);
@@ -367,7 +387,7 @@ test("tracker set 查不了旧 Tracker 时拒绝", async () => {
       () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh }),
       {
         message:
-          "不能切换 Tracker：查不了 GitHub 里的 Flow（gh is down），恢复访问后再切换",
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（GitHub 请求失败：gh is down），恢复访问后再切换",
       },
     );
     assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
@@ -394,7 +414,7 @@ test("tracker set 在 gh 认不出 GitHub 仓库时放行", async () => {
         { cwd: root, git, gh: gh.gh },
       );
       assert.deepEqual(lines, ["Tracker：文件 Tracker（本仓库）"]);
-      assert.equal(gh.calls.length, 1);
+      assert.deepEqual(gh.calls[0], ["repo", "set-default", "--view"]);
       assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "files\n");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
@@ -418,7 +438,7 @@ test("tracker set --global 在 gh 认不出 GitHub 仓库时放行", async () =>
       "Tracker：文件 Tracker（全局）",
       "提醒：其他依赖全局默认、还有开着的 Flow 的仓库，先在那些仓库里单独设定 Tracker",
     ]);
-    assert.equal(gh.calls.length, 1);
+    assert.equal(gh.calls.length, 2);
     assert.equal(await fs.readFile(globalConfig, "utf8"), "[flow]\n\ttracker = files\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -435,7 +455,7 @@ test("tracker set 在指向 github.com 的 ssh 远端仓库仍检查", async () 
       () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh }),
       {
         message:
-          "不能切换 Tracker：查不了 GitHub 里的 Flow（gh is down），恢复访问后再切换",
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（GitHub 请求失败：gh is down），恢复访问后再切换",
       },
     );
   } finally {
@@ -443,7 +463,7 @@ test("tracker set 在指向 github.com 的 ssh 远端仓库仍检查", async () 
   }
 });
 
-test("tracker set 在 SSH 主机别名远端仍检查 GitHub Flow", async () => {
+test("tracker set 在 SSH 主机别名远端仍拒绝", async () => {
   const root = await repository("git@github-alias:example/repo.git");
   const { env, git } = isolatedGit(root);
   const openFlow = {
@@ -457,15 +477,14 @@ test("tracker set 在 SSH 主机别名远端仍检查 GitHub Flow", async () => 
   try {
     await runGit(root, ["config", "flow.tracker", "github"], env);
     const gh = fakeGh({ issues: [openFlow] });
+    const ssh = fakeSsh({ hostname: "github.com" });
     await assert.rejects(
-      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh }),
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
       {
-        message: [
-          "不能切换 Tracker：GitHub 里还有开着的 Flow，先把它们做完或关闭：",
-          "#7 Fix login",
-        ].join("\n"),
+        message: "不能切换 Tracker：查不了 GitHub 里的 Flow（暂只支持 github.com（当前 host：github-alias）），恢复访问后再切换",
       },
     );
+    assert.deepEqual(ssh.calls, [["-G", "github-alias"]]);
     assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -504,7 +523,7 @@ test("tracker set 在 gh 不可用且没有 GitHub 远端时放行", async () =>
         { cwd: root, git, gh: gh.gh, ssh: ssh.ssh },
       );
       assert.deepEqual(lines, ["Tracker：文件 Tracker（本仓库）"]);
-      assert.equal(gh.calls.length, 1);
+      assert.deepEqual(gh.calls[0], ["repo", "set-default", "--view"]);
       assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "files\n");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
@@ -523,7 +542,7 @@ test("tracker set 在 gh 未登录且有 GitHub 远端时仍拒绝", async () =>
       () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
       {
         message:
-          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（GitHub 请求失败：To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
       },
     );
     assert.deepEqual(ssh.calls, []);
@@ -544,7 +563,7 @@ test("tracker set 在 gh 不可用且 SSH 别名指向 GitHub 时仍拒绝", asy
       () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
       {
         message:
-          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（暂只支持 github.com（当前 host：github-alias）），恢复访问后再切换",
       },
     );
     assert.deepEqual(ssh.calls, [["-G", "github-alias"]]);
@@ -565,7 +584,7 @@ test("tracker set 在无法解析 SSH 远端主机时仍拒绝", async () => {
       () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
       {
         message:
-          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（暂只支持 github.com（当前 host：github-alias）），恢复访问后再切换",
       },
     );
     assert.deepEqual(ssh.calls, [["-G", "github-alias"]]);
@@ -579,15 +598,24 @@ test("tracker set 在 gh 不可用且 GitHub 子域名远端时仍拒绝", async
   const ghError =
     "gh issue list --state open --label flow:feature --json number,title,labels,url,state,parent failed: spawn gh ENOENT";
   const cases = [
-    { origin: "ssh://git@ssh.github.com:443/example/repo.git", sshCalls: [] },
-    { origin: "https://www.github.com/example/repo.git", sshCalls: [] },
+    {
+      origin: "ssh://git@ssh.github.com:443/example/repo.git",
+      expectedMessage: `GitHub 请求失败：${ghError}`,
+      sshCalls: [],
+    },
+    {
+      origin: "https://www.github.com/example/repo.git",
+      expectedMessage: "暂只支持 github.com（当前 host：www.github.com）",
+      sshCalls: [],
+    },
     {
       origin: "git@github-443:example/repo.git",
+      expectedMessage: "暂只支持 github.com（当前 host：github-443）",
       sshHostname: "ssh.github.com",
       sshCalls: [["-G", "github-443"]],
     },
   ];
-  for (const { origin, sshHostname = "example.test", sshCalls } of cases) {
+  for (const { origin, expectedMessage, sshHostname = "example.test", sshCalls } of cases) {
     const root = await repository(origin);
     const { env, git } = isolatedGit(root);
     try {
@@ -597,7 +625,7 @@ test("tracker set 在 gh 不可用且 GitHub 子域名远端时仍拒绝", async
       await assert.rejects(
         () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
         {
-          message: `不能切换 Tracker：查不了 GitHub 里的 Flow（${ghError}），恢复访问后再切换`,
+          message: `不能切换 Tracker：查不了 GitHub 里的 Flow（${expectedMessage}），恢复访问后再切换`,
         },
       );
       assert.deepEqual(ssh.calls, sshCalls);

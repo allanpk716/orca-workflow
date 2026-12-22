@@ -25,6 +25,7 @@ import {
   renderDispatchSpec,
   resumeFlow,
   runStart,
+  statusModel,
   statusFlows,
   watchStatus,
 } from "../skills/flow/flowctl.mjs";
@@ -773,6 +774,12 @@ test("local mode without gh shows global queue in flow, Watch, and progress repo
       orca,
       globalUsage,
     };
+    const model = await statusModel({
+      ...base,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+    });
+    assert.equal(model.cache, null);
 
     assert.deepEqual(await collectStatus(base), [
       "无需操作",

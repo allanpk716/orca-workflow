@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { trackedMkdtempSync } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +18,7 @@ import {
   markQueued,
   parseRoutes,
   renderStatusText,
+  runIssueCommand,
   statusFlows,
   statusModel,
   stopFlows,
@@ -249,27 +254,44 @@ test("statusFlows queries only the requested Flow", async () => {
 });
 
 test("collectStatus reports a conflicting ready Flow as a resume command", async () => {
-  const io = makeIo({ readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })] });
-  const originalGh = io.gh;
-  io.gh = async (args) => {
-    if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
-    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-      number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
-      statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
-    });
-    return originalGh(args);
-  };
-  assert.deepEqual(await collectStatus(io), [
-    "需要你处理：",
-    "1. #7 stage:pr 票 4/14 · PR 与 main 冲突 → /flow resume 7",
-  ]);
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-conflict-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeIo({ readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })] });
+    const originalGh = io.gh;
+    io.gh = async (args) => {
+      if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "OPEN" }]);
+      if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+        number: 9, url: "https://example.test/pull/9", state: "OPEN", isDraft: false, mergeable: "CONFLICTING",
+        statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.test/9" }],
+      });
+      return originalGh(args);
+    };
+    assert.deepEqual(await collectStatus(io), [
+      "GitHub 数据 0 秒前",
+      "需要你处理：",
+      "1. #7 stage:pr 票 4/14 · PR 与 main 冲突 → /flow resume 7",
+    ]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("collectStatus summarizes active Flows without ever calling orchestration check", async () => {
-  const io = makeIo();
-  assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
-  assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
-  assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-summary-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeIo();
+    assert.deepEqual(await collectStatus(io), ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
+    assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横幅", async () => {
@@ -293,6 +315,7 @@ test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横
       waiting: { items: [], more: 0, error: null },
       completed: [],
       cooldown: { until },
+      cache: null,
     });
     assert.equal(io.calls.some((call) => call.tool === "gh"), false);
     assert.deepEqual(renderStatusText(model), ["GitHub 限流冷却中，15:30 恢复", "无需操作"]);
@@ -300,6 +323,21 @@ test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
   }
+});
+
+test("renderStatusText 在顶部显示 GitHub 数据年龄", () => {
+  const now = new Date(2026, 11, 20, 13, 40, 5).getTime();
+  const model = {
+    actions: [],
+    running: [],
+    unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+    waiting: { items: [], more: 0, error: null },
+    completed: [],
+    cooldown: null,
+    cache: { generatedAt: now - 5_000 },
+  };
+
+  assert.deepEqual(renderStatusText(model, { now: () => now }), ["GitHub 数据 5 秒前", "无需操作"]);
 });
 
 test("statusModel：冷却结束后恢复查询并返回 cooldown 为 null", async () => {
@@ -320,6 +358,241 @@ test("statusModel：冷却结束后恢复查询并返回 cooldown 为 null", asy
       ["flow:active", "flow:ready"],
     );
     assert.equal(existsSync(markerFile), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：冷却中回放最后一份缓存且不再调用 gh", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = 100_000;
+  try {
+    const io = makeIo();
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => 0,
+    };
+    await statusModel(options);
+    const ghCalls = io.calls.filter((call) => call.tool === "gh").length;
+    const cooldownFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(cooldownFile), { recursive: true });
+    writeFileSync(cooldownFile, `${JSON.stringify({ until, level: 0, reason: "rate limit" })}\n`);
+
+    const model = await statusModel(options);
+
+    assert.equal(io.calls.filter((call) => call.tool === "gh").length, ghCalls);
+    assert.deepEqual(model.cooldown, { until });
+    assert.deepEqual(model.cache, { generatedAt: 0 });
+    assert.equal(model.running.length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：TTL 内回放 GitHub 读取，过期后重新查询", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-ttl-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  let timestamp = 0;
+  try {
+    const io = makeIo();
+    const readRoutes = async () => ({ routes: { watchInterval: "60s" } });
+    const call = () => statusModel({
+      ...io,
+      cleanup: false,
+      readRoutes,
+      now: () => timestamp,
+    });
+    const first = await call();
+    const listCalls = () => io.calls
+      .filter((entry) => entry.tool === "gh" && entry.command === "issue" && entry.args[1] === "list")
+      .length;
+    const firstListCalls = listCalls();
+
+    timestamp += 59_000;
+    const second = await call();
+    assert.equal(listCalls(), firstListCalls);
+    assert.deepEqual(second.cache, { generatedAt: 0 });
+
+    timestamp += 2_000;
+    const third = await call();
+    assert.equal(listCalls(), firstListCalls * 2);
+    assert.deepEqual(third.cache, { generatedAt: 61_000 });
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：并发刷新只有一个实时查询，另一个读缓存", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-concurrent-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const timestamp = 1_000;
+  let releaseFirstRead = () => {};
+  try {
+    const io = makeIo();
+    const originalGh = io.gh;
+    const firstReadStarted = new Promise((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    io.gh = async (args) => {
+      const isList = args[0] === "issue" && args[1] === "list";
+      if (isList && io.calls.filter((call) => call.tool === "gh" && call.command === "issue").length === 1) {
+        await firstReadStarted;
+      }
+      return originalGh(args);
+    };
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => timestamp,
+      sleep: async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+      },
+    };
+    const first = statusModel(options);
+    while (io.calls.filter((call) => call.tool === "gh" && call.command === "issue").length === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const second = statusModel(options);
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseFirstRead();
+    const [firstModel, secondModel] = await Promise.all([first, second]);
+
+    assert.deepEqual(firstModel.cache, { generatedAt: timestamp });
+    assert.deepEqual(secondModel.cache, { generatedAt: timestamp });
+    assert.equal(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length, 2);
+  } finally {
+    releaseFirstRead();
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：超过 120s 的刷新锁视为陈旧并可接管", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-stale-lock-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  let timestamp = 0;
+  try {
+    const io = makeIo();
+    const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
+    const originalGit = io.git;
+    io.git = async (args, options) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
+      return originalGit(args, options);
+    };
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
+      now: () => timestamp,
+    };
+    await statusModel(options);
+    const listCalls = () => io.calls
+      .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length;
+    const before = listCalls();
+    const cacheDirectory = join(state, "orca-workflow", "status-cache");
+    const key = createHash("sha1").update(realpathSync(commonDir)).digest("hex");
+    assert.equal(existsSync(join(cacheDirectory, `${key}.json`)), true);
+    const lock = join(cacheDirectory, `${key}.lock`);
+    mkdirSync(lock);
+    writeFileSync(join(lock, "token"), "stale-token");
+    timestamp = 121_000;
+    utimesSync(lock, timestamp / 1000 - 121, timestamp / 1000 - 121);
+
+    const model = await statusModel(options);
+
+    assert.equal(listCalls(), before * 2);
+    assert.deepEqual(model.cache, { generatedAt: timestamp });
+    assert.equal(existsSync(lock), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：无缓存且锁被持有时最多等 30s 后直查且不写盘", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-wait-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  let timestamp = 0;
+  try {
+    const io = makeIo();
+    const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
+    const originalGit = io.git;
+    io.git = async (args, options) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
+      return originalGit(args, options);
+    };
+    const cacheDirectory = join(state, "orca-workflow", "status-cache");
+    mkdirSync(cacheDirectory, { recursive: true });
+    const key = createHash("sha1").update(realpathSync(commonDir)).digest("hex");
+    const lock = join(cacheDirectory, `${key}.lock`);
+    mkdirSync(lock);
+    writeFileSync(join(lock, "token"), "held-token");
+
+    const model = await statusModel({
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => timestamp,
+      sleep: async (ms) => {
+        timestamp += ms;
+      },
+    });
+
+    assert.equal(
+      io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length,
+      2,
+    );
+    assert.deepEqual(model.cache, { generatedAt: 30_000 });
+    assert.equal(readdirSync(cacheDirectory).some((name) => name.endsWith(".json")), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：同一仓库的不同 worktree 共用状态缓存", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-worktrees-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeIo();
+    const commonDir = trackedMkdtempSync(join(tmpdir(), "flow-status-common-"));
+    const worktreeA = trackedMkdtempSync(join(tmpdir(), "flow-status-worktree-a-"));
+    const worktreeB = trackedMkdtempSync(join(tmpdir(), "flow-status-worktree-b-"));
+    const originalGit = io.git;
+    io.git = async (args, options) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
+      return originalGit(args, options);
+    };
+    const options = (cwd) => ({
+      ...io,
+      cwd,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => 0,
+    });
+
+    const first = await statusModel(options(worktreeA));
+    const second = await statusModel(options(worktreeB));
+
+    assert.deepEqual(first.cache, { generatedAt: 0 });
+    assert.deepEqual(second.cache, { generatedAt: 0 });
+    assert.equal(
+      io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length,
+      2,
+    );
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -366,7 +639,7 @@ test("collectStatus marks a fresh global queue in the running line", async () =>
       },
     });
 
-    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
+    assert.deepEqual(lines, ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
     assert.equal(usageCalls, 1);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
@@ -389,7 +662,7 @@ test("collectStatus ignores a stale queue marker without counting workers", asyn
       },
     });
 
-    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.deepEqual(lines, ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14"]);
     assert.equal(usageCalls, 0);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
@@ -444,8 +717,8 @@ test("collectStatus distinguishes same Flow IDs by worktree path", async () => {
     const queued = await collectStatus({ ...makeIo({ worktree: "/repo-a/flow-7" }), globalUsage: usage });
     const other = await collectStatus({ ...makeIo({ worktree: "/repo-b/flow-7" }), globalUsage: usage });
 
-    assert.deepEqual(queued, ["无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
-    assert.deepEqual(other, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.deepEqual(queued, ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
+    assert.deepEqual(other, ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14"]);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -467,7 +740,7 @@ test("collectStatus hides the queue and skips worker-list when no limit is set",
       }),
     });
 
-    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.deepEqual(lines, ["GitHub 数据 0 秒前", "无需操作", "运行中：#7 stage:implement 票 4/14"]);
     assert.equal(io.calls.some((call) => call.tool === "orca" && call.command === "orchestration" && call.args[0] === "worker-list" && call.args.includes("--terminal-state")), false);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
@@ -490,6 +763,76 @@ test("merged Flow cleanup calls the steps in order and reports success", async (
     "gh issue edit 7 --add-label flow:done --remove-label flow:ready",
     "gh issue close 7",
   ]);
+});
+
+test("statusModel 命中缓存时 cleanup 仍照常实时执行", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-cleanup-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeIo({
+      activeIssues: [],
+      readyIssues: [flowIssue({ labels: [{ name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" }] })],
+    });
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => 0,
+    };
+    await statusModel(options);
+    const listCalls = io.calls
+      .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length;
+
+    const model = await statusModel({ ...options, cleanup: true });
+
+    assert.equal(io.calls
+      .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length, listCalls);
+    assert.deepEqual(model.completed, ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）"]);
+    assert.equal(io.calls.some((call) => call.tool === "orca" && call.args[0] === "rm"), true);
+    assert.equal(io.calls.some((call) => call.tool === "git" && call.args[1] === "-D"), true);
+    assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "edit"), true);
+    assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "close"), true);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("GitHub tracker 写操作成功后作废状态缓存", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cache-invalidate-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeIo();
+    const originalGit = io.git;
+    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim();
+    io.git = async (args, options) => {
+      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
+      return originalGit(args, options);
+    };
+    const options = {
+      ...io,
+      cleanup: false,
+      readRoutes: async () => ({ routes: { watchInterval: "60s" } }),
+      now: () => 0,
+    };
+    await statusModel(options);
+    const cacheDirectory = join(state, "orca-workflow", "status-cache");
+    assert.equal(readdirSync(cacheDirectory).some((name) => name.endsWith(".json")), true);
+    const listCalls = io.calls
+      .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length;
+
+    await runIssueCommand(["close", "7"], { gh: io.gh });
+
+    assert.equal(readdirSync(cacheDirectory).some((name) => name.endsWith(".json")), false);
+    await statusModel(options);
+    assert.equal(io.calls
+      .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length, listCalls * 2);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("cleanup stops at a failed step and does not change labels or close the issue", async () => {

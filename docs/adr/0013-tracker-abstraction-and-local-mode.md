@@ -33,3 +33,8 @@ ADR 0002 规定 Flow 进度只存在 GitHub 和 git 里。公司内部很多团�
 - **git 公共目录对用户不显眼**：误删 `.git` 或重新 clone 会丢失全部 Flow 记录。
 - 现有用户升级后必须选一次 Tracker（安装时会问）。
 - 每个适配器都要过同一组 tracker 契约用例；新增 Tracker 操作时两边一起补。
+
+修订（2026-12-22，#115）：pr stage 只在 GitHub 模式出现，其模板可以直接用 `gh` 做
+CI 相关的读取与重跑（pr.md 的 `gh pr checks`，ci-fix.md 的 `gh run view` 与
+`gh run rerun`）。这是「Worker 与 Design session 只调 flowctl 的 tracker 子命令」
+的 GitHub 独有例外；文件 Tracker 不进入 pr stage，其余模板仍只有一套写法。

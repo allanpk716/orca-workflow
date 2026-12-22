@@ -208,6 +208,17 @@ test("stage 模板的 flowctl 命令渲染后都能被参数解析接受", () =>
   }
 });
 
+test("ADR 0013 记录 pr/ci-fix 模板直接用 gh 的 CI 例外", () => {
+  const adr = readFileSync(
+    new URL("../docs/adr/0013-tracker-abstraction-and-local-mode.md", import.meta.url),
+    "utf8",
+  );
+  assert.match(adr, /gh pr checks/);
+  assert.match(adr, /gh run view/);
+  assert.match(adr, /gh run rerun/);
+  assert.match(adr, /GitHub 独有例外/);
+});
+
 function shellTokens(text) {
   const tokens = [];
   let current = "";

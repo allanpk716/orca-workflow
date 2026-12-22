@@ -87,6 +87,12 @@ test("PR MERGEABLE 且 CI failed 时派修 CI Worker", () => {
   });
 });
 
+test("PR MERGEABLE 且 CI failed 时先等活跃的初次 PR Worker，不并发派修 CI", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tasks: [{ id: "task_pr", stage: "pr", attempt: 1, status: "active", result: null }],
+  })), { type: "wait" });
+});
+
 test("CI running 时每 60 秒重查，超过 60 分钟才 finish", () => {
   const now = new Date("2026-12-22T12:00:00Z").getTime();
   const rollup = [
@@ -109,6 +115,12 @@ test("CI running 时每 60 秒重查，超过 60 分钟才 finish", () => {
     { type: "wait", reason: "ci", waitMs: 60_000 },
   );
 
+  const zeroValueStartedAt = [{ status: "IN_PROGRESS", conclusion: null, startedAt: "0001-01-01T00:00:00Z" }];
+  assert.deepEqual(
+    decideNext(snapshot({ pr: pr({ statusCheckRollup: zeroValueStartedAt }), now })),
+    { type: "wait", reason: "ci", waitMs: 60_000 },
+  );
+
   const mixed = [
     { conclusion: "SUCCESS", state: "SUCCESS", startedAt: new Date(now - 2 * 60 * 60_000).toISOString() },
     { status: "IN_PROGRESS", conclusion: null, startedAt: new Date(now - 5 * 60_000).toISOString() },
@@ -118,6 +130,39 @@ test("CI running 时每 60 秒重查，超过 60 分钟才 finish", () => {
     reason: "ci",
     waitMs: 60_000,
   });
+});
+
+test("CI running 时活跃修 CI Worker 先过卡死检测，不再先等 CI", () => {
+  const now = new Date("2026-12-22T12:00:00Z").getTime();
+  const rollup = [
+    { status: "IN_PROGRESS", conclusion: null, startedAt: new Date(now - 5 * 60_000).toISOString() },
+  ];
+  assert.deepEqual(decideNext(snapshot({
+    tasks: [task({ status: "active" })],
+    pr: pr({ statusCheckRollup: rollup }),
+    now,
+  })), { type: "wait" });
+  assert.deepEqual(decideNext(snapshot({
+    tasks: [task({
+      id: "task_stale",
+      status: "active",
+      lastOutputAt: now - 3 * 60 * 60_000,
+      dispatchId: "dispatch_1",
+    })],
+    pr: pr({ statusCheckRollup: rollup }),
+    now,
+  })), {
+    type: "stop_worker",
+    taskId: "task_stale",
+    dispatchId: "dispatch_1",
+    reason: "Worker 已 180 分钟无输出",
+  });
+});
+
+test("PR 回到 MERGEABLE 且 CI failed 时活跃 rebase Worker 也先 settle", () => {
+  assert.deepEqual(decideNext(snapshot({
+    tasks: [{ id: "task_rebase", stage: "pr", attempt: 1, rebase: true, status: "active", result: null }],
+  })), { type: "wait" });
 });
 
 test("CI green 或空 rollup 时 finish，冲突优先走 rebase，文件 Tracker 不触发修 CI", () => {
@@ -217,13 +262,38 @@ test("修 CI 派发渲染失败 check、run id、日志命令和 Worker 出口",
   });
   const template = readFileSync(new URL("../skills/flow/stages/ci-fix.md", import.meta.url), "utf8");
   const rendered = renderDispatchSpec(template, values);
+  assert.ok(rendered.includes("Input: the body and comments of https://example.test/issues/7"));
   assert.ok(rendered.includes("- build — https://ci.test/actions/runs/123 — run 123"));
   assert.ok(rendered.includes("gh run view 123 --log-failed"));
+  assert.match(rendered, /run the project's\s+tests/);
   assert.ok(rendered.includes("git push --force-with-lease origin flow-7"));
   assert.ok(rendered.includes("`ci-fix #7: <one-line summary>`"));
-  assert.ok(rendered.includes("最多 3 分钟"));
+  assert.ok(rendered.includes("at most 3 minutes"));
+  assert.equal(rendered.includes("{{ISSUE_URL}}"), false);
+  assert.equal(rendered.includes("，"), false);
+  assert.equal(rendered.includes("；"), false);
   assert.equal(rendered.includes("{{CI_CHECKS}}"), false);
   assert.equal(rendered.includes("{{CI_LOG_COMMANDS}}"), false);
+});
+
+test("同一 run 的多个失败 job 只列一条拉日志命令", () => {
+  const action = {
+    stage: "pr",
+    ciFix: true,
+    attempt: 1,
+    checks: [
+      { name: "unit", url: "https://ci.test/actions/runs/123/job/1", runId: "123" },
+      { name: "lint", url: "https://ci.test/actions/runs/123/job/2", runId: "123" },
+    ],
+  };
+  const values = dispatchTemplateValues(7, { url: "https://example.test/issues/7" }, action, {
+    repo: "git@example.test:fixture/flow.git",
+    worktree: "/worktrees/flow-7",
+    skipped: "无",
+  });
+  assert.equal(values.CI_LOG_COMMANDS, "gh run view 123 --log-failed");
+  assert.ok(values.CI_CHECKS.includes("unit"));
+  assert.ok(values.CI_CHECKS.includes("lint"));
 });
 
 test("PR Worker 创建 PR 后也等待 check 出现", () => {
@@ -236,7 +306,8 @@ test("PR Worker 创建 PR 后也等待 check 出现", () => {
   const template = readFileSync(new URL("../skills/flow/stages/pr.md", import.meta.url), "utf8");
   const rendered = renderDispatchSpec(template, values);
   assert.ok(rendered.includes("gh pr checks"));
-  assert.ok(rendered.includes("最多 3 分钟"));
+  assert.ok(rendered.includes("at most 3 minutes"));
+  assert.equal(rendered.includes("，最多 3 分钟"), false);
 });
 
 test("coordinator.md 写明带 waitMs 的 CI 等待命令", () => {

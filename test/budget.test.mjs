@@ -60,7 +60,22 @@ test("a single SKILL.md exceeds 150 → violation", () => {
   assert.match(result.violations[0], /151 lines/);
 });
 
-test("skill markdown total exceeds 600 → violation", () => {
+test("skill markdown total exceeds 650 → violation", () => {
+  const result = calculateBudget([
+    { path: "skills/a/SKILL.md", lines: 131 },
+    { path: "skills/b/SKILL.md", lines: 131 },
+    { path: "skills/c/SKILL.md", lines: 131 },
+    { path: "skills/d/SKILL.md", lines: 131 },
+    { path: "skills/e/SKILL.md", lines: 131 },
+  ]);
+
+  assert.equal(result.ok, false);
+  assert.equal(result.violations.length, 1);
+  assert.match(result.violations[0], /skill markdown total exceeds 650 lines/);
+  assert.match(result.violations[0], /655 lines/);
+});
+
+test("skill markdown total at exactly 650 → ok", () => {
   const result = calculateBudget([
     { path: "skills/a/SKILL.md", lines: 130 },
     { path: "skills/b/SKILL.md", lines: 130 },
@@ -69,10 +84,8 @@ test("skill markdown total exceeds 600 → violation", () => {
     { path: "skills/e/SKILL.md", lines: 130 },
   ]);
 
-  assert.equal(result.ok, false);
-  assert.equal(result.violations.length, 1);
-  assert.match(result.violations[0], /skill markdown total exceeds 600 lines/);
-  assert.match(result.violations[0], /650 lines/);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.violations, []);
 });
 
 test("within budget → ok", () => {

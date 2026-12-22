@@ -779,7 +779,8 @@ function ciWaitAction(pr, now) {
       if (typeof value === "number") return value;
       return Date.parse(String(value ?? ""));
     })
-    .filter((value) => Number.isFinite(value))
+    // gh 把缺失时间输出成 Go 零值（0001-01-01…）；≤0 视为缺失，不触发超时。
+    .filter((value) => Number.isFinite(value) && value > 0)
     .sort((left, right) => left - right)[0] ?? null;
   if (startedAt !== null && now - startedAt > CI_WAIT_LIMIT_MS) return { type: "finish" };
   return { type: "wait", reason: "ci", waitMs: CI_POLL_MS };
@@ -1674,35 +1675,42 @@ function decideNextCore(snapshot) {
     mergeable = prMergeState(pr);
   if (prState === "OPEN" && mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING") return { type: "wait" };
   const initialTasks = tasks.filter((task) => task.rebase !== true && task.ciFix !== true);
+  const rebaseTasks = tasks.filter((task) => task.rebase === true);
+  const ciFixTasks = tasks.filter((task) => task.ciFix === true);
   const initialUnit = {
     dispatch: { stage: "pr" },
     routeKey: "implement",
     label: "PR",
     failure: "PR Worker 已结束，但没有找到 Flow PR",
   };
+  const rebaseUnit = {
+    dispatch: { stage: "pr", rebase: true },
+    routeKey: "implement",
+    label: "rebase 解冲突",
+    failure: "rebase Worker 已结束，但 PR 仍与 base 冲突",
+  };
+  const ciFixUnit = {
+    dispatch: { stage: "pr", ciFix: true, checks: failedChecks(pr) },
+    routeKey: "implement",
+    label: "修 CI",
+    failure: `修 CI Worker 已结束，但 PR CI 仍失败：${ciFailureSummary(pr)}`,
+  };
   if (prState === "OPEN" && mergeable === "CONFLICTING" && initialTasks.some((task) => task.status === "active"))
     return settleUnit(snapshot, initialTasks, initialUnit);
   if (prState === "OPEN" && mergeable === "CONFLICTING")
-    return settleUnit(
-      snapshot,
-      tasks.filter((task) => task.rebase === true),
-      {
-        dispatch: { stage: "pr", rebase: true },
-        routeKey: "implement",
-        label: "rebase 解冲突",
-        failure: "rebase Worker 已结束，但 PR 仍与 base 冲突",
-      },
-    );
+    return settleUnit(snapshot, rebaseTasks, rebaseUnit);
   if (prState === "OPEN" && mergeable === "MERGEABLE") {
+    if (tasks.some((task) => task.status === "active")) {
+      if (initialTasks.some((task) => task.status === "active"))
+        return settleUnit(snapshot, initialTasks, initialUnit);
+      if (rebaseTasks.some((task) => task.status === "active"))
+        return settleUnit(snapshot, rebaseTasks, rebaseUnit);
+      return settleUnit(snapshot, ciFixTasks, ciFixUnit);
+    }
     const ci = ciState(pr);
     if (ci.status === "running") return ciWaitAction(pr, snapshot.now);
     if (ci.status !== "failed") return { type: "finish" };
-    return settleUnit(snapshot, tasks.filter((task) => task.ciFix === true), {
-      dispatch: { stage: "pr", ciFix: true, checks: failedChecks(pr) },
-      routeKey: "implement",
-      label: "修 CI",
-      failure: `修 CI Worker 已结束，但 PR CI 仍失败：${ciFailureSummary(pr)}`,
-    });
+    return settleUnit(snapshot, ciFixTasks, ciFixUnit);
   }
   if (pr !== null && ["OPEN", "MERGED"].includes(prState)) return { type: "finish" };
   return settleUnit(snapshot, initialTasks, initialUnit);
@@ -1934,9 +1942,13 @@ export function dispatchTemplateValues(
   },
 ) {
   const ciChecks = action.checks ?? [];
-  const ciLogCommands = ciChecks
-    .map(({ runId }) => (runId === null ? null : `gh run view ${runId} --log-failed`))
-    .filter(Boolean);
+  const ciLogCommands = [
+    ...new Set(
+      ciChecks
+        .map(({ runId }) => (runId === null ? null : `gh run view ${runId} --log-failed`))
+        .filter(Boolean),
+    ),
+  ];
   return {
     FLOW_ID: flowId,
     ISSUE_URL: issue?.url,

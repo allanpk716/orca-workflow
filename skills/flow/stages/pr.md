@@ -17,7 +17,8 @@ findings>0, copy its finding summary lines (the `- [重要|次要]…（修复�
 lines directly below its marker) verbatim into the PR body; an old-format
 comment without summary lines lists its findings as before.
 
-After pushing and creating the PR, wait until `gh pr checks` reports at least one check，最多 3 分钟；if none appears, still report worker_done.
+After pushing and creating the PR, wait until `gh pr checks` reports at least
+one check (at most 3 minutes); if none appears, still report worker_done.
 
 放下的票：{{SKIPPED}}。如果不是「无」，PR 正文要有「放下的票」小节：
 列出这些票，说明它们保持打开、未在本 PR 实现。

@@ -536,7 +536,7 @@ Run `node --test 'test/*.test.mjs'` for L0 tests and
   lines total, with every line at most 120 Unicode characters. Keep one
   statement per line, except short guards such as `if (...) return x;`.
 - Each `SKILL.md`: at most 150 lines.
-- All markdown under `skills/`: at most 600 lines total.
+- All markdown under `skills/`: at most 650 lines total (ADR 0018).
 
 GitHub Actions runs the L0 tests and budget check on `ubuntu-latest` for every
 PR and push to `main`; macOS remains covered by the local pre-commit hook.

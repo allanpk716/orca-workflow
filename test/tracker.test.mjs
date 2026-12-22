@@ -101,7 +101,7 @@ test("githubTracker.getIssue：GraphQL 主限流进入整机冷却并记录恢�
     await assert.rejects(() => tracker.getIssue(7), (error) => {
       assert.equal(error.code, "github_cooldown");
       assert.equal(error.until, until);
-      assert.equal(error.message, "GitHub 限流冷却中，13:45 恢复");
+      assert.equal(error.message, "GitHub 限流冷却中，至 13:45 恢复");
       return true;
     });
     assert.deepEqual(calls, [

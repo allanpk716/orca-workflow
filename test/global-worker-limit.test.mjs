@@ -29,6 +29,8 @@ import {
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "global-worker-state-"));
+process.env.XDG_STATE_HOME = testState;
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
 function ticket(number) {

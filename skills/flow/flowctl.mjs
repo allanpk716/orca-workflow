@@ -1922,7 +1922,7 @@ export function verifyLayers(paths, flowctlDiff = "") {
   const has = (re) => paths.some((file) => re.test(file));
   const adapterDiff = /^[+-](?![+-]{2}).*\b(callOrca|callGh|callGit|captureTool|runProcess)\b/m.test(flowctlDiff);
   return {
-    l0: has(/^(skills\/flow\/(flowctl|tracker|tracker-github)\.mjs|install\.sh|uninstall\.sh|test\/)/),
+    l0: has(/^(skills\/flow\/(flowctl|tracker|tracker-github|state)\.mjs|install\.sh|uninstall\.sh|test\/)/),
     contract:
       has(/^(contract|test\/fixtures)\//) ||
       has(/^skills\/flow\/tracker(-github)?\.mjs$/) ||
@@ -3362,7 +3362,7 @@ async function statusCacheKey({ cwd = process.cwd(), git = callGit } = {}) {
   const output = await git(["rev-parse", "--git-common-dir"], { cwd });
   const commonDir = path.resolve(cwd, String(output).trim());
   const realPath = realpathOrResolved(commonDir);
-  return createHash("sha1").update(realPath).digest("hex");
+  return createHash("sha256").update(realPath).digest("hex").slice(0, 16);
 }
 
 function statusCacheFiles(key, { stateDir = flowStateDir() } = {}) {
@@ -3572,7 +3572,7 @@ function createTracker(kind, options = {}) {
     if (typeof write !== "function") continue;
     wrapped[method] = async (...args) => {
       const result = await write.apply(tracker, args);
-      await invalidateStatusCache(options);
+      await invalidateStatusCache(options).catch(() => {});
       return result;
     };
   }

@@ -22,6 +22,8 @@ const routes = parseRoutes(ROUTE_TABLE_TEXT);
 const runList = json("orca-run-list-flow.json");
 const runShow = json("orca-run-show-flow.json");
 const workerList = json("orca-worker-list-flow.json");
+const testState = trackedMkdtempSync(join(tmpdir(), "flow-resume-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function flow(overrides = {}) {
   return {

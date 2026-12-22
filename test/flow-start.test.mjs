@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { adoptPlan, runStart } from "../skills/flow/flowctl.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-start-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function issue(labels, state = "OPEN") {
   return { number: 12, state, labels, title: "Existing issue", url: "https://example.test/issues/12" };
@@ -159,4 +165,56 @@ test("GitHub adopt labels one issue with comma-separated labels", async () => {
   );
   assert.deepEqual(launches, [[12, "https://example.test/issues/12", "/worktrees/flow-12", { routes: {} }]]);
   assert.equal(lines.includes("Issue: https://example.test/issues/12"), true);
+});
+
+test("GitHub 写成功后缓存作废失败不把写当失败", async () => {
+  const ghCalls = [];
+  const launches = [];
+  const existingIssue = {
+    ...issue(["bug"]),
+    body: "正文",
+    comments: [],
+  };
+  const gh = async (args) => {
+    ghCalls.push(args);
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(existingIssue);
+    return "";
+  };
+  const git = async (args) => {
+    if (args[0] === "rev-parse" && args[1] === "--git-common-dir") throw new Error("cache key failed");
+    if (args[0] === "worktree" && args[1] === "list")
+      return "worktree /worktrees/flow-12\nbranch refs/heads/flow-12\n";
+    return "";
+  };
+  const originalLog = console.log;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const lines = [];
+  console.log = (...values) => lines.push(values.map(String).join(" "));
+  process.stdout.write = (value) => {
+    lines.push(String(value));
+    return true;
+  };
+  try {
+    await runStart("adopt", ["12"], {
+      trackerSetting: { kind: "github", scope: "local" },
+      git,
+      gh,
+      orca: async () => ({ worktree: "/worktrees/flow-12" }),
+      launch: async (...args) => launches.push(args),
+      preflight: async () => ({ routes: { routes: {} }, root: "/repo", text: "Routes\n" }),
+    });
+  } finally {
+    console.log = originalLog;
+    process.stdout.write = originalWrite;
+  }
+
+  assert.deepEqual(
+    ghCalls.filter((args) => args[0] === "issue" && (args[1] === "edit" || args[1] === "comment")),
+    [
+      ["issue", "edit", "12", "--add-label", "flow:fix,flow:active,stage:diagnose"],
+      ["issue", "comment", "12", "--body", "<!-- flow:base-branch=main -->"],
+    ],
+  );
+  assert.deepEqual(launches, [[12, "https://example.test/issues/12", "/worktrees/flow-12", { routes: {} }]]);
+  assert.equal(lines.includes("Flow ID: 12"), true);
 });

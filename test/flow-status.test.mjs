@@ -26,6 +26,9 @@ import {
 } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
+const testState = trackedMkdtempSync(join(tmpdir(), "flow-status-state-"));
+process.env.XDG_STATE_HOME = testState;
+
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
 }
@@ -501,7 +504,7 @@ test("statusModel：超过 120s 的刷新锁视为陈旧并可接管", async () 
       .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length;
     const before = listCalls();
     const cacheDirectory = join(state, "orca-workflow", "status-cache");
-    const key = createHash("sha1").update(realpathSync(commonDir)).digest("hex");
+    const key = createHash("sha256").update(realpathSync(commonDir)).digest("hex").slice(0, 16);
     assert.equal(existsSync(join(cacheDirectory, `${key}.json`)), true);
     const lock = join(cacheDirectory, `${key}.lock`);
     mkdirSync(lock);
@@ -535,7 +538,7 @@ test("statusModel：无缓存且锁被持有时最多等 30s 后直查且不写�
     };
     const cacheDirectory = join(state, "orca-workflow", "status-cache");
     mkdirSync(cacheDirectory, { recursive: true });
-    const key = createHash("sha1").update(realpathSync(commonDir)).digest("hex");
+    const key = createHash("sha256").update(realpathSync(commonDir)).digest("hex").slice(0, 16);
     const lock = join(cacheDirectory, `${key}.lock`);
     mkdirSync(lock);
     writeFileSync(join(lock, "token"), "held-token");
@@ -587,8 +590,10 @@ test("statusModel：同一仓库的不同 worktree 共用状态缓存", async ()
     const first = await statusModel(options(worktreeA));
     const second = await statusModel(options(worktreeB));
 
+    const key = createHash("sha256").update(realpathSync(commonDir)).digest("hex").slice(0, 16);
     assert.deepEqual(first.cache, { generatedAt: 0 });
     assert.deepEqual(second.cache, { generatedAt: 0 });
+    assert.deepEqual(readdirSync(join(state, "orca-workflow", "status-cache")), [`${key}.json`]);
     assert.equal(
       io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length,
       2,

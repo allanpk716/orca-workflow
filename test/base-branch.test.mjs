@@ -17,6 +17,9 @@ import {
 } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-base-state-"));
+process.env.XDG_STATE_HOME = testState;
+
 function runGit(args, cwd) {
   const run = spawnSync("git", args, { cwd, encoding: "utf8" });
   if (run.error) throw run.error;

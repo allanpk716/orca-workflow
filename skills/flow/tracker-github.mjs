@@ -194,17 +194,21 @@ async function clearCooldownMarker(stateDir, expected) {
   await fs.rm(cooldownFile(stateDir), { force: true });
 }
 
-export function githubCooldownMessage(marker) {
+function cooldownClock(marker) {
   const clock = new Date(marker.until).toLocaleTimeString("sv-SE", {
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
   });
-  return `GitHub 限流冷却中，${clock} 恢复`;
+  return clock;
+}
+
+export function githubCooldownMessage(marker) {
+  return `GitHub 限流冷却中，${cooldownClock(marker)} 恢复`;
 }
 
 function cooldownError(marker) {
-  return Object.assign(new Error(githubCooldownMessage(marker)), {
+  return Object.assign(new Error(`GitHub 限流冷却中，至 ${cooldownClock(marker)} 恢复`), {
     code: "github_cooldown",
     until: marker.until,
   });

@@ -11,6 +11,8 @@ import { trackedMkdtemp, trackedMkdtempSync } from "./helpers/tempdir.mjs";
 
 const run = (overrides = {}) => ({ stdout: "", stderr: "", code: 0, signal: null, error: null, ...overrides });
 const transientFailure = () => run({ code: 1, stderr: "orchestration read failed: previous worker still exiting" });
+const testState = await trackedMkdtemp(join(tmpdir(), "wait-retry-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function recorder(runs) {
   const calls = [];
@@ -155,7 +157,7 @@ test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
 
     assert.equal(result.status, 75);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "GitHub 限流冷却中，14:30 恢复\n");
+    assert.equal(result.stderr, "GitHub 限流冷却中，至 14:30 恢复\n");
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;

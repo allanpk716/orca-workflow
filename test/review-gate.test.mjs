@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -16,6 +18,10 @@ import {
   resolveGatePlan,
 } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "review-gate-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function snapshot({ flow, ...overrides } = {}) {
   return {

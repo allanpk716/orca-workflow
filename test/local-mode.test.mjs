@@ -272,8 +272,14 @@ async function dispatchEnvironment(root, gitLog) {
     ].join("\n"),
   );
   for (const name of ["gh", "orca", "git"]) await fs.chmod(path.join(bin, name), 0o755);
+  const routes = path.join(root, "dispatch-routes");
+  await fs.writeFile(routes, ROUTE_TABLE_TEXT, "utf8");
   return {
     ...process.env,
+    HOME: path.join(root, "dispatch-home"),
+    XDG_CONFIG_HOME: path.join(root, "dispatch-config"),
+    XDG_STATE_HOME: path.join(root, "dispatch-state"),
+    FLOW_ROUTES_FILE: routes,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     GIT_LOG: gitLog,
     SPEC_LOG: specLog,

@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { join } from "node:path";
+import os from "node:os";
+import test from "node:test";
+
+import { createGithubApi, readGithubBudget } from "../skills/flow/github-api.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+test("github-api.rest：同一路径第二次带 ETag 返回 304 且不新增花费日志", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-etag-"));
+  const github = fakeGithub({ owner: "allan", name: "workflow" });
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+  const path = "/repos/allan/workflow/issues?state=all&per_page=1";
+
+  const first = await api.rest(path);
+  const second = await api.rest(path, { etag: first.etag });
+
+  assert.equal(second.status, 304);
+  assert.equal(second.body, null);
+  assert.deepEqual(
+    github.requests.map(({ kind, status }) => ({ kind, status })),
+    [{ kind: "rest", status: 200 }, { kind: "rest", status: 304 }],
+  );
+  const usage = await fs.readFile(join(stateDir, "github-usage.jsonl"), "utf8");
+  assert.equal(usage.trim().split("\n").length, 1);
+  assert.equal(github.state.rateLimit.core.remaining, 4999);
+});
+
+test("github-api：每个读响应更新预算，recordRoundCost 写入本轮花费", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-budget-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+
+  await api.rest("/repos/o/r/issues");
+  await api.recordRoundCost(3);
+
+  const budget = JSON.parse(await fs.readFile(join(stateDir, "github-budget.json"), "utf8"));
+  assert.equal(budget.version, 1);
+  assert.equal(budget.lastRoundCost, 3);
+  assert.equal(budget.buckets.core.remaining, 4999);
+  assert.equal(budget.buckets.core.reset, 1_900_000_000_000);
+  assert.equal(budget.buckets.core.observedAt, 1_000);
+  assert.deepEqual(readGithubBudget({ stateDir }), budget);
+  assert.equal(readGithubBudget({ stateDir: join(stateDir, "missing") }), null);
+});
+
+test("github-api：剩余额度为 0 时写入冷却，冷却中除 rate_limit 外不发请求", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-cooldown-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+  github.state.rateLimit.core.remaining = 0;
+
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, 1_900_000_000_000);
+    return true;
+  });
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    return true;
+  });
+  assert.equal(github.requests.length, 1);
+
+  await assert.rejects(() => api.rest("/rate_limit"), (error) => error.code === "github_cooldown");
+  assert.equal(github.requests.length, 2);
+  assert.deepEqual(github.requests.map((request) => request.path), ["/repos/o/r/issues", "/rate_limit"]);
+});
+
+test("github-api：HTTP 429 优先使用 reset，缺失时使用 Retry-After", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-retry-after-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+  github.state.force = {
+    status: 403,
+    headers: { "x-ratelimit-reset": "60" },
+    noRateHeaders: true,
+  };
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, 60_000);
+    return true;
+  });
+
+  const retryStateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-retry-later-"));
+  const retryGithub = fakeGithub();
+  const retryApi = createGithubApi({ ...retryGithub, stateDir: retryStateDir, now: () => 1_000 });
+  retryGithub.state.force = { status: 429, headers: { "retry-after": "30" }, noRateHeaders: true };
+
+  await assert.rejects(() => retryApi.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, 31_000);
+    return true;
+  });
+});
+
+test("github-api：401、网络错误、其他 HTTP 错误使用共享错误码和文案", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-errors-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+
+  github.state.force = { status: 401, headers: {}, noRateHeaders: true };
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_auth");
+    assert.equal(error.message, "GitHub token 无效或已过期：运行 gh auth login");
+    return true;
+  });
+
+  github.state.force = { status: 500, headers: {}, noRateHeaders: true };
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_http");
+    assert.equal(error.message, "GitHub 请求失败：HTTP 500 /repos/o/r/issues");
+    return true;
+  });
+
+  github.state.force = null;
+  github.state.networkError = new Error("fetch failed: ghp_SECRET_TOKEN");
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_network");
+    assert.equal(error.message, "GitHub 请求失败：fetch failed: ***");
+    return true;
+  });
+});
+
+test("github-api：token 不出现在报错、花费日志或预算文件里", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-sanitize-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000, command: "status" });
+  await api.rest("/repos/o/r/issues?token=github_pat_SECRET_TOKEN");
+  github.state.networkError = new Error("connection reset by ghp_SECRET_TOKEN");
+
+  await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
+    assert.equal(error.code, "github_network");
+    assert.doesNotMatch(error.message, /ghp_SECRET_TOKEN/);
+    return true;
+  });
+  for (const file of ["github-usage.jsonl", "github-budget.json"]) {
+    const text = await fs.readFile(join(stateDir, file), "utf8");
+    assert.doesNotMatch(text, /SECRET_TOKEN|github_pat_|ghp_/);
+  }
+});
+
+test("github-api.repo：repo set-default 有输出时优先使用，否则解析 origin", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-repo-"));
+  const github = fakeGithub({ owner: "origin", name: "repo" });
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+
+  assert.deepEqual(await api.repo(), { host: "github.com", owner: "origin", name: "repo" });
+  github.state.defaultRepo = "https://github.com/default/repo.git";
+  const defaulted = createGithubApi({ ...github, stateDir, now: () => 1_000 });
+  assert.deepEqual(await defaulted.repo(), { host: "github.com", owner: "default", name: "repo" });
+
+  const unsupportedGithub = fakeGithub();
+  const unsupported = createGithubApi({ ...unsupportedGithub, stateDir, now: () => 1_000 });
+  unsupportedGithub.state.defaultRepo = "https://ghe.example/owner/repo.git";
+  await assert.rejects(() => unsupported.repo(), (error) => {
+    assert.equal(error.code, "github_host_unsupported");
+    assert.equal(error.message, "暂只支持 github.com（当前 host：ghe.example）");
+    return true;
+  });
+});
+
+test("github-api.graphql：要求 rateLimit 并把 cost 写进花费日志", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-graphql-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000, command: "status" });
+  const query = "query { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { name } }";
+
+  const data = await api.graphql(query, { owner: "o", name: "r" });
+  assert.equal(data.rateLimit.cost, 1);
+
+  const lines = (await fs.readFile(join(stateDir, "github-usage.jsonl"), "utf8")).trim().split("\n");
+  assert.equal(lines.length, 1);
+  assert.deepEqual(JSON.parse(lines[0]), {
+    at: new Date(1_000).toISOString(),
+    repo: "o/r",
+    kind: "graphql",
+    path: null,
+    status: 200,
+    cost: 1,
+    remaining: 4999,
+    reset: 1_900_000_000_000,
+    command: "status",
+  });
+  await assert.rejects(() => api.graphql("query { repository { name } }"), /rateLimit/);
+  assert.equal(github.requests.length, 1);
+});
+
+test("github-api：花费日志超过 5000 行时截掉最旧的", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-usage-trim-"));
+  const github = fakeGithub();
+  const api = createGithubApi({ ...github, stateDir, now: () => 1_000, command: "status" });
+  const oldLines = Array.from({ length: 5000 }, (_, index) => JSON.stringify({ at: index, old: true }));
+  await fs.mkdir(stateDir, { recursive: true });
+  await fs.writeFile(join(stateDir, "github-usage.jsonl"), `${oldLines.join("\n")}\n`);
+
+  await api.rest("/repos/o/r/issues");
+  const lines = (await fs.readFile(join(stateDir, "github-usage.jsonl"), "utf8")).trim().split("\n");
+  assert.equal(lines.length, 5000);
+  assert.equal(JSON.parse(lines[0]).old, true);
+  assert.equal(JSON.parse(lines.at(-1)).path, "/repos/o/r/issues");
+});
+
+test("github-api：每个进程只取一次 token 和仓库信息", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-token-once-"));
+  const github = fakeGithub();
+  const ghCalls = [];
+  const gh = async (args, options) => {
+    ghCalls.push(args);
+    return github.gh(args, options);
+  };
+  const api = createGithubApi({ gh, fetch: github.fetch, stateDir, now: () => 1_000 });
+
+  await api.rest("/repos/o/r/issues");
+  await api.rest("/repos/o/r/pulls");
+  await api.graphql("query { rateLimit { cost remaining resetAt } }");
+
+  assert.equal(ghCalls.filter((args) => args[0] === "auth" && args[1] === "token").length, 1);
+  assert.equal(ghCalls.filter((args) => args[0] === "repo").length, 2);
+});
+
+test("fake-github：写命令修改同一份 state，并暴露同一个 fetch", async () => {
+  const github = fakeGithub({ owner: "o", name: "r" });
+  assert.equal(github.gh.fetch, github.fetch);
+
+  const issueUrl = await github.gh([
+    "issue", "create", "--title", "新票", "--body", "正文", "--label", "flow:active", "--parent", "2",
+    "--blocked-by", "3",
+  ]);
+  await github.gh(["issue", "comment", "1", "--body", "评论"]);
+  await github.gh(["label", "create", "needs-triage"]);
+  await github.gh(["issue", "edit", "1", "--add-label", "needs-triage"]);
+  await github.gh(["api", "-X", "PATCH", "repos/o/r/issues/comments/9000", "-f", "body=改过"]);
+  await github.gh(["issue", "close", "1"]);
+  const pullUrl = await github.gh([
+    "pr", "create", "--base", "main", "--head", "feature", "--title", "PR", "--body", "正文",
+  ]);
+  await github.gh(["pr", "merge", "2", "--squash"]);
+
+  assert.equal(issueUrl, "https://github.com/o/r/issues/1");
+  assert.equal(pullUrl, "https://github.com/o/r/pull/2");
+  assert.equal(github.state.issues[0].title, "新票");
+  assert.equal(github.state.issues[0].comments[0].body, "改过");
+  assert.equal(github.state.issues[0].state, "CLOSED");
+  assert.deepEqual(github.state.labels, ["needs-triage"]);
+  assert.equal(github.state.pulls[0].state, "MERGED");
+});
+
+test("github-api：token 原样只放内存，用于 Authorization 头", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-token-header-"));
+  const github = fakeGithub({ token: "ghp_RAW_TOKEN" });
+  const authorizations = [];
+  const fetch = async (url, init = {}) => {
+    authorizations.push(init.headers.Authorization);
+    return github.fetch(url, init);
+  };
+  const api = createGithubApi({ gh: github.gh, fetch, stateDir, now: () => 1_000 });
+
+  await api.rest("/repos/o/r/issues");
+
+  assert.deepEqual(authorizations, ["Bearer ghp_RAW_TOKEN"]);
+});

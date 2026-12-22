@@ -1,16 +1,16 @@
 // GitHub Tracker 适配器：gh 调用全部收在这里。命令与适配层改造前的 flowctl 保持一致，
 // 注入的 gh mock 与用户可见行为因此不变（Flow #91）。
 
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import fs from "node:fs/promises";
-import path from "node:path";
-
+import {
+  clearCooldownMarker,
+  cooldownError,
+  establishCooldown,
+  githubCooldownMessage,
+  readCooldownMarker,
+} from "./github-api.mjs";
 import { flowStateDir } from "./state.mjs";
 
 const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
-const GITHUB_COOLDOWN_FILE = "github-cooldown.json";
-const COOLDOWN_MAX_DELAY_MS = 15 * 60_000;
 
 function trackerFailure(message, fix) {
   return Object.assign(new Error(message), { fix });
@@ -121,10 +121,6 @@ function issueRow(row, withComments = false) {
   return { ...base, body: row?.body ?? null, comments: (row?.comments ?? []).map(commentShape) };
 }
 
-function firstErrorLine(error) {
-  return String(error?.message ?? "").split(/\r?\n/)[0];
-}
-
 function isRateLimitError(error) {
   return String(error?.message ?? "").split(/\r?\n/).some((line) =>
     /api rate limit (already )?exceeded/i.test(line)
@@ -138,125 +134,11 @@ function isRateLimitCommand(args) {
   return args?.[0] === "api" && args?.[1] === "rate_limit";
 }
 
-function cooldownFile(stateDir) {
-  return path.join(stateDir, GITHUB_COOLDOWN_FILE);
-}
-
-function normalizeCooldownMarker(value, { activeOnly = true, now = Date.now } = {}) {
-  const until = Number(value?.until);
-  if (!Number.isFinite(until)) return null;
-  if (activeOnly && until <= now()) return null;
-  const level = Number(value?.level);
-  return {
-    until,
-    level: Number.isFinite(level) && level >= 0 ? Math.floor(level) : 0,
-    reason: value?.reason ?? "",
-  };
-}
-
-function readCooldownMarker({ stateDir = flowStateDir(), now = Date.now, activeOnly = true } = {}) {
-  let text = null;
-  try {
-    text = readFileSync(cooldownFile(stateDir), "utf8");
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  if (text === null) return null;
-  try {
-    return normalizeCooldownMarker(JSON.parse(text), { activeOnly, now });
-  } catch {
-    return null;
-  }
-}
-
 export function readGithubCooldown(options = {}) {
   return readCooldownMarker(options);
 }
 
-async function writeCooldownMarker(marker, stateDir) {
-  const file = cooldownFile(stateDir);
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const temporary = path.join(path.dirname(file), `.github-cooldown-${randomUUID()}.json`);
-  await fs.writeFile(temporary, `${JSON.stringify(marker)}\n`, "utf8");
-  try {
-    await fs.rename(temporary, file);
-  } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
-async function clearCooldownMarker(stateDir, expected) {
-  if (expected !== undefined) {
-    const current = readCooldownMarker({ stateDir, activeOnly: false });
-    if (current === null || current.until !== expected.until) return;
-  }
-  await fs.rm(cooldownFile(stateDir), { force: true });
-}
-
-function cooldownClock(marker) {
-  const clock = new Date(marker.until).toLocaleTimeString("sv-SE", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  return clock;
-}
-
-export function githubCooldownMessage(marker) {
-  return `GitHub 限流冷却中，${cooldownClock(marker)} 恢复`;
-}
-
-function cooldownError(marker) {
-  return Object.assign(new Error(`GitHub 限流冷却中，至 ${cooldownClock(marker)} 恢复`), {
-    code: "github_cooldown",
-    until: marker.until,
-  });
-}
-
-function latestDepletedReset(value) {
-  const resources = value?.resources;
-  if (resources === null || typeof resources !== "object") return null;
-  let latest = null;
-  for (const bucket of Object.values(resources)) {
-    if (Number(bucket?.remaining) !== 0) continue;
-    const reset = Number(bucket?.reset);
-    if (Number.isFinite(reset) && (latest === null || reset > latest)) latest = reset;
-  }
-  return latest === null ? null : latest * 1000;
-}
-
-function retryAfterMs(error) {
-  const seconds = Number(/retry-after\s*[:=]\s*(\d+)/i.exec(String(error?.message ?? ""))?.[1]);
-  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
-}
-
-async function establishCooldown(error, { gh, stateDir, now, skipRateLimitProbe = false }) {
-  const previous = readCooldownMarker({ stateDir, now, activeOnly: false });
-  const reason = firstErrorLine(error);
-  let until = null;
-  if (!skipRateLimitProbe) {
-    try {
-      until = latestDepletedReset(JSON.parse(await gh(["api", "rate_limit"])));
-    } catch {
-      until = null;
-    }
-  }
-  if (until === null) {
-    const retryAfter = retryAfterMs(error);
-    if (retryAfter !== null) {
-      until = now() + retryAfter;
-    } else {
-      const level = previous?.level ?? 0;
-      until = now() + Math.min(60_000 * 2 ** level, COOLDOWN_MAX_DELAY_MS);
-      await writeCooldownMarker({ until, level: level + 1, reason }, stateDir);
-      return { until, level: level + 1, reason };
-    }
-  }
-  const marker = { until, level: previous?.level ?? 0, reason };
-  await writeCooldownMarker(marker, stateDir);
-  return marker;
-}
+export { githubCooldownMessage };
 
 function createGuardedGh({ gh, stateDir, now }) {
   let cooldownProbe = null;

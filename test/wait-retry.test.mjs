@@ -182,20 +182,31 @@ test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
   const state = trackedMkdtempSync(join(tmpdir(), "wait-cooldown-cli-"));
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
-  const until = new Date(2027, 0, 1, 14, 30).getTime();
+  // until 取未来时间，期望文案按本地时区动态生成，避免写死日期过期后测试失效。
+  const cooldownUntil = new Date(Date.now() + 3_600_000);
+  const until = cooldownUntil.getTime();
+  const hhmm = `${String(cooldownUntil.getHours()).padStart(2, "0")}:${String(cooldownUntil.getMinutes()).padStart(2, "0")}`;
   try {
     const markerFile = join(state, "orca-workflow", "github-cooldown.json");
     mkdirSync(dirname(markerFile), { recursive: true });
     writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    // 子进程的 tracker 选择读 git config；注入隔离的 global 配置，不依赖本机是否选过 Tracker。
+    const gitConfig = join(state, "git-config");
+    writeFileSync(gitConfig, "[flow]\n\ttracker = github\n");
     const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
     const result = spawnSync(process.execPath, [flowctl, "issue", "show", "7"], {
       encoding: "utf8",
-      env: { ...process.env, XDG_STATE_HOME: state },
+      env: {
+        ...process.env,
+        XDG_STATE_HOME: state,
+        GIT_CONFIG_GLOBAL: gitConfig,
+        GIT_CONFIG_SYSTEM: "/dev/null",
+      },
     });
 
     assert.equal(result.status, 75);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "GitHub 限流冷却中，至 14:30 恢复\n");
+    assert.equal(result.stderr, `GitHub 限流冷却中，至 ${hhmm} 恢复\n`);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;

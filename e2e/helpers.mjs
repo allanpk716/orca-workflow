@@ -8,7 +8,9 @@ const execFileAsync = promisify(execFile);
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 export const FLOWCTL = path.join(REPO_ROOT, "skills/flow/flowctl.mjs");
-export const TOY_REPO = process.env.FLOW_E2E_TOY_REPO || "/Volumes/Datas/orca/orca-workflow-toy";
+export const TOY_REPO = path.resolve(
+  process.env.FLOW_E2E_TOY_REPO || "/Volumes/Datas/orca/orca-workflow-toy",
+);
 export const TOY_GITHUB = "allanpk716/orca-workflow-toy";
 export const PRESET_REPLY = "按 issue 正文里的预设回答决定，不要再问，直接定稿；只建 1 张票。";
 

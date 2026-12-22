@@ -53,3 +53,17 @@ test("toyRepoProblem：HTTPS 和 SSH 形式的 toy origin 都通过", async () =
     assert.equal(await toyRepoProblem(repo), null, origin);
   }
 });
+
+test("FLOW_E2E_TOY_REPO 相对路径会解析成绝对路径", async () => {
+  const repo = await tempDir();
+  const previous = process.env.FLOW_E2E_TOY_REPO;
+  process.env.FLOW_E2E_TOY_REPO = path.relative(process.cwd(), repo);
+  try {
+    const helpers = await import("../e2e/helpers.mjs?relative-toy-repo");
+    assert.equal(helpers.TOY_REPO, repo);
+    assert.ok((await helpers.toyRepoProblem()).includes(repo));
+  } finally {
+    if (previous === undefined) delete process.env.FLOW_E2E_TOY_REPO;
+    else process.env.FLOW_E2E_TOY_REPO = previous;
+  }
+});

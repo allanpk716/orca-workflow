@@ -163,6 +163,34 @@ export function readGithubBudget({ stateDir = flowStateDir(), now = Date.now } =
   return normalizeBudget(readJsonFile(budgetFile(stateDir), null));
 }
 
+export function throttledInterval(baseMs, budget, now = Date.now) {
+  const base = Number(baseMs);
+  const timestamp = Number(now());
+  const roundCost = Math.max(1, Number(budget?.lastRoundCost));
+  if (!Number.isFinite(base) || base < 0 || !Number.isFinite(timestamp)) return null;
+  if (!Number.isFinite(roundCost)) return null;
+
+  let selected = null;
+  for (const [bucket, value] of Object.entries(budget?.buckets ?? {})) {
+    const limit = Number(value?.limit);
+    const remaining = Number(value?.remaining);
+    const reset = Number(value?.reset);
+    if (![limit, remaining, reset].every(Number.isFinite)) continue;
+    if (remaining >= limit * 0.2) continue;
+    const rate = remaining / (reset - timestamp);
+    const intervalMs = Math.max(base, rate > 0 ? roundCost / rate : Number.POSITIVE_INFINITY);
+    if (selected === null || intervalMs > selected.intervalMs) {
+      selected = {
+        intervalMs,
+        bucket,
+        percent: Math.floor((remaining / limit) * 100),
+        resetAt: reset,
+      };
+    }
+  }
+  return selected;
+}
+
 function epochSeconds(value) {
   if (value === null || value === undefined) return null;
   const seconds = Number(value);

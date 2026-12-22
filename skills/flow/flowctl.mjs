@@ -16,6 +16,7 @@ import {
   trackerMenuLines,
 } from "./tracker.mjs";
 import { githubCooldownMessage, readGithubCooldown } from "./tracker-github.mjs";
+import { readGithubBudget, throttledInterval } from "./github-api.mjs";
 import { flowStateDir } from "./state.mjs";
 
 export { flowStateDir };
@@ -1792,6 +1793,7 @@ export async function waitWithHumanTickets({
   timeoutMs,
   check,
   checkTickets,
+  pollIntervalMs = HUMAN_TICKET_POLL_MS,
   sleep = async () => {},
   now = Date.now,
 }) {
@@ -1799,7 +1801,7 @@ export async function waitWithHumanTickets({
   const startedAt = now();
   while (now() - startedAt < timeoutMs) {
     const elapsedBefore = now() - startedAt;
-    const segmentMs = Math.min(HUMAN_TICKET_POLL_MS, timeoutMs - elapsedBefore);
+    const segmentMs = Math.min(Number(pollIntervalMs), timeoutMs - elapsedBefore);
     const result = await check(segmentMs);
     if (result.type !== "timeout") return result;
     const tickets = await checkTickets(humanTickets).catch(() => []);
@@ -3515,6 +3517,7 @@ function emptyStatusModel(cooldown = null) {
     completed: [],
     cooldown,
     cache: null,
+    throttle: null,
   };
 }
 
@@ -3777,6 +3780,7 @@ async function replayStatusModel(selectedTracker, cache, io, cooldown = null) {
       ...model,
       cooldown: cooldown === null ? null : { until: cooldown.until },
       cache: { generatedAt: cache.generatedAt },
+      throttle: null,
     };
   } catch (error) {
     if (error?.code !== "github_cooldown") throw error;
@@ -3822,6 +3826,13 @@ function trackerMenuActions() {
   });
 }
 
+function withGithubThrottle(model, baseMs, now) {
+  return {
+    ...model,
+    throttle: model.cooldown === null ? throttledInterval(baseMs, readGithubBudget({ now }), now) : null,
+  };
+}
+
 export async function statusModel({
   orca = callOrca,
   gh = callGh,
@@ -3858,26 +3869,27 @@ export async function statusModel({
 
     const timestamp = Number(now());
     const ttlMs = await statusCacheTtl({ routes, readRoutes });
+    const throttle = (model) => withGithubThrottle(model, ttlMs, now);
     const fresh = cache !== null && timestamp - cache.generatedAt < ttlMs;
     if (fresh) {
-      return replayStatusModel(selectedTracker, cache, io);
+      return throttle(await replayStatusModel(selectedTracker, cache, io));
     }
 
     const lock = await acquireStatusLock(key, { now });
     if (lock !== null) {
-      return refreshStatusModel(selectedTracker, key, cache, io, timestamp, lock, now);
+      return throttle(await refreshStatusModel(selectedTracker, key, cache, io, timestamp, lock, now));
     }
 
     if (cache !== null) {
-      return replayStatusModel(selectedTracker, cache, io);
+      return throttle(await replayStatusModel(selectedTracker, cache, io));
     }
 
     for (let attempt = 0; attempt <= 30; attempt += 1) {
       const waited = await readStatusCache(key);
-      if (waited !== null) return replayStatusModel(selectedTracker, waited, io);
+      if (waited !== null) return throttle(await replayStatusModel(selectedTracker, waited, io));
       const taken = await acquireStatusLock(key, { now });
       if (taken !== null) {
-        return refreshStatusModel(selectedTracker, key, null, io, Number(now()), taken, now);
+        return throttle(await refreshStatusModel(selectedTracker, key, null, io, Number(now()), taken, now));
       }
       const current = Number(now());
       if (attempt === 30 || current - timestamp >= STATUS_CACHE_WAIT_MS) break;
@@ -3887,7 +3899,7 @@ export async function statusModel({
     const directGeneratedAt = Number(now());
     try {
       const model = await collectStatusModel(selectedTracker, io);
-      return { ...model, cooldown: null, cache: { generatedAt: directGeneratedAt } };
+      return throttle({ ...model, cooldown: null, cache: { generatedAt: directGeneratedAt } });
     } catch (error) {
       if (error?.code === "github_cooldown") return emptyStatusModel({ until: error.until });
       throw error;
@@ -3895,7 +3907,7 @@ export async function statusModel({
   }
 
   const model = await collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue });
-  return { ...model, cooldown: null, cache: null };
+  return { ...model, cooldown: null, cache: null, throttle: null };
 }
 
 async function collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue }) {
@@ -4028,9 +4040,25 @@ function githubDataAgeMessage(cache, now) {
   return `GitHub 数据 ${Math.floor(seconds / 60)} 分钟前`;
 }
 
+function githubThrottleClock(value) {
+  return new Date(value).toLocaleTimeString("sv-SE", { hour12: false, hour: "2-digit", minute: "2-digit" });
+}
+
+function throttleIntervalText(intervalMs) {
+  const seconds = Math.ceil(Number(intervalMs) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 1) return "?";
+  return seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
+}
+
+function githubThrottleMessage(throttle) {
+  return `GitHub 额度偏低（${throttle.bucket} 剩 ${Math.floor(Number(throttle.percent))}%，` +
+    `${githubThrottleClock(throttle.resetAt)} 重置），刷新放慢到每 ${throttleIntervalText(throttle.intervalMs)}`;
+}
+
 export function renderStatusText(model, { numbered = true, now = Date.now() } = {}) {
   const lines = [];
   if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
+  else if (model.throttle != null) lines.push(githubThrottleMessage(model.throttle));
   if (model.cache != null) lines.push(githubDataAgeMessage(model.cache, now));
   const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
   const actionLine = (item) => {
@@ -4213,6 +4241,7 @@ export function renderWatch(model, { now = Date.now(), interval = "60s", color =
   const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
   const lines = [];
   if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
+  else if (model.throttle != null) lines.push(githubThrottleMessage(model.throttle));
   if (model.cache != null) lines.push(githubDataAgeMessage(model.cache, now));
   lines.push(paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color));
   const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);
@@ -4949,6 +4978,9 @@ export async function runWait(
     ? []
     : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, waitLimitMs);
+  const humanThrottle = tracker.kind === "github"
+    ? throttledInterval(HUMAN_TICKET_POLL_MS, readGithubBudget({ now }), now)
+    : null;
   const result = globallyQueued
     ? await waitGlobalQueue({
         flowId,
@@ -4969,6 +5001,7 @@ export async function runWait(
         check: waitCheck,
         checkTickets: async (tickets) =>
           (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+        pollIntervalMs: humanThrottle?.intervalMs ?? HUMAN_TICKET_POLL_MS,
         sleep,
       });
   if (result.type === "messages") {
@@ -5000,6 +5033,7 @@ export async function runWatchLoop({
   status = watchStatus,
   sleep = delay,
   print = console.log,
+  now = Date.now,
 } = {}) {
   const intervalMs = parseDurationMs((await readRoutes()).routes.watchInterval);
   for (;;) {
@@ -5008,7 +5042,8 @@ export async function runWatchLoop({
     } catch (error) {
       print(`\x1b[2J\x1b[H${localTime()} 查询失败：${String(error.message).split("\n")[0]}`);
     }
-    await sleep(intervalMs);
+    const throttle = throttledInterval(intervalMs, readGithubBudget({ now }), now);
+    await sleep(throttle?.intervalMs ?? intervalMs);
   }
 }
 

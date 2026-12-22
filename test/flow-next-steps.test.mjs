@@ -371,6 +371,7 @@ test("statusModel exposes running Flow metadata and stage start time", async () 
     waiting: { items: [], more: 0, error: null },
     completed: [],
     cooldown: null,
+    throttle: null,
   });
 });
 

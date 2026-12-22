@@ -319,6 +319,7 @@ test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横
       completed: [],
       cooldown: { until },
       cache: null,
+      throttle: null,
     });
     assert.equal(io.calls.some((call) => call.tool === "gh"), false);
     assert.deepEqual(renderStatusText(model), ["GitHub 限流冷却中，15:30 恢复", "无需操作"]);

@@ -2047,6 +2047,7 @@ const trackerFor = (gh = callGh) => {
   return commandTracker ?? createTracker("github", { cwd: process.cwd(), gh, git: callGit });
 };
 const callGit = captureTool("git");
+const callSsh = captureTool("ssh");
 
 async function bindCommandTracker() {
   const setting = await readTrackerSetting({ cwd: process.cwd(), git: callGit });
@@ -2085,14 +2086,52 @@ async function insideGitRepository({ cwd, git }) {
   }
 }
 
-function ghCannotIdentifyRepository(error) {
-  const message = String(error?.message ?? "");
-  return (
-    message.includes("no git remotes found") ||
-    message.includes(
-      "none of the git remotes configured for this repository point to a known GitHub host",
-    )
+function parseGitRemoteUrl(remoteUrl) {
+  const text = String(remoteUrl ?? "").trim();
+  const url = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/?#]+@)?([^/?:#]+)/i.exec(text);
+  if (url !== null) {
+    return { host: url[2].toLowerCase(), resolvesThroughSsh: url[1].toLowerCase() === "ssh" };
+  }
+  const scpLike = /^(?:[^@/:?#]+@)?([^/:?#]+)(?::|\/)/.exec(text);
+  if (scpLike !== null) {
+    return { host: scpLike[1].toLowerCase(), resolvesThroughSsh: true };
+  }
+  return { host: "", resolvesThroughSsh: false };
+}
+
+async function resolvedSshRemoteHost(host, ssh) {
+  try {
+    const config = await ssh(["-G", host]);
+    const hostname = /^hostname\s+(\S+)\s*$/im.exec(String(config))?.[1];
+    return hostname === undefined ? null : hostname.toLowerCase();
+  } catch {
+    /* 解析不了主机时不能排除 GitHub，护栏保持拒绝。 */
+    return null;
+  }
+}
+
+async function repositoryMayUseGitHub({ cwd, git, ssh = callSsh }) {
+  let remotes = "";
+  try {
+    remotes = await git(["remote", "-v"], { cwd });
+  } catch {
+    /* 看不了远端时不能证明仓库没有 GitHub Flow，护栏保持拒绝。 */
+    return true;
+  }
+  const urls = new Set(
+    String(remotes)
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/)[1])
+      .filter(Boolean),
   );
+  for (const url of urls) {
+    const remote = parseGitRemoteUrl(url);
+    if (remote.host === "github.com") return true;
+    if (remote.host === "" || !remote.resolvesThroughSsh) continue;
+    const host = await resolvedSshRemoteHost(remote.host, ssh);
+    if (host === null || host === "github.com") return true;
+  }
+  return false;
 }
 
 async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
@@ -2105,7 +2144,7 @@ async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
   return true;
 }
 
-async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh }) {
+async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh, ssh = callSsh }) {
   const oldTracker = createTracker(setting.kind, { cwd, gh, git });
   const openFlowsByNumber = new Map();
   try {
@@ -2116,7 +2155,7 @@ async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh }) {
       }
     }
   } catch (error) {
-    if (setting.kind === "github" && ghCannotIdentifyRepository(error)) return;
+    if (setting.kind === "github" && !(await repositoryMayUseGitHub({ cwd, git, ssh }))) return;
     throw new Error(
       `不能切换 Tracker：查不了 ${trackerDisplayName(setting.kind)} 里的 Flow（${error.message}），恢复访问后再切换`,
     );
@@ -2352,7 +2391,10 @@ export async function runPrCommand(
   return [`#${pullRequest.number} ${pullRequest.url}`];
 }
 
-export async function runTrackerCommand(args = [], { git = callGit, gh = callGh, cwd = process.cwd() } = {}) {
+export async function runTrackerCommand(
+  args = [],
+  { git = callGit, gh = callGh, ssh = callSsh, cwd = process.cwd() } = {},
+) {
   if (args.length === 0 || (args.length === 1 && args[0] === "--json")) {
     const setting = await readTrackerSetting({ cwd, git });
     const menu = trackerMenu(setting);
@@ -2375,7 +2417,7 @@ export async function runTrackerCommand(args = [], { git = callGit, gh = callGh,
   const global = options[0] === "--global";
   const setting = await readTrackerSetting({ cwd, git });
   if (await trackerSwitchNeedsCheck(setting, kind, global, { cwd, git })) {
-    await refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh });
+    await refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh, ssh });
   }
   await git(["config", ...(global ? ["--global"] : []), "flow.tracker", kind], { cwd });
   console.log(`Tracker：${trackerDisplayName(kind)}（${global ? "全局" : "本仓库"}）`);

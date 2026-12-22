@@ -77,6 +77,16 @@ function fakeGh({ issues = [], error = null } = {}) {
   return { calls, gh };
 }
 
+function fakeSsh({ hostname = "example.test", error = null } = {}) {
+  const calls = [];
+  const ssh = async (args) => {
+    calls.push(args);
+    if (error !== null) throw error;
+    return `user git\nhostname ${hostname}\nport 22\n`;
+  };
+  return { calls, ssh };
+}
+
 async function captureTrackerOutput(args, options) {
   const lines = [];
   const originalLog = console.log;
@@ -456,6 +466,109 @@ test("tracker set 在 SSH 主机别名远端仍检查 GitHub Flow", async () => 
         ].join("\n"),
       },
     );
+    assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在 gh 不可用且没有 GitHub 远端时放行", async () => {
+  const cases = [
+    {
+      origin: null,
+      ghError: "To get started with GitHub CLI, please run: gh auth login",
+    },
+    {
+      origin: "https://gitlab.com/allanpk716/orca-workflow.git",
+      ghError:
+        "gh issue list --state open --label flow:feature --json number,title,labels,url,state,parent failed: spawn gh ENOENT",
+    },
+    {
+      origin: "git@gitlab-alias:allanpk716/orca-workflow.git",
+      ghError:
+        "gh issue list --state open --label flow:feature --json number,title,labels,url,state,parent failed: spawn gh ENOENT",
+      sshHostname: "gitlab.com",
+    },
+  ];
+  for (const { origin, ghError, sshHostname = "example.test" } of cases) {
+    const root = await repository(origin);
+    const { env, git } = isolatedGit(root);
+    const globalConfig = path.join(root, "empty-git-config");
+    try {
+      await fs.writeFile(globalConfig, "", "utf8");
+      await runGit(root, ["config", "--global", "flow.tracker", "github"], env);
+      const gh = fakeGh({ error: new Error(ghError) });
+      const ssh = fakeSsh({ hostname: sshHostname });
+      const lines = await captureTrackerOutput(
+        ["set", "files"],
+        { cwd: root, git, gh: gh.gh, ssh: ssh.ssh },
+      );
+      assert.deepEqual(lines, ["Tracker：文件 Tracker（本仓库）"]);
+      assert.equal(gh.calls.length, 1);
+      assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "files\n");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("tracker set 在 gh 未登录且有 GitHub 远端时仍拒绝", async () => {
+  const root = await repository("https://github.com/example/repo.git");
+  const { env, git } = isolatedGit(root);
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    const gh = fakeGh({ error: new Error("To get started with GitHub CLI, please run: gh auth login") });
+    const ssh = fakeSsh({ hostname: "github.com" });
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
+      {
+        message:
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+      },
+    );
+    assert.deepEqual(ssh.calls, []);
+    assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在 gh 不可用且 SSH 别名指向 GitHub 时仍拒绝", async () => {
+  const root = await repository("git@github-alias:example/repo.git");
+  const { env, git } = isolatedGit(root);
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    const gh = fakeGh({ error: new Error("To get started with GitHub CLI, please run: gh auth login") });
+    const ssh = fakeSsh({ hostname: "github.com" });
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
+      {
+        message:
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+      },
+    );
+    assert.deepEqual(ssh.calls, [["-G", "github-alias"]]);
+    assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在无法解析 SSH 远端主机时仍拒绝", async () => {
+  const root = await repository("git@github-alias:example/repo.git");
+  const { env, git } = isolatedGit(root);
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    const gh = fakeGh({ error: new Error("To get started with GitHub CLI, please run: gh auth login") });
+    const ssh = fakeSsh({ error: new Error("spawn ssh ENOENT") });
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh, ssh: ssh.ssh }),
+      {
+        message:
+          "不能切换 Tracker：查不了 GitHub 里的 Flow（To get started with GitHub CLI, please run: gh auth login），恢复访问后再切换",
+      },
+    );
+    assert.deepEqual(ssh.calls, [["-G", "github-alias"]]);
     assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });

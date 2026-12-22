@@ -522,8 +522,12 @@ into `PATH`.
 
 ## Maintenance
 
-The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
-(`allanpk716/orca-workflow-toy`, private). Verification layers:
+The L2/L3 toy repository defaults to `/Volumes/Datas/orca/orca-workflow-toy`
+(`allanpk716/orca-workflow-toy`, private). Prepare it with
+`gh repo clone allanpk716/orca-workflow-toy /Volumes/Datas/orca/orca-workflow-toy`,
+or export `FLOW_E2E_TOY_REPO=<another clone path>` on machines that keep it
+elsewhere. L2/L3 preflight the clone and explain how to prepare it when the
+path is missing; `npm run file-smoke` needs no toy repository. Verification layers:
 `node --test 'test/*.test.mjs'` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
 `npm run smoke` (L3 GitHub), `npm run file-smoke` (L3 file mode), and
 `node skills/flow/flowctl.mjs verify [base]`

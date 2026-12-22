@@ -16,6 +16,8 @@ import {
   formatDuration,
   issueView,
   log,
+  removeRoutesFile,
+  requireToyRepo,
   runCurrentFor,
   runListFor,
   runShow,
@@ -39,6 +41,7 @@ const stageOf = (issue) => labelsOf(issue).find((label) => label.startsWith("sta
 
 test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () => {
   const startedAt = Date.now();
+  await requireToyRepo();
   const routes = await createRoutesFile();
   let launcherHandle = null;
   let context = null;
@@ -133,6 +136,7 @@ test("L3 smoke: feature Flow from start to PR", { timeout: 660_000 }, async () =
   } catch (error) {
     failure = error;
   } finally {
+    if (!context) await removeRoutesFile(routes);
     if (failure && context) {
       await dumpFailureTerminals(context, failure).catch((error) => log(`terminal dump failed: ${error.message}`));
     }

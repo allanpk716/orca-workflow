@@ -27,6 +27,7 @@ test("verifyRunnerPrompt：同一个 runner 按给定顺序串行运行多条命
   assert.ok(prompt.includes("不要另开终端或 Worker 并行跑"));
   assert.ok(prompt.includes("某条失败也继续跑后面的"));
   assert.ok(prompt.includes("失败的附上输出末尾"));
+  assert.ok(prompt.includes("输出里带 `e2e 前置缺失：` 的失败报告成「本机跳过（<原因>）」，不要算作失败"));
 });
 
 test("verifyRunnerPrompt：单条命令也生成编号和串行要求", () => {

@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-> 2026-12-22 起该 Tracker 更名为文件 Tracker（配置值 `files`，`local` 保留为别名），见 #113；切换规则见 ADR 0016。
+> 2026-12-22 起该 Tracker 更名为文件 Tracker（配置值 `files`，`local` 保留为别名），见 #113；切换规则见 ADR 0017。
 
 # Tracker 抽象与本地模式：进度存在 Tracker 和 git 里
 

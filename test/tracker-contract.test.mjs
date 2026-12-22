@@ -8,16 +8,16 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { localTracker, withLock } from "../skills/flow/tracker-local.mjs";
+import { filesTracker, withLock } from "../skills/flow/tracker-files.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
 import { defineTrackerContractTests } from "./tracker-contract-cases.mjs";
 
 const execFile = promisify(execFileCallback);
 
 const concurrentChild = (body) => `
-import { localTracker } from ${JSON.stringify(pathToFileURL(path.resolve("skills/flow/tracker-local.mjs")).href)};
+import { filesTracker } from ${JSON.stringify(pathToFileURL(path.resolve("skills/flow/tracker-files.mjs")).href)};
 const [root, count, prefix] = process.argv.slice(1);
-const tracker = localTracker({ root });
+const tracker = filesTracker({ root });
 ${body}
 `;
 
@@ -38,9 +38,9 @@ async function runGit(cwd, args) {
   return (await execFile("git", args, { cwd, encoding: "utf8" })).stdout;
 }
 
-const repository = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-contract-"));
+const repository = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-contract-"));
 await runGit(repository, ["init", "--initial-branch=main"]);
-const tracker = localTracker({ root: path.join(repository, ".git", "flow") });
+const tracker = filesTracker({ root: path.join(repository, ".git", "flow") });
 const flow = await tracker.createIssue({
   title: "Flow contract",
   body: "Flow body",
@@ -64,12 +64,12 @@ await tracker.closeIssue(closedTicket.number);
 await tracker.addComment(flow.number, "contract comment");
 
 defineTrackerContractTests({
-  name: "local tracker",
+  name: "file tracker",
   tracker,
   writable: true,
   urlPattern: /^\/flow issue show \d+$/,
   fixture: {
-    kind: "local",
+    kind: "files",
     supportsPullRequests: false,
     flowId: flow.number,
     issueWithComments: flow.number,
@@ -85,18 +85,18 @@ test.after(async () => {
   await fs.rm(repository, { recursive: true, force: true });
 });
 
-test("local tracker: file layout and front matter are human-readable", async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-"));
-  const local = localTracker({ root });
+test("file tracker: file layout and front matter are human-readable", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-"));
+  const file = filesTracker({ root });
 
   try {
-    const issue = await local.createIssue({
+    const issue = await file.createIssue({
       title: "标题",
       body: "正文",
       labels: ["flow:feature"],
     });
-    await local.addComment(issue.number, "评论");
-    await local.editComment("1/0001", "评论（已修改）");
+    await file.addComment(issue.number, "评论");
+    await file.editComment("1/0001", "评论（已修改）");
     assert.equal(await fs.readFile(path.join(root, "next-id"), "utf8"), "2\n");
     assert.match(
       await fs.readFile(path.join(root, "issues", "1", "issue.md"), "utf8"),
@@ -107,9 +107,9 @@ test("local tracker: file layout and front matter are human-readable", async () 
       /^---\ncreatedAt: ".+Z"\nupdatedAt: ".+Z"\n---\n评论（已修改）$/,
     );
     assert.deepEqual(await fs.readdir(path.join(root, "issues", "1", "comments")), ["0001.md"]);
-    assert.deepEqual(await local.ensureLabels(["flow:active"]), []);
-    await local.check();
-    await local.closeIssue(issue.number, { reason: "not planned" });
+    assert.deepEqual(await file.ensureLabels(["flow:active"]), []);
+    await file.check();
+    await file.closeIssue(issue.number, { reason: "not planned" });
     assert.match(
       await fs.readFile(path.join(root, "issues", "1", "issue.md"), "utf8"),
       /state: "closed"\nlabels: \["flow:feature"\]\nparent: null\nblockedBy: \[\]\ncreatedAt: ".+Z"\nclosedAt: ".+Z"\ncloseReason: "not planned"/,
@@ -119,8 +119,8 @@ test("local tracker: file layout and front matter are human-readable", async () 
   }
 });
 
-test("createTracker: local uses the shared git common dir", async () => {
-  const repositoryRoot = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-repo-"));
+test("createTracker: files uses the shared git common dir", async () => {
+  const repositoryRoot = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-repo-"));
   const worktree = path.join(repositoryRoot, "worktree");
   await fs.mkdir(path.join(repositoryRoot, ".git"), { recursive: true });
   await fs.mkdir(worktree);
@@ -136,12 +136,19 @@ test("createTracker: local uses the shared git common dir", async () => {
       assert.deepEqual(options, { cwd: worktree });
       return `${path.join(repositoryRoot, ".git")}\n`;
     };
-    const created = await createTracker("local", { cwd: worktree, git }).createIssue({
+    const created = await createTracker("files", { cwd: worktree, git }).createIssue({
       title: "shared",
       body: "body",
     });
     assert.equal(created.number, 1);
-    assert.deepEqual(calls, [{ args: ["rev-parse", "--git-common-dir"], options: { cwd: worktree } }]);
+    assert.deepEqual(calls, [
+      { args: ["rev-parse", "--git-common-dir"], options: { cwd: worktree } },
+      {
+        args: ["for-each-ref", "--format=%(refname)", "refs/heads/flow-*", "refs/remotes/origin/flow-*"],
+        options: { cwd: worktree },
+      },
+      { args: ["log", "--format=%B", "HEAD"], options: { cwd: worktree } },
+    ]);
     assert.equal(
       await fs.readFile(path.join(repositoryRoot, ".git", "flow", "next-id"), "utf8"),
       "2\n",
@@ -151,9 +158,9 @@ test("createTracker: local uses the shared git common dir", async () => {
   }
 });
 
-test("local tracker: a stale lock older than 30 seconds is reclaimed", async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-"));
-  const local = localTracker({ root });
+test("file tracker: a stale lock older than 30 seconds is reclaimed", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-"));
+  const file = filesTracker({ root });
   const lock = path.join(root, "lock");
   await fs.mkdir(root, { recursive: true });
   await fs.mkdir(lock);
@@ -161,7 +168,7 @@ test("local tracker: a stale lock older than 30 seconds is reclaimed", async () 
   await fs.utimes(lock, stale, stale);
 
   try {
-    const created = await local.createIssue({ title: "after stale lock", body: "" });
+    const created = await file.createIssue({ title: "after stale lock", body: "" });
     assert.equal(created.number, 1);
     assert.equal(await fs.access(lock).then(() => "exists", () => "removed"), "removed");
   } finally {
@@ -169,9 +176,9 @@ test("local tracker: a stale lock older than 30 seconds is reclaimed", async () 
   }
 });
 
-test("local tracker: a stale lock that carries a holder token is reclaimed", async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-token-"));
-  const local = localTracker({ root });
+test("file tracker: a stale lock that carries a holder token is reclaimed", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-token-"));
+  const file = filesTracker({ root });
   const lock = path.join(root, "lock");
   await fs.mkdir(lock);
   await fs.writeFile(path.join(lock, "token"), "crashed-holder");
@@ -179,7 +186,7 @@ test("local tracker: a stale lock that carries a holder token is reclaimed", asy
   await fs.utimes(lock, stale, stale);
 
   try {
-    const created = await local.createIssue({ title: "after stale lock", body: "" });
+    const created = await file.createIssue({ title: "after stale lock", body: "" });
     assert.equal(created.number, 1);
     assert.equal(await fs.access(lock).then(() => "exists", () => "removed"), "removed");
   } finally {
@@ -187,8 +194,8 @@ test("local tracker: a stale lock that carries a holder token is reclaimed", asy
   }
 });
 
-test("local tracker lock: a reclaimer that grabs a replaced lock puts it back and waits", async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-race-"));
+test("file tracker lock: a reclaimer that grabs a replaced lock puts it back and waits", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-race-"));
   const lock = path.join(root, "lock");
   const events = [];
   let markAInside;
@@ -231,8 +238,8 @@ test("local tracker lock: a reclaimer that grabs a replaced lock puts it back an
   }
 });
 
-test("local tracker lock: release never removes a lock owned by someone else", async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-release-"));
+test("file tracker lock: release never removes a lock owned by someone else", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-release-"));
   const lock = path.join(root, "lock");
 
   try {
@@ -248,8 +255,8 @@ test("local tracker lock: release never removes a lock owned by someone else", a
   }
 });
 
-test("local tracker: the main checkout and a worktree share one root", async () => {
-  const base = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-worktree-"));
+test("file tracker: the main checkout and a worktree share one root", async () => {
+  const base = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-worktree-"));
   const main = path.join(base, "repository");
   const worktree = path.join(base, "worktree");
 
@@ -264,8 +271,8 @@ test("local tracker: the main checkout and a worktree share one root", async () 
     await runGit(main, ["worktree", "add", "--detach", worktree, "main"]);
 
     const git = async (args, options = {}) => runGit(options.cwd, args);
-    const mainTracker = createTracker("local", { cwd: main, git });
-    const worktreeTracker = createTracker("local", { cwd: worktree, git });
+    const mainTracker = createTracker("files", { cwd: main, git });
+    const worktreeTracker = createTracker("files", { cwd: worktree, git });
     const created = await mainTracker.createIssue({ title: "shared", body: "shared body" });
     const issue = await worktreeTracker.getIssue(created.number);
     assert.equal(issue.title, "shared");
@@ -276,9 +283,9 @@ test("local tracker: the main checkout and a worktree share one root", async () 
   }
 });
 
-test("local tracker: concurrent processes appending comments do not lose data", { timeout: 30_000 }, async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-concurrent-"));
-  const tracker = localTracker({ root });
+test("file tracker: concurrent processes appending comments do not lose data", { timeout: 30_000 }, async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-concurrent-"));
+  const tracker = filesTracker({ root });
   const processes = 8;
   const commentsPerProcess = 20;
   await tracker.createIssue({ title: "concurrent comments", body: "" });
@@ -305,9 +312,9 @@ test("local tracker: concurrent processes appending comments do not lose data", 
   }
 });
 
-test("local tracker: concurrent processes taking the shared lock do not fail", { timeout: 30_000 }, async () => {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "local-tracker-lock-"));
-  const tracker = localTracker({ root });
+test("file tracker: concurrent processes taking the shared lock do not fail", { timeout: 30_000 }, async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "file-tracker-lock-"));
+  const tracker = filesTracker({ root });
   const processes = 6;
   const issuesPerProcess = 30;
 

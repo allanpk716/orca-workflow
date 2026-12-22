@@ -1,4 +1,4 @@
-// Local Tracker 适配器：Flow 进度存成本机 git 公共目录下的人可读 Markdown（ADR 0013）。
+// 文件 Tracker 适配器：Flow 进度存成本机 git 公共目录下的人可读 Markdown（ADR 0013）。
 
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -194,27 +194,27 @@ async function readComments(root, number) {
   );
 }
 
-export function localTracker({ root }) {
+export function filesTracker({ root, firstNumber }) {
   // root 对外是路径；createTracker 是同步接口，因此内部可传一个懒解析 root 的函数。
-  if (root === undefined) throw new TypeError("localTracker expects a root");
+  if (root === undefined) throw new TypeError("filesTracker expects a root");
   let resolvedRoot;
   const getRoot = async () => {
     if (resolvedRoot === undefined) {
       const value = typeof root === "function" ? await root() : await root;
       if (typeof value !== "string" || value.length === 0)
-        throw new TypeError("localTracker expects a root path");
+        throw new TypeError("filesTracker expects a root path");
       resolvedRoot = path.resolve(value);
     }
     return resolvedRoot;
   };
 
   return {
-    kind: "local",
+    kind: "files",
     supportsPullRequests: false,
 
     ref(number) {
       const id = Number(number);
-      if (!Number.isInteger(id) || id <= 0) throw new Error(`invalid local issue number: ${number}`);
+      if (!Number.isInteger(id) || id <= 0) throw new Error(`invalid file issue number: ${number}`);
       return `/flow issue show ${id}`;
     },
 
@@ -223,7 +223,7 @@ export function localTracker({ root }) {
       try {
         await fs.mkdir(rootPath, { recursive: true });
       } catch (error) {
-        const failure = new Error(`local tracker root is not usable: ${error.message}`);
+        const failure = new Error(`file tracker root is not usable: ${error.message}`);
         failure.fix = `check that ${rootPath} exists and is writable`;
         throw failure;
       }
@@ -238,12 +238,20 @@ export function localTracker({ root }) {
         const rootPath = await getRoot();
         const nextFile = path.join(rootPath, "next-id");
         const current = await fs.readFile(nextFile, "utf8").catch((error) => {
-          if (error.code === "ENOENT") return "1\n";
+          if (error.code === "ENOENT") return null;
           throw error;
         });
-        const number = Number(current.trim());
-        if (!Number.isInteger(number) || number <= 0)
-          throw new Error(`invalid next-id in local tracker: ${current.trim()}`);
+        let number;
+        if (current === null) {
+          const first = firstNumber === undefined ? 1 : await firstNumber();
+          number = first;
+          if (!Number.isInteger(number) || number <= 0)
+            throw new Error(`invalid first number in file tracker: ${number}`);
+        } else {
+          number = Number(current.trim());
+          if (!Number.isInteger(number) || number <= 0)
+            throw new Error(`invalid next-id in file tracker: ${current.trim()}`);
+        }
         await atomicWrite(nextFile, `${number + 1}\n`);
         const fields = {
           title: title ?? "",
@@ -291,7 +299,7 @@ export function localTracker({ root }) {
     async editComment(commentId, body) {
       const rootPath = await getRoot();
       const match = /^(\d+)\/(\d{4,})$/.exec(String(commentId ?? ""));
-      if (match === null) throw new Error(`invalid local comment id: ${commentId}`);
+      if (match === null) throw new Error(`invalid file comment id: ${commentId}`);
       const [number, sequence] = [Number(match[1]), match[2]];
       const file = path.join(rootPath, "issues", String(number), "comments", `${sequence}.md`);
       const parsed = parseDocument(await fs.readFile(file, "utf8"), file);

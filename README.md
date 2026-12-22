@@ -176,7 +176,7 @@ Code's shell snapshot does this), restart the agent session or run
 ### Step 8. [人工] Authenticate GitHub CLI with the device code
 
 Agent tells the human: "GitHub authentication is needed only when this
-repository uses the GitHub Tracker. In Local mode, skip this step. Otherwise I
+repository uses the GitHub Tracker. In File mode, skip this step. Otherwise I
 will start the device-code login and stop while you authorize it."
 
 Human does: run `gh auth login`; choose GitHub.com, HTTPS, and Login with a web
@@ -327,8 +327,8 @@ mattpocock-skills source. It does not create a Route table. When the Route
 table is missing it prints the decision from Step 5 and a `routes init`
 command. The preset is already known by then, so run the `routes init` command
 shown above; skip it when `routes show` reports an existing table. On a TTY it
-also asks for the default Tracker: choose GitHub, Local, or skip; repository
-and global settings are described in “Local mode (no GitHub)”.
+also asks for the default Tracker: choose the File tracker (recommended), GitHub, or skip;
+repository and global settings are described in “File tracker (no GitHub)”.
 
 ### Step 14. [agent] Run the environment checks
 
@@ -398,45 +398,56 @@ node skills/flow/flowctl.mjs routes set max_workers 2
 `max_workers` 必须是正整数；不写这一行时默认不限。要取消限制，编辑 Route table
 并删除 `max_workers` 行。名额、排队标记和派发锁都放在
 `$XDG_STATE_HOME/orca-workflow/`（未设置时为 `~/.local/state/orca-workflow/`），
-只读本机 Orca 状态，因此 GitHub 和 Local tracker 行为一致。
+只读本机 Orca 状态，因此 GitHub 和文件 Tracker 行为一致。
 
 已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
 也可能来自请求速率或 token 速率限制，并发上限只能削峰。
 
-## Local mode (no GitHub)
+## File tracker (no GitHub)
 
-Local mode stores Flow issues, tickets, comments, and labels in the repository
-instead of GitHub Issues. It is for a single machine and a repository that may
-have no remote at all. `gh` is not needed in this mode.
+The File tracker stores Flow issues, tickets, comments, and labels in the
+repository instead of GitHub Issues. It is for a single machine and a repository
+that may have no remote at all. `gh` is not needed in file mode.
 
-Choose Local mode explicitly. During installation, choose a global default
-Tracker: GitHub or Local mode, or skip and choose later. In a repository,
+Choose the File tracker explicitly. During installation, choose a global default
+Tracker: the File tracker (recommended) or GitHub, or skip and choose later. In a repository,
 run `/flow tracker` to see the current Tracker and its source, then reply
 with a number:
 
-1. Local for this repository → `/flow tracker local`
+1. File tracker for this repository → `/flow tracker files`
 2. GitHub for this repository → `/flow tracker github`
-3. Local everywhere → `/flow tracker local --global`
+3. File tracker everywhere → `/flow tracker files --global`
 4. GitHub everywhere → `/flow tracker github --global`
 
 The setting is stored in git config as `flow.tracker`; option 1 or 2 writes it
-for the repository, while option 3 or 4 writes the global default. A repository
-setting overrides the global setting, and Flow commands ask you to choose before
-they start a Flow when no setting exists.
+for the repository, while option 3 or 4 writes the global default. `local` is
+an alias for `files`: `/flow tracker local` writes `flow.tracker files`. A
+repository setting overrides the global setting, and Flow commands ask you to
+choose before they start a Flow when no setting exists.
 
-Local data is kept under `<git-common-dir>/flow/`, which you can print with
-`git rev-parse --git-common-dir`. It is plain, human-readable markdown and JSON
-metadata, is not committed, and all worktrees in the repository share it.
+The two File tracker options are recommended even when the repository's origin
+is GitHub. You may switch Tracker kinds only when the old Tracker has no open
+Flow issues; `/flow tracker files` / `/flow tracker github` refuses otherwise
+and leaves the setting unchanged. Switching affects new Flows only and does not
+import or move history
+from the old Tracker.
+
+File tracker data is kept under `<git-common-dir>/flow/`, which you can print
+with `git rev-parse --git-common-dir`. It is plain, human-readable markdown and
+JSON metadata, is not committed, and all worktrees in the repository share it.
+When it creates its first issue and `next-id` does not exist yet, numbering
+continues from the largest existing local or `origin` `flow-N` branch or `#N`
+in the current branch's commit history; an existing `next-id` is used unchanged.
 
 Use the `/flow issue new`, `/flow issue list`, `/flow issue show <ID>`,
-`/flow issue comment`, and `/flow issue close` commands to work with local
-issues. In Next steps, Watch, and Gates, local issues are shown as
+`/flow issue comment`, and `/flow issue close` commands to work with file
+tracker issues. In Next steps, Watch, and Gates, they are shown as
 `/flow issue show <ID>` instead of a GitHub URL.
 
-Local mode changes the end of a Flow: there is no PR or CI Stage. Review
+File mode changes the end of a Flow: there is no PR or CI Stage. Review
 approval makes the Flow ready and `/flow merge <ID>` squash-merges it locally
 into the base branch, then closes the Flow issue and cleans up the worktree.
-Local mode never pushes. If an `origin` remote exists, Flow fetches the base
+File mode never pushes. If an `origin` remote exists, Flow fetches the base
 branch only when it opens or rebases the Flow; without an `origin`, it uses the
 local base branch directly.
 
@@ -514,7 +525,7 @@ into `PATH`.
 The L2/L3 toy repository is `/Volumes/Datas/orca/orca-workflow-toy`
 (`allanpk716/orca-workflow-toy`, private). Verification layers:
 `node --test 'test/*.test.mjs'` (L0), `npm run contract`, `npm run try -- <stage>` (L2),
-`npm run smoke` (L3 GitHub), `npm run local-smoke` (L3 local mode), and
+`npm run smoke` (L3 GitHub), `npm run file-smoke` (L3 file mode), and
 `node skills/flow/flowctl.mjs verify [base]`
 (selects a layer from the diff; L2/L3 run one by one in a single background Orca tab).
 

@@ -5,14 +5,14 @@ import test from "node:test";
 import {
   answerDesign,
   answerGates,
-  cleanupLocalMode,
+  cleanupFileMode,
   closeTerminal,
-  createLocalSmokeRepository,
+  createFileSmokeRepository,
   createRoutesFile,
   createTerminal,
   flowctl,
   formatDuration,
-  localIssueView,
+  fileIssueView,
   log,
   removeRoutesFile,
   run,
@@ -21,18 +21,18 @@ import {
   sleep,
 } from "./helpers.mjs";
 
-// Manual L3 local-mode smoke. Prerequisites: Node 22+, git, the Orca CLI, and
+// Manual L3 file-mode smoke. Prerequisites: Node 22+, git, the Orca CLI, and
 // Route models that can run the cheap e2e Routes. It creates a temporary
 // repository with no remote and does not use GitHub or `gh`.
-// Run it with: npm run local-smoke.
+// Run it with: npm run file-smoke.
 
-const localTimeout = Number(process.env.E2E_LOCAL_TIMEOUT_MS ?? 660_000);
+const fileTimeout = Number(process.env.E2E_FILE_TIMEOUT_MS ?? 660_000);
 
 const description = `给 greet.mjs 加一个 --version 参数。
 
 预设设计决定：
 --version 是无值布尔开关。
-传 --version 时输出 local-smoke 0.1.0 并以退出码 0 结束，不输出问候。
+传 --version 时输出 file-smoke 0.1.0 并以退出码 0 结束，不输出问候。
 不传 --version 时现有行为不变。
 给 greet.mjs 添加 CLI 测试。
 
@@ -41,14 +41,14 @@ const description = `给 greet.mjs 加一个 --version 参数。
 const labelsOf = (issue) => issue.labels ?? [];
 const stageOf = (issue) => labelsOf(issue).find((label) => String(label).startsWith("stage:"))?.slice("stage:".length);
 
-test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", { timeout: localTimeout }, async () => {
+test("L3 file-mode smoke: feature Flow starts, finishes, and merges locally", { timeout: fileTimeout }, async () => {
   const startedAt = Date.now();
   const routes = await createRoutesFile();
   let context = null;
   let failure = null;
 
   try {
-    const root = await createLocalSmokeRepository();
+    const root = await createFileSmokeRepository();
     context = {
       cwd: root,
       root,
@@ -61,11 +61,11 @@ test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", {
       startedAt,
     };
     assert.equal((await run("git", ["remote"], { cwd: root })).trim(), "", "temporary repository must have no remote");
-    const trackerOutput = await flowctl(context, ["tracker", "set", "local"]);
-    assert.equal(trackerOutput.trim(), "Tracker：local（本仓库）");
+    const trackerOutput = await flowctl(context, ["tracker", "set", "files"]);
+    assert.equal(trackerOutput.trim(), "Tracker：文件 Tracker（本仓库）");
     await flowctl(context, ["preflight"], { timeout: 180_000 });
 
-    context.terminalHandle = await createTerminal(root, "orca-workflow local-mode smoke launcher");
+    context.terminalHandle = await createTerminal(root, "orca-workflow file-mode smoke launcher");
     const startOutput = await flowctl(context, ["start", "feature", description], { timeout: 300_000 });
     const flowId = Number(/^Flow ID: (\d+)$/m.exec(startOutput)?.[1]);
     const worktree = /Worktree: (.+)$/m.exec(startOutput)?.[1]?.trim();
@@ -78,17 +78,17 @@ test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", {
     context.worktreeParent = path.dirname(worktree);
     await closeTerminal(context.terminalHandle);
     context.terminalHandle = null;
-    log(`local-mode smoke Flow #${flowId} started in ${worktree}`);
+    log(`file-mode smoke Flow #${flowId} started in ${worktree}`);
 
     const designSent = new Map();
     const gateSent = new Map();
     const progressSeen = new Set();
     let runId = null;
     let coordinatorHandle = null;
-    const deadline = Date.now() + (localTimeout - 90_000);
+    const deadline = Date.now() + (fileTimeout - 90_000);
 
     while (Date.now() < deadline) {
-      const issue = await localIssueView(context, flowId);
+      const issue = await fileIssueView(context, flowId);
       const labels = labelsOf(issue);
       const stage = stageOf(issue);
       if (stage === "design") await answerDesign(issue, designSent);
@@ -110,11 +110,11 @@ test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", {
       await answerGates(runId, coordinatorHandle, gateSent);
 
       if (labels.includes("flow:ready")) {
-        assert.equal(labels.includes("stage:pr"), false, "local mode must not enter the PR Stage");
+        assert.equal(labels.includes("stage:pr"), false, "file mode must not enter the PR Stage");
         const ticketRows = (await flowctl(context, ["issue", "tickets", String(flowId)])).trim().split("\n");
-        assert.equal(ticketRows.filter(Boolean).length, 1, "local smoke expected exactly one ticket");
-        assert.match(ticketRows[0], /^#\d+ CLOSED /, "the local ticket was not closed before finish");
-        const finalIssue = await localIssueView(context, flowId);
+        assert.equal(ticketRows.filter(Boolean).length, 1, "file smoke expected exactly one ticket");
+        assert.match(ticketRows[0], /^#\d+ CLOSED /, "the file ticket was not closed before finish");
+        const finalIssue = await fileIssueView(context, flowId);
         const progress = (finalIssue.comments ?? []).filter((comment) =>
           /^<!--\s*flow:progress .*done=\d+/.test(String(comment.body ?? "").split("\n")[0])).at(-1);
         assert.ok(progress, "finish did not write a done progress report");
@@ -125,12 +125,12 @@ test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", {
 
         const mergeOutput = await flowctl(context, ["merge", String(flowId)], { timeout: 180_000 });
         assert.match(mergeOutput, /已合并到本地 main/);
-        const mergedIssue = await localIssueView(context, flowId);
+        const mergedIssue = await fileIssueView(context, flowId);
         assert.equal(mergedIssue.state, "CLOSED");
         assert.equal(labelsOf(mergedIssue).includes("flow:done"), true);
         assert.equal(labelsOf(mergedIssue).includes("stage:pr"), false);
         const version = await run(process.execPath, ["greet.mjs", "--version"], { cwd: root, timeout: 15_000 });
-        assert.equal(version.trim(), "local-smoke 0.1.0");
+        assert.equal(version.trim(), "file-smoke 0.1.0");
         const commitBody = await run("git", ["log", "-1", "--format=%B"], { cwd: root });
         assert.match(commitBody, new RegExp(`^.*\\(#${flowId}\\)$`, "m"));
         assert.match(commitBody, new RegExp(`^Refs #${flowId}$`, "m"));
@@ -141,18 +141,18 @@ test("L3 local-mode smoke: feature Flow starts, finishes, and merges locally", {
           /unknown revision|Needed a single revision/,
         );
         context.worktree = null;
-        console.log(`L3 local-mode smoke completed in ${formatDuration(Date.now() - startedAt)}; Flow #${flowId}`);
+        console.log(`L3 file-mode smoke completed in ${formatDuration(Date.now() - startedAt)}; Flow #${flowId}`);
         return;
       }
-      if (labels.includes("flow:stopped")) throw new Error("local smoke Flow was stopped before it became ready");
+      if (labels.includes("flow:stopped")) throw new Error("file smoke Flow was stopped before it became ready");
       await sleep(3_000);
     }
-    throw new Error("local smoke did not reach flow:ready within its timeout");
+    throw new Error("file smoke did not reach flow:ready within its timeout");
   } catch (error) {
     failure = error;
   } finally {
     if (context) {
-      const errors = await cleanupLocalMode(context);
+      const errors = await cleanupFileMode(context);
       if (errors.length > 0 && failure === null) failure = new Error(`cleanup failed:\n- ${errors.join("\n- ")}`);
       else if (errors.length > 0) log(`cleanup warnings: ${errors.join(" | ")}`);
     } else {

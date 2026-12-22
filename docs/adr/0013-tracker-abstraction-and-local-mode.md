@@ -2,6 +2,8 @@
 status: accepted
 ---
 
+> 2026-12-22 起该 Tracker 更名为文件 Tracker（配置值 `files`，`local` 保留为别名），见 #113；切换规则见 ADR 0017。
+
 # Tracker 抽象与本地模式：进度存在 Tracker 和 git 里
 
 ADR 0002 规定 Flow 进度只存在 GitHub 和 git 里。公司内部很多团队不用 GitHub（有的用 GitLab/Gitea，有的根本没有远程仓库），本项目又要推广给其他团队，绑死 GitHub 等于把他们挡在门外。决定（2026-12-21，Flow #89）：

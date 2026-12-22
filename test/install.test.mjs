@@ -251,7 +251,7 @@ test("install creates, updates, is idempotent, and uninstall removes only owned 
     assert.equal(first.code, 0);
     assert.match(first.stdout, /create: .*\.claude\/skills\/flow/);
     assert.match(first.stdout, /update: .*\.agents\/skills\/grilling/);
-    assert.match(first.stdout, /还没选 Tracker：在仓库里运行 \/flow tracker 选择 GitHub 或本地模式/);
+    assert.match(first.stdout, /还没选 Tracker：在仓库里运行 \/flow tracker 选择 GitHub 或文件 Tracker/);
     assert.equal(await fs.readlink(path.join(env.home, ".agents", "skills", "grilling")), path.join(env.plugin, "skills", "mattpocock", "grilling"));
     const routes = path.join(env.config, "orca-workflow", "routes");
     await assert.rejects(fs.stat(routes));
@@ -302,7 +302,7 @@ test("install asks the human for a Route preset instead of creating a Route tabl
         [
           `Route table not created: ${routes}`,
           `[人工] ask the user to pick a Route preset (claude, codex, mixed), then run: node ${flowctlPath} routes init <preset> [--codex-model <id>]`,
-          "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或本地模式",
+          "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或文件 Tracker",
         ].join("\n") + "\n",
       ),
       result.stdout,
@@ -358,13 +358,13 @@ test("install asks for a default Tracker on a TTY and writes or skips the global
     }
     await fs.rm(env.root, { recursive: true, force: true });
   }
-  assert.match(output.join(""), /选择默认 Tracker：1\. GitHub  2\. 本地模式  3\. 先跳过/);
-  assert.match(output.join(""), /Tracker：github（全局）/);
-  assert.match(output.join(""), /Tracker：local（全局）/);
+  assert.match(output.join(""), /选择默认 Tracker：1\. 文件 Tracker（不用 GitHub，推荐）  2\. GitHub  3\. 先跳过/);
+  assert.match(output.join(""), /Tracker：GitHub（全局）/);
+  assert.match(output.join(""), /Tracker：文件 Tracker（全局）/);
   assert.equal(output.join("").split("还没选 Tracker：").length, 2);
   assert.deepEqual(calls, [
+    { args: ["config", "--global", "flow.tracker", "files"], options: {} },
     { args: ["config", "--global", "flow.tracker", "github"], options: {} },
-    { args: ["config", "--global", "flow.tracker", "local"], options: {} },
   ]);
 });
 

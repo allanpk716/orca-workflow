@@ -9,7 +9,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { localTracker } from "../skills/flow/tracker-local.mjs";
+import { filesTracker } from "../skills/flow/tracker-files.mjs";
+import { createTracker } from "../skills/flow/tracker.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 import {
   MATTPCCOCK_SKILLS,
@@ -40,27 +41,27 @@ async function git(args, cwd) {
 
 const runGit = (...args) => git(...args);
 
-async function repository() {
-  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-"));
+async function repository(kind = "local") {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-"));
   await git(["init", "--initial-branch=main"], root);
   await git(["config", "user.name", "Test User"], root);
   await git(["config", "user.email", "test@example.invalid"], root);
-  await git(["config", "flow.tracker", "local"], root);
+  await git(["config", "flow.tracker", kind], root);
   await fs.writeFile(path.join(root, "README.md"), "# fixture\n");
   await git(["add", "."], root);
   await git(["commit", "--message", "initial"], root);
   return root;
 }
 
-async function originRepository() {
-  const directory = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-origin-"));
+async function originRepository(kind = "local") {
+  const directory = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-origin-"));
   const origin = path.join(directory, "origin.git");
   const root = path.join(directory, "clone");
   await git(["init", "--bare", "--initial-branch=main", origin], directory);
   await git(["clone", origin, root], directory).catch(() => {});
   await git(["config", "user.name", "Test User"], root);
   await git(["config", "user.email", "test@example.invalid"], root);
-  await git(["config", "flow.tracker", "local"], root);
+  await git(["config", "flow.tracker", kind], root);
   await fs.writeFile(path.join(root, "README.md"), "# fixture\n");
   await git(["add", "."], root);
   await git(["commit", "--message", "initial"], root);
@@ -148,9 +149,9 @@ async function preflightEnvironment(root, { oldGit = false } = {}) {
 async function readyRepository(conflict, stage = "review") {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
-    title: "本地模式",
+    title: "文件模式",
     body: "<!-- flow:base-branch=main -->",
     labels: ["flow:feature", "flow:ready", `stage:${stage}`],
   });
@@ -170,9 +171,9 @@ async function readyRepository(conflict, stage = "review") {
 async function mergeableRepository() {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
-    title: "本地模式",
+    title: "文件模式",
     body: "<!-- flow:base-branch=main -->",
     labels: ["flow:feature", "flow:ready", "stage:review"],
   });
@@ -193,9 +194,9 @@ async function mergeableRepository() {
 async function finishingRepository() {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
-    title: "本地模式",
+    title: "文件模式",
     body: "<!-- flow:base-branch=main -->",
     labels: ["flow:feature", "flow:active", "stage:review"],
   });
@@ -211,9 +212,9 @@ async function finishingRepository() {
 async function rebaseRepository() {
   const root = await originRepository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   await tracker.createIssue({
-    title: "本地模式",
+    title: "文件模式",
     body: "<!-- flow:base-branch=main -->",
     labels: ["flow:feature", "flow:active", "stage:pr"],
   });
@@ -240,7 +241,7 @@ async function halfMergedRepository() {
   const { root, tracker } = await mergeableRepository();
   await git(["switch", "main"], root);
   await git(["merge", "--squash", "flow-1"], root);
-  await git(["commit", "--message", "本地模式 (#1)\n\nRefs #1\n\n放下的票：\n- #2 放弃的票"], root);
+  await git(["commit", "--message", "文件模式 (#1)\n\nRefs #1\n\n放下的票：\n- #2 放弃的票"], root);
   return { root, tracker };
 }
 
@@ -298,7 +299,7 @@ function fakeOrca(root, calls) {
   };
 }
 
-async function captureStart(root) {
+async function captureStart(root, kind = "files") {
   const calls = { orca: [], launch: [] };
   const gitCalls = [];
   const gitIo = async (args, options = {}) => {
@@ -317,8 +318,8 @@ async function captureStart(root) {
     return true;
   };
   try {
-    await runStart("feature", ["加一个本地模式开关"], {
-      trackerSetting: { kind: "local", scope: "local" },
+    await runStart("feature", ["加一个文件模式开关"], {
+      trackerSetting: { kind, scope: "local" },
       git: gitIo,
       gh: async () => {
         throw new Error("unexpected gh call");
@@ -334,8 +335,8 @@ async function captureStart(root) {
   return { calls, gitCalls, lines };
 }
 
-test("local start creates a local Flow issue and worktree without GitHub", async () => {
-  const root = await repository();
+test("file mode start creates a Flow issue and worktree without GitHub", async () => {
+  const root = await repository("files");
   try {
     const { calls, gitCalls, lines } = await captureStart(root);
     const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
@@ -357,7 +358,79 @@ test("local start creates a local Flow issue and worktree without GitHub", async
   }
 });
 
-test("local start with an origin fast-forwards the local base and branches from it", async () => {
+test("file tracker continues numbering from git history on its first issue", async () => {
+  const root = await repository("files");
+  try {
+    await git(["branch", "flow-7"], root);
+    await git(["update-ref", "refs/remotes/origin/flow-9", "HEAD"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+
+    const injectedGit = (args, options = {}) => git(args, options.cwd ?? root);
+    const issue = await createTracker("files", { cwd: root, git: injectedGit }).createIssue({
+      title: "Continue after GitHub history",
+      body: "body",
+    });
+
+    assert.equal(issue.number, 115);
+    assert.equal(issue.url, "/flow issue show 115");
+    assert.equal(await fs.readFile(path.join(root, ".git", "flow", "next-id"), "utf8"), "116\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file tracker keeps an existing next-id despite git history", async () => {
+  const root = await repository("files");
+  try {
+    await git(["branch", "flow-7"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+    await fs.mkdir(path.join(root, ".git", "flow"), { recursive: true });
+    await fs.writeFile(path.join(root, ".git", "flow", "next-id"), "20\n");
+
+    const injectedGit = (args, options = {}) => git(args, options.cwd ?? root);
+    const issue = await createTracker("files", { cwd: root, git: injectedGit }).createIssue({
+      title: "Keep the existing counter",
+      body: "body",
+    });
+
+    assert.equal(issue.number, 20);
+    assert.equal(await fs.readFile(path.join(root, ".git", "flow", "next-id"), "utf8"), "21\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file mode start continues after GitHub history when switching trackers", async () => {
+  const root = await repository("github");
+  try {
+    await git(["branch", "flow-7"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+    await git(["config", "flow.tracker", "files"], root);
+
+    const { lines } = await captureStart(root);
+    const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+    const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "115", "issue.md"), "utf8");
+    const nextId = await fs.readFile(path.join(commonDir, "flow", "next-id"), "utf8");
+    const worktrees = await git(["worktree", "list", "--porcelain"], root);
+    const branch = await git(["branch", "--list", "flow-115"], root);
+
+    assert.equal(nextId, "116\n");
+    assert.match(issue, /labels: \["flow:feature","flow:active","stage:design"\]/);
+    assert.match(worktrees, /branch refs\/heads\/flow-115/);
+    assert.equal(branch.trim(), "+ flow-115");
+    assert.equal(lines.includes("Issue: /flow issue show 115"), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file mode start with an origin fast-forwards the local base and branches from it", async () => {
   const root = await originRepository();
   try {
     await advanceOrigin(root);
@@ -378,7 +451,7 @@ test("local start with an origin fast-forwards the local base and branches from 
   }
 });
 
-test("local start creates a missing local base branch from origin", async () => {
+test("file mode start creates a missing local base branch from origin", async () => {
   const root = await originRepository();
   try {
     await advanceOrigin(root);
@@ -400,7 +473,7 @@ test("local start creates a missing local base branch from origin", async () => 
   }
 });
 
-test("local start refuses when the local base cannot fast-forward to origin", async () => {
+test("file mode start refuses when the local base cannot fast-forward to origin", async () => {
   const root = await originRepository();
   try {
     await advanceOrigin(root);
@@ -417,7 +490,7 @@ test("local start refuses when the local base cannot fast-forward to origin", as
   }
 });
 
-test("local start without an origin uses the current branch as base", async () => {
+test("file mode start without an origin uses the current branch as base", async () => {
   const root = await repository();
   try {
     await git(["branch", "-m", "trunk"], root);
@@ -432,10 +505,10 @@ test("local start without an origin uses the current branch as base", async () =
   }
 });
 
-test("local adopt labels the Flow issue with separate labels", async () => {
+test("file mode adopt labels the Flow issue with separate labels", async () => {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const originalLog = console.log;
   const originalWrite = process.stdout.write.bind(process.stdout);
   const lines = [];
@@ -447,7 +520,7 @@ test("local adopt labels the Flow issue with separate labels", async () => {
   try {
     await tracker.createIssue({ title: "已有 bug", body: "正文", labels: ["bug"] });
     await runStart("adopt", ["1"], {
-      trackerSetting: { kind: "local", scope: "local" },
+      trackerSetting: { kind: "files", scope: "local" },
       git: async (args, options = {}) => git(args, options.cwd ?? root),
       gh: async () => {
         throw new Error("unexpected gh call");
@@ -467,9 +540,9 @@ test("local adopt labels the Flow issue with separate labels", async () => {
   }
 });
 
-test("local review success finishes without a PR stage", () => {
+test("file mode review success finishes without a PR stage", () => {
   const snapshot = {
-    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "本地模式" },
+    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "文件模式" },
     tickets: [],
     reviews: [{ round: 1, findings: 0, tradeoff: false, url: "/flow issue show 1" }],
     progress: null,
@@ -495,9 +568,9 @@ test("local review success finishes without a PR stage", () => {
   assert.deepEqual(decideNext(snapshot), { type: "finish" });
 });
 
-test("local review gate offers merging instead of opening a PR", () => {
+test("file mode review gate offers merging instead of opening a PR", () => {
   const snapshot = {
-    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "本地模式" },
+    flow: { id: 1, kind: "feature", status: "active", stage: "review", title: "文件模式" },
     tickets: [],
     reviews: [{
       round: 5,
@@ -532,13 +605,13 @@ test("local review gate offers merging instead of opening a PR", () => {
   assert.match(action.question, /带遗留 findings 合并/);
 });
 
-test("local ready status uses merge-tree to choose merge or resume", async () => {
+test("file mode ready status uses merge-tree to choose merge or resume", async () => {
   for (const conflict of [false, true]) {
     const root = await readyRepository(conflict);
     const gitCalls = [];
     try {
       const lines = await collectStatus({
-        trackerSetting: { kind: "local", scope: "local" },
+        trackerSetting: { kind: "files", scope: "local" },
         cwd: root,
         cleanup: false,
         git: async (args, options = {}) => {
@@ -559,7 +632,7 @@ test("local ready status uses merge-tree to choose merge or resume", async () =>
   }
 });
 
-test("local merge squash-merges, cleans up, and never pushes", async () => {
+test("file mode merge squash-merges, cleans up, and never pushes", async () => {
   const { root, tracker } = await mergeableRepository();
   const gitCalls = [];
   try {
@@ -577,7 +650,7 @@ test("local merge squash-merges, cleans up, and never pushes", async () => {
     const message = (await git(["log", "-1", "--format=%B"], root)).trimEnd().split("\n");
     const issue = await tracker.getIssue(1);
 
-    assert.deepEqual(message, ["本地模式 (#1)", "", "Refs #1", "", "放下的票：", "- #2 放弃的票"]);
+    assert.deepEqual(message, ["文件模式 (#1)", "", "Refs #1", "", "放下的票：", "- #2 放弃的票"]);
     assert.equal(await fs.readFile(path.join(root, "local.txt"), "utf8"), "local\n");
     assert.equal(issue.state, "CLOSED");
     assert.deepEqual(issue.labels, ["flow:feature", "stage:review", "flow:done"]);
@@ -592,7 +665,7 @@ test("local merge squash-merges, cleans up, and never pushes", async () => {
   }
 });
 
-test("local merge rerun after a failed cleanup finishes without a duplicate commit", async () => {
+test("file mode merge rerun after a failed cleanup finishes without a duplicate commit", async () => {
   const { root, tracker } = await halfMergedRepository();
   try {
     const lines = await mergeFlow(1, {
@@ -619,7 +692,7 @@ test("local merge rerun after a failed cleanup finishes without a duplicate comm
   }
 });
 
-test("local merge rerun after cleanup deleted the branch finishes the remaining steps", async () => {
+test("file mode merge rerun after cleanup deleted the branch finishes the remaining steps", async () => {
   const { root, tracker } = await halfMergedRepository();
   await git(["branch", "-D", "flow-1"], root);
   try {
@@ -643,12 +716,12 @@ test("local merge rerun after cleanup deleted the branch finishes the remaining 
   }
 });
 
-test("local status finishes cleanup for an already merged Flow", async () => {
+test("file mode status finishes cleanup for an already merged Flow", async () => {
   const { root, tracker } = await halfMergedRepository();
   const gitCalls = [];
   try {
     const lines = await collectStatus({
-      trackerSetting: { kind: "local", scope: "local" },
+      trackerSetting: { kind: "files", scope: "local" },
       cwd: root,
       git: async (args, options = {}) => {
         gitCalls.push(args.join(" "));
@@ -670,12 +743,12 @@ test("local status finishes cleanup for an already merged Flow", async () => {
   }
 });
 
-test("local status recovers when cleanup already deleted the branch", async () => {
+test("file mode status recovers when cleanup already deleted the branch", async () => {
   const { root, tracker } = await halfMergedRepository();
   await git(["branch", "-D", "flow-1"], root);
   try {
     const lines = await collectStatus({
-      trackerSetting: { kind: "local", scope: "local" },
+      trackerSetting: { kind: "files", scope: "local" },
       cwd: root,
       git: async (args, options = {}) => git(args, options.cwd ?? root),
       gh: async () => {
@@ -694,14 +767,14 @@ test("local status recovers when cleanup already deleted the branch", async () =
   }
 });
 
-test("local status reports a stopped Flow after its branch was deleted", async () => {
+test("file mode status reports a stopped Flow after its branch was deleted", async () => {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const gitCalls = [];
   try {
     await tracker.createIssue({
-      title: "本地模式",
+      title: "文件模式",
       body: "<!-- flow:base-branch=main -->",
       labels: ["flow:fix", "flow:stopped", "stage:implement"],
     });
@@ -721,20 +794,20 @@ test("local status reports a stopped Flow after its branch was deleted", async (
       orca: async () => ({}),
     });
 
-    assert.deepEqual(lines, ["#1  fix  本地模式  stage:implement  票 -  已停止 → /flow resume 1"]);
+    assert.deepEqual(lines, ["#1  fix  文件模式  stage:implement  票 -  已停止 → /flow resume 1"]);
     assert.equal(gitCalls.some((call) => call.startsWith("merge-tree")), false);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
 
-test("local mode without gh shows global queue in flow, Watch, and progress report", async () => {
+test("file mode without gh shows global queue in flow, Watch, and progress report", async () => {
   const root = await repository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const worktreePath = path.join(root, "flow-1");
   await git(["worktree", "add", worktreePath, "-b", "flow-1"], root);
-  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-local-queue-"));
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-queue-"));
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   const routes = parseRoutes(`${ROUTE_TABLE_TEXT}max_workers = 1\n`);
@@ -765,7 +838,7 @@ test("local mode without gh shows global queue in flow, Watch, and progress repo
     const worktree = realpathSync(worktreePath);
     await markQueued(1, worktree);
     const base = {
-      trackerSetting: { kind: "local", scope: "local" },
+      trackerSetting: { kind: "files", scope: "local" },
       cwd: root,
       git: async (args, options = {}) => git(args, options.cwd ?? root),
       gh: async () => {
@@ -814,7 +887,7 @@ test("local mode without gh shows global queue in flow, Watch, and progress repo
   }
 });
 
-test("local merge refuses when the main checkout is not clean", async () => {
+test("file mode merge refuses when the main checkout is not clean", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
     await fs.writeFile(path.join(root, "unrelated.txt"), "unrelated\n");
@@ -842,7 +915,7 @@ test("local merge refuses when the main checkout is not clean", async () => {
   }
 });
 
-test("local merge switches the main checkout back to its original branch", async () => {
+test("file mode merge switches the main checkout back to its original branch", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
     await git(["switch", "-c", "topic"], root);
@@ -864,7 +937,7 @@ test("local merge switches the main checkout back to its original branch", async
   }
 });
 
-test("local merge restores the checkout when the commit is rejected", async () => {
+test("file mode merge restores the checkout when the commit is rejected", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
     await fs.writeFile(
@@ -905,7 +978,7 @@ test("local merge restores the checkout when the commit is rejected", async () =
   }
 });
 
-test("local merge restores the checkout when a hook edits files before rejecting", async () => {
+test("file mode merge restores the checkout when a hook edits files before rejecting", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
     await fs.writeFile(
@@ -946,7 +1019,7 @@ test("local merge restores the checkout when a hook edits files before rejecting
   }
 });
 
-test("local merge reports tracker read failures as themselves", async () => {
+test("file mode merge reports tracker read failures as themselves", async () => {
   const { root, tracker } = await mergeableRepository();
   const failingTracker = {
     ...tracker,
@@ -978,7 +1051,7 @@ test("local merge reports tracker read failures as themselves", async () => {
   }
 });
 
-test("local merge keeps the commit failure when restoring fails", async () => {
+test("file mode merge keeps the commit failure when restoring fails", async () => {
   const { root, tracker } = await mergeableRepository();
   try {
     await git(["switch", "-c", "topic"], root);
@@ -1008,10 +1081,10 @@ test("local merge keeps the commit failure when restoring fails", async () => {
   }
 });
 
-test("local conflict resume activates the rebase path without remote operations", async () => {
+test("file mode conflict resume activates the rebase path without remote operations", async () => {
   const root = await readyRepository(true);
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const routesFile = path.join(root, "routes");
   const gitCalls = [];
   const launches = [];
@@ -1024,7 +1097,7 @@ test("local conflict resume activates the rebase path without remote operations"
   };
   try {
     const lines = await resumeFlow(1, {
-      trackerSetting: { kind: "local", scope: "local" },
+      trackerSetting: { kind: "files", scope: "local" },
       tracker,
       git: gitIo,
       gh: async () => {
@@ -1072,13 +1145,13 @@ test("local conflict resume activates the rebase path without remote operations"
   }
 });
 
-test("local conflict resume at stage:pr keeps the stage label", async () => {
+test("file mode conflict resume at stage:pr keeps the stage label", async () => {
   const root = await readyRepository(true, "pr");
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const gitIo = async (args, options = {}) => runGit(args, options.cwd ?? root);
   await resumeFlow(1, {
-    trackerSetting: { kind: "local", scope: "local" },
+    trackerSetting: { kind: "files", scope: "local" },
     tracker,
     git: gitIo,
     gh: async () => {
@@ -1115,23 +1188,25 @@ test("local conflict resume at stage:pr keeps the stage label", async () => {
   assert.equal(action.stage, "pr");
 });
 
-test("local preflight succeeds without calling gh", async () => {
-  const root = await repository();
-  try {
-    const { env } = await preflightEnvironment(root);
-    const { stdout, stderr } = await exec(process.execPath, [flowctlPath, "preflight"], {
-      cwd: root,
-      env,
-    });
+test("file mode preflight succeeds without calling gh for files and local", async () => {
+  for (const kind of ["local", "files"]) {
+    const root = await repository(kind);
+    try {
+      const { env } = await preflightEnvironment(root);
+      const { stdout, stderr } = await exec(process.execPath, [flowctlPath, "preflight"], {
+        cwd: root,
+        env,
+      });
 
-    assert.equal(stdout, "preflight: ok\n");
-    assert.doesNotMatch(stderr, /unexpected gh call/);
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
+      assert.equal(stdout, "preflight: ok\n");
+      assert.doesNotMatch(stderr, /unexpected gh call/);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   }
 });
 
-test("local preflight rejects a Git version without merge-tree --write-tree", async () => {
+test("file mode preflight rejects a Git version without merge-tree --write-tree", async () => {
   const root = await repository();
   try {
     const { env } = await preflightEnvironment(root, { oldGit: true });
@@ -1150,7 +1225,7 @@ test("local preflight rejects a Git version without merge-tree --write-tree", as
   }
 });
 
-test("local rebase and review templates use the local base and never push", async () => {
+test("file mode rebase and review templates use the local base and never push", async () => {
   const issue = { url: "/flow issue show 1" };
   const action = { stage: "pr", rebase: true };
   const common = { repo: "/repo", worktree: "/worktrees/flow-1", skipped: "无", baseBranch: "main" };
@@ -1163,13 +1238,13 @@ test("local rebase and review templates use the local base and never push", asyn
     ...common,
     baseRevision: "main",
     fetchStep: "没有 origin，跳过 fetch",
-    pushStep: "不要 push：本地模式从不 push",
+    pushStep: "不要 push：文件模式从不 push",
   });
   const withOrigin = dispatchTemplateValues(1, issue, action, {
     ...common,
     baseRevision: "main",
     fetchStep: "git fetch origin main",
-    pushStep: "不要 push：本地模式从不 push",
+    pushStep: "不要 push：文件模式从不 push",
   });
   const rebase = await render("rebase.md", noOrigin);
   const review = await render("review.md", {
@@ -1196,7 +1271,7 @@ test("local rebase and review templates use the local base and never push", asyn
   assert.match(await render("ticket.md", ticketValues), /ticket \/flow issue show 2/);
 });
 
-test("local rebase dispatch fetches the base branch with an origin and never pushes", async () => {
+test("file mode rebase dispatch fetches the base branch with an origin and never pushes", async () => {
   const root = await rebaseRepository();
   const gitLog = path.join(root, "git.log");
   try {
@@ -1229,10 +1304,10 @@ test("local rebase dispatch fetches the base branch with an origin and never pus
   }
 });
 
-test("local snapshot uses the local base as the shared revision with an origin", async () => {
+test("file mode snapshot uses the local base as the shared revision with an origin", async () => {
   const root = await rebaseRepository();
   const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-  const tracker = localTracker({ root: path.join(commonDir, "flow") });
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
   const gitCalls = [];
   try {
     await collectSnapshot(1, {
@@ -1257,7 +1332,7 @@ test("local snapshot uses the local base as the shared revision with an origin",
   }
 });
 
-test("local finish marks a reviewed Flow ready without a PR", async () => {
+test("file mode finish marks a reviewed Flow ready without a PR", async () => {
   const { root, tracker } = await finishingRepository();
   try {
     const { env } = await preflightEnvironment(root);
@@ -1281,7 +1356,7 @@ test("local finish marks a reviewed Flow ready without a PR", async () => {
   }
 });
 
-test("local progress reports update the same comment", async () => {
+test("file mode progress reports update the same comment", async () => {
   const { root, tracker } = await finishingRepository();
   try {
     const { env } = await preflightEnvironment(root);
@@ -1302,22 +1377,24 @@ test("local progress reports update the same comment", async () => {
   }
 });
 
-test("local issue commands use the selected tracker from the CLI", async () => {
-  const root = await repository();
-  try {
-    const { env } = await preflightEnvironment(root);
-    const { stdout, stderr } = await exec(
-      process.execPath,
-      [flowctlPath, "issue", "new", "--title", "本地票", "--body-file", "/dev/null"],
-      { cwd: root, env },
-    );
-    const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
-    const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "1", "issue.md"), "utf8");
+test("file mode issue commands use the selected tracker from the CLI for files and local", async () => {
+  for (const kind of ["local", "files"]) {
+    const root = await repository(kind);
+    try {
+      const { env } = await preflightEnvironment(root);
+      const { stdout, stderr } = await exec(
+        process.execPath,
+        [flowctlPath, "issue", "new", "--title", "本地票", "--body-file", "/dev/null"],
+        { cwd: root, env },
+      );
+      const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+      const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "1", "issue.md"), "utf8");
 
-    assert.equal(stdout, "#1 /flow issue show 1\n");
-    assert.match(issue, /title: "本地票"/);
-    assert.doesNotMatch(stderr, /unexpected gh call/);
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
+      assert.equal(stdout, "#1 /flow issue show 1\n");
+      assert.match(issue, /title: "本地票"/);
+      assert.doesNotMatch(stderr, /unexpected gh call/);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   }
 });

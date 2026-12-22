@@ -140,8 +140,8 @@ test("runWait：冷却等待期间收到 Orca 消息时照常返回", async () =
   }
 });
 
-test("runWait：本地模式不受整机 GitHub 冷却影响", async () => {
-  const state = await trackedMkdtemp(join(tmpdir(), "wait-cooldown-local-"));
+test("runWait：文件模式不受整机 GitHub 冷却影响", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "wait-cooldown-files-"));
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   const now = new Date(2026, 11, 22, 12, 0).getTime();
@@ -154,7 +154,7 @@ test("runWait：本地模式不受整机 GitHub 冷却影响", async () => {
     writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
     let viewed = false;
     await runWait(7, {
-      tracker: { kind: "local" },
+      tracker: { kind: "files" },
       view: async () => {
         viewed = true;
         return { comments: [{ body: `<!-- flow:progress reported=${now - 1_800_000} stages= -->` }] };

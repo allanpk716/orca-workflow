@@ -565,11 +565,12 @@ export async function assertFlowClean(baseline = null) {
   assert.deepEqual(unexpected.worktrees, [], "flow worktree remains");
 }
 
-export async function createLocalSmokeRepository() {
-  const root = (await run("mktemp", ["-d", "/tmp/orca-flow-local-XXXXXX"])).trim();
+export async function createFileSmokeRepository() {
+  const root = (await run("mktemp", ["-d", "/tmp/orca-flow-file-XXXXXX"])).trim();
   await git(["init", "--initial-branch", "main"], { cwd: root });
   await git(["config", "user.name", "orca-e2e"], { cwd: root });
   await git(["config", "user.email", "orca-e2e@example.invalid"], { cwd: root });
+  await git(["config", "flow.tracker", "files"], { cwd: root });
   await fs.mkdir(path.join(root, "test"), { recursive: true });
   await fs.writeFile(path.join(root, "greet.mjs"), [
     "const args = process.argv.slice(2);",
@@ -590,15 +591,15 @@ export async function createLocalSmokeRepository() {
     "",
   ].join("\n"), "utf8");
   await git(["add", "--", "greet.mjs", "test/greet.test.mjs"], { cwd: root });
-  await git(["commit", "-m", "Seed local-mode smoke repository"], { cwd: root });
+  await git(["commit", "-m", "Seed file-mode smoke repository"], { cwd: root });
   return (await git(["rev-parse", "--show-toplevel"], { cwd: root })).trim();
 }
 
-export async function localIssueView(context, flowId) {
+export async function fileIssueView(context, flowId) {
   return parseJsonOutput(await flowctl(context, ["issue", "show", String(flowId), "--json"]));
 }
 
-export async function cleanupLocalMode(context) {
+export async function cleanupFileMode(context) {
   if (!context) return [];
   const errors = [];
   const step = (label, task) => task().catch((error) => {
@@ -608,7 +609,7 @@ export async function cleanupLocalMode(context) {
   const branch = context.flowId ? `flow-${context.flowId}` : null;
 
   if (context.flowId) await step("flowctl stop", async () => {
-    const issue = await localIssueView(context, context.flowId);
+    const issue = await fileIssueView(context, context.flowId);
     const labels = issue.labels ?? [];
     if (issue.state === "OPEN" && (labels.includes("flow:active") || labels.includes("flow:ready"))) {
       await flowctl({ ...context, terminalHandle: null }, ["stop", String(context.flowId)], { timeout: 180_000 });

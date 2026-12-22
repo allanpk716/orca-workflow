@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   flowTasks,
+  markQueued,
   parseProgress,
   parseRoutes,
   progressReport,
@@ -168,6 +169,37 @@ test("progressReport：#52 失败 Gate 压成人话并保留提交证据", () =>
     "等待你：Gate——第 1 轮修复 Worker 跑完了，但没找到符合要求的提交；" +
       "证据：1717cc0 Review-Fix round=1 #52: fix parsing；建议选：再试一次，先看证据（已等 1m）",
   );
+});
+
+test("progressReport：全局排队时在当前 Stage 后注明", async () => {
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-progress-queue-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const worktree = "/worktrees/flow-7";
+    await markQueued(7, worktree);
+    const queued = progressReport(snapshot({
+      worktree,
+      globalWorkers: { running: 1, limit: 1, full: true },
+    }));
+    assert.match(queued.text, /当前 Stage：implement，已持续 <1m（全局排队中）/);
+
+    const notFull = progressReport(snapshot({
+      worktree,
+      globalWorkers: { running: 0, limit: 1, full: false },
+    }));
+    assert.doesNotMatch(notFull.text, /全局排队中/);
+
+    await markQueued(7, worktree, { now: () => Date.now() - 61_000 });
+    const stale = progressReport(snapshot({
+      worktree,
+      globalWorkers: { running: 1, limit: 1, full: true },
+    }));
+    assert.doesNotMatch(stale.text, /全局排队中/);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("progressReport：旧格式失败 Gate 没有证据行时不预设没有提交", () => {

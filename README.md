@@ -386,6 +386,23 @@ removes only symlinks owned by this repository; there is no legacy cleanup
 mode. New clones must run the `git config` command above so the pre-commit
 hook runs the L0 tests and budget check.
 
+## Worker 上限（max_workers）
+
+在 Route table 里设置 `max_workers`，可以限制本机同时运行的 supervised Worker
+数量：
+
+```sh
+node skills/flow/flowctl.mjs routes set max_workers 2
+```
+
+`max_workers` 必须是正整数；不写这一行时默认不限。要取消限制，编辑 Route table
+并删除 `max_workers` 行。名额、排队标记和派发锁都放在
+`$XDG_STATE_HOME/orca-workflow/`（未设置时为 `~/.local/state/orca-workflow/`），
+只读本机 Orca 状态，因此 GitHub 和 Local tracker 行为一致。
+
+已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
+也可能来自请求速率或 token 速率限制，并发上限只能削峰。
+
 ## Local mode (no GitHub)
 
 Local mode stores Flow issues, tickets, comments, and labels in the repository

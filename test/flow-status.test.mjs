@@ -9,11 +9,15 @@ import {
   collectStatus,
   flowState,
   flowStatusLine,
+  globalWorkerUsage,
   liveCoordinatorHandles,
+  markQueued,
+  parseRoutes,
   statusFlows,
   stopFlows,
   workersToStop,
 } from "../skills/flow/flowctl.mjs";
+import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
@@ -264,6 +268,130 @@ test("collectStatus summarizes active Flows without ever calling orchestration c
   assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
   assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
   assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
+});
+
+test("collectStatus marks a fresh global queue in the running line", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-queue-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, WORKTREE);
+    let usageCalls = 0;
+    const lines = await collectStatus({
+      ...makeIo(),
+      globalUsage: async () => {
+        usageCalls += 1;
+        return { running: 1, limit: 1, full: true };
+      },
+    });
+
+    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
+    assert.equal(usageCalls, 1);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("collectStatus ignores a stale queue marker without counting workers", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-stale-queue-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, WORKTREE, { now: () => Date.now() - 61_000 });
+    let usageCalls = 0;
+    const lines = await collectStatus({
+      ...makeIo(),
+      globalUsage: async () => {
+        usageCalls += 1;
+        return { running: 1, limit: 1, full: true };
+      },
+    });
+
+    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.equal(usageCalls, 0);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("collectStatus counts global workers once for every queued Flow", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-queue-two-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, "/repo-a/flow-7");
+    await markQueued(8, "/repo-b/flow-8");
+    let usageCalls = 0;
+    const io = makeIo({
+      activeIssues: [flowIssue(), flowIssue({ number: 8, title: "Second Flow" })],
+    });
+    io.git = async (args) => {
+      io.calls.push({ tool: "git", command: args[0], args });
+      if (args[0] === "worktree" && args[1] === "list") {
+        return "worktree /repo-a/flow-7\nbranch refs/heads/flow-7\n" +
+          "worktree /repo-b/flow-8\nbranch refs/heads/flow-8\n";
+      }
+      if (args[0] === "branch" && args[1] === "--list") return "flow-7\nflow-8\n";
+      return "";
+    };
+
+    const lines = await collectStatus({
+      ...io,
+      globalUsage: async () => {
+        usageCalls += 1;
+        return { running: 1, limit: 1, full: true };
+      },
+    });
+
+    assert.equal(usageCalls, 1);
+    assert.equal(lines.filter((line) => line.includes("全局排队中（Worker 1/1）")).length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("collectStatus distinguishes same Flow IDs by worktree path", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-queue-path-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, "/repo-a/flow-7");
+    const usage = async () => ({ running: 1, limit: 1, full: true });
+    const queued = await collectStatus({ ...makeIo({ worktree: "/repo-a/flow-7" }), globalUsage: usage });
+    const other = await collectStatus({ ...makeIo({ worktree: "/repo-b/flow-7" }), globalUsage: usage });
+
+    assert.deepEqual(queued, ["无需操作", "运行中：#7 stage:implement 票 4/14 · 全局排队中（Worker 1/1）"]);
+    assert.deepEqual(other, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("collectStatus hides the queue and skips worker-list when no limit is set", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-queue-unlimited-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    await markQueued(7, WORKTREE);
+    const io = makeIo();
+    const lines = await collectStatus({
+      ...io,
+      globalUsage: async () => globalWorkerUsage({
+        orca: io.orca,
+        readRoutes: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT) }),
+      }),
+    });
+
+    assert.deepEqual(lines, ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    assert.equal(io.calls.some((call) => call.tool === "orca" && call.command === "orchestration" && call.args[0] === "worker-list" && call.args.includes("--terminal-state")), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("merged Flow cleanup calls the steps in order and reports success", async () => {

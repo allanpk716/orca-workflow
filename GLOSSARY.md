@@ -88,6 +88,14 @@ _Avoid_: 需求变更单, CR
 用户在 Coordinator 标签页说的、只要求推进 Flow 的话，例如"继续""重跑""接着派票""#60 已人工关闭，继续"。Coordinator 只重新开始循环，不当成 Change request，也不改 Stage。分不清是操作指令还是 Change request 时，问用户一次。
 _Avoid_: 命令, command
 
+**Worker 上限**（Global worker limit）:
+整台机器上同时运行的 Worker 最多几个，由用户设定，跨 Flow、跨仓库共用；macOS 主机和 WSL 主机各算各的。Design session 和 Coordinator 不占名额。没设就不限。
+_Avoid_: 并发池, slot, 配额
+
+**全局排队**（Global queue）:
+Worker 上限已满时，Flow 等名额空出来再派下一个 Worker 的状态。它不是 Gate，也不算失败，名额空出后自动继续；不保证先来先派。
+_Avoid_: 并发池, slot, 配额, 限流失败
+
 **Gate**:
 Coordinator 停下来等用户决定的点，例如合并前确认、Worker 重试后仍失败、合并冲突解决不了。
 _Avoid_: 停车, park, 拍板

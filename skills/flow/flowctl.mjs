@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
 import fs from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -54,7 +56,9 @@ export const MATTPCCOCK_SKILLS = [
   "pr",
 ];
 const INTERVALS = { report_interval: "reportInterval", watch_interval: "watchInterval" };
-const ROUTE_KEYS = new Set([...ROUTE_STAGES, ...Object.keys(INTERVALS)]);
+const MAX_WORKERS_KEY = "max_workers";
+const MAX_WORKERS_RE = /^[1-9]\d*$/;
+const ROUTE_KEYS = new Set([...ROUTE_STAGES, ...Object.keys(INTERVALS), MAX_WORKERS_KEY]);
 const DURATION_RE = /^([1-9][0-9]*)([smh])$/;
 function routeEntries(text) {
   if (typeof text !== "string") throw new TypeError("parseRoutes expects route table text");
@@ -74,9 +78,16 @@ function routeEntries(text) {
   return entries;
 }
 export function parseRoutes(text, { complete = true } = {}) {
-  const parsed = { routes: {}, reportInterval: null, watchInterval: null };
+  const parsed = { routes: {}, reportInterval: null, watchInterval: null, maxWorkers: null };
   for (const { index, key, value } of routeEntries(text)) {
     const line = index + 1;
+    if (key === MAX_WORKERS_KEY) {
+      if (parsed.maxWorkers !== null) throw new Error(`duplicate ${key} on line ${line}`);
+      if (!MAX_WORKERS_RE.test(value))
+        throw new Error(`invalid ${key} on line ${line}: ${value} (expected a positive integer)`);
+      parsed.maxWorkers = Number(value);
+      continue;
+    }
     if (INTERVALS[key]) {
       const field = INTERVALS[key];
       if (parsed[field] !== null) throw new Error(`duplicate ${key} on line ${line}`);
@@ -174,6 +185,11 @@ const routeArgs = (route) => {
 
 export function setRoutesText(text, key, value) {
   parseRoutes(text, { complete: false });
+  if (key === MAX_WORKERS_KEY) {
+    if (typeof value !== "string" || !MAX_WORKERS_RE.test(value))
+      throw new Error(`invalid ${key}: ${value} (expected a positive integer)`);
+    return replaceRouteLine(text, key, `${key} = ${value}`);
+  }
   if (INTERVALS[key]) {
     if (!isReportInterval(value)) throw new Error(`invalid ${key}: ${value} (expected <positive-number>s, m, or h)`);
     return replaceRouteLine(text, key, `${key} = ${value}`);
@@ -258,6 +274,7 @@ export const FLOW_LABELS = [
 export const WAIT_LIMIT_MS = 1_440_000;
 export const HUMAN_TICKET_POLL_MS = 60_000;
 export const TRANSIENT_ORCA_RE = /previous worker still exiting/;
+const MAX_TRANSIENT_QUEUE_FAILURES = 3;
 export const DIAGNOSIS_MARKER = "<!-- flow:diagnosis -->";
 const DIAGNOSIS_MARKER_RE = /<!--\s*flow\s*:\s*diagnosis\s*-->/i;
 const DESIGN_DONE_MARKER_RE = /<!--\s*flow\s*:\s*design-done\s*-->/i;
@@ -271,6 +288,11 @@ const REVIEW_SUMMARY_RE = /^- \[(重要|次要)\](?:\[(回归|未修好)\])? .+�
 const TRADEOFF_BLOCK_RE =
   /<!--\s*flow\s*:\s*tradeoff\s*-->([\s\S]*?)<!--\s*\/\s*flow\s*:\s*tradeoff\s*-->/i;
 const GATE_MARKER_RE = /<!-- flow:gate round=(\d+) choice=(pr|fix|stop|rereview|t\d+) -->/g;
+const RETRY_INTENT_RE = new RegExp(
+  "^<!--\\s*flow:gate-retry run=(\\S+) stage=(\\w+)" +
+    "(?: ticket=(\\d+))?(?: round=(\\d+))?(?: findings=(\\d+))?(?: rebase=(true))?" +
+    " attempt=(\\d+) choice=(retry|reroute)\\s*-->$",
+);
 const AWAIT_HUMAN_MARKER_RE = /^<!--\s*flow:await-human tickets=(\d+(?:,\d+)*)\s*-->$/;
 const TASK_TITLE_RE = /^flow-\d+ (\w+) attempt=(\d+)(?: (ticket|round|findings)=(\d+)| (rebase))?$/;
 const PROGRESS_MARKER_RE = /^<!--\s*flow:progress reported=(\d+) stages=(\S*)(?: done=(\d+))?\s*-->$/;
@@ -944,6 +966,42 @@ export function parseGateMarkers(comments) {
   );
 }
 
+export function parseRetryIntents(comments) {
+  return (comments ?? []).flatMap((comment) =>
+    String(comment?.body ?? "")
+      .split(/\r?\n/)
+      .map((line) => RETRY_INTENT_RE.exec(line.trim()))
+      .filter((match) => match !== null)
+      .map((match) => ({
+        run: match[1],
+        stage: match[2],
+        ...(match[3] !== undefined ? { ticket: Number(match[3]) } : {}),
+        ...(match[4] !== undefined ? { round: Number(match[4]) } : {}),
+        ...(match[5] !== undefined ? { findingsRound: Number(match[5]) } : {}),
+        ...(match[6] !== undefined ? { rebase: true } : {}),
+        attempt: Number(match[7]),
+        choice: match[8],
+      })),
+  );
+}
+
+function retryIntentComment(runId, action, choice) {
+  const fields = [
+    `run=${runId}`,
+    `stage=${action.stage}`,
+    ...(action.ticket !== undefined ? [`ticket=${action.ticket}`] : []),
+    ...(action.round !== undefined ? [`round=${action.round}`] : []),
+    ...(action.findingsRound !== undefined ? [`findings=${action.findingsRound}`] : []),
+    ...(action.rebase === true ? ["rebase=true"] : []),
+    `attempt=${action.attempt}`,
+    `choice=${choice}`,
+  ];
+  const label = choice === "reroute" ? "先改 Route 再试" : "再试一次";
+  const intent =
+    `用户选择：${label}；已记录重试意图，全局排队时不重复询问，名额空出后自动派发第 ${action.attempt} 次。`;
+  return `<!-- flow:gate-retry ${fields.join(" ")} -->\n${intent}`;
+}
+
 function timestamp(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   const text = String(value ?? "");
@@ -1062,8 +1120,14 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
   const lines = [done ? `Flow #${flow.id} 完成汇总` : `Flow #${flow.id} 进度`];
   if (!done) {
     const current = state.stages.at(-1);
+    const globallyQueued = snapshot.globalWorkers?.full === true
+      && snapshot.worktree != null
+      && readQueued(snapshot.worktree) !== null;
     if (current !== undefined)
-      lines.push(`当前 Stage：${current.stage}，已持续 ${formatElapsed(snapshot.now - current.at)}`);
+      lines.push(
+        `当前 Stage：${current.stage}，已持续 ${formatElapsed(snapshot.now - current.at)}` +
+          (globallyQueued ? "（全局排队中）" : ""),
+      );
     if (state.stages[0] !== undefined) lines.push(`Flow 已运行 ${formatElapsed(snapshot.now - state.stages[0].at)}`);
     const tickets = (snapshot.tickets ?? [])
       .map((ticket) => `#${ticket.number} ${ticketState(ticket, snapshot.tasks)}`)
@@ -1138,6 +1202,17 @@ function failureGate(snapshot, unit, last, reason, quota) {
   };
 }
 
+function hasRetryIntent(snapshot, unit, attempt) {
+  return (snapshot.retryIntents ?? []).some((intent) =>
+    intent.run === (snapshot.run?.id ?? null) &&
+    intent.stage === unit.dispatch.stage &&
+    intent.attempt === attempt &&
+    (intent.ticket ?? undefined) === unit.dispatch.ticket &&
+    (intent.round ?? undefined) === unit.dispatch.round &&
+    (intent.findingsRound ?? undefined) === unit.dispatch.findingsRound &&
+    (intent.rebase ?? undefined) === unit.dispatch.rebase);
+}
+
 function settleUnit(snapshot, tasks, unit) {
   const active = tasks
     .filter((task) => task.status === "active")
@@ -1157,7 +1232,9 @@ function settleUnit(snapshot, tasks, unit) {
   if (success) return success;
   const reason = last.status === "failed" ? (last.result ?? `${unit.label} Worker 任务失败`) : unit.failure;
   const quota = QUOTA_RE.test(reason);
-  if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, Number(last.attempt) + 1, reason);
+  const retryAttempt = Number(last.attempt) + 1;
+  if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, retryAttempt, reason);
+  if (hasRetryIntent(snapshot, unit, retryAttempt)) return unitDispatch(snapshot, unit, retryAttempt, reason);
   return failureGate(snapshot, unit, last, reason, quota);
 }
 
@@ -1316,6 +1393,16 @@ function commitEvidence(snapshot) {
   return rows.length === 0 ? "flow 分支上没有新提交" : `flow 分支上最近的提交：\n${rows.join("\n")}`;
 }
 
+function globalWorkerWaitAction(globalWorkers) {
+  return {
+    type: "wait",
+    reason: "global_worker_limit",
+    running: globalWorkers.running ?? null,
+    limit: globalWorkers.limit ?? null,
+    retryAfterMs: 15_000,
+  };
+}
+
 export function decideNext(snapshot) {
   const action = decideNextCore(snapshot);
   if (
@@ -1325,6 +1412,9 @@ export function decideNext(snapshot) {
     gateDecision(snapshot).type !== "await_gate"
   ) {
     return { type: "resolve_gate", choice: "stale", ...staleGatePlan(snapshot) };
+  }
+  if (action.type === "dispatch" && snapshot.globalWorkers?.full === true) {
+    return globalWorkerWaitAction(snapshot.globalWorkers);
   }
   return action;
 }
@@ -1646,6 +1736,54 @@ export async function waitWithHumanTickets({
     }
     const consumed = now() - startedAt - elapsedBefore;
     await sleep(Math.max(0, segmentMs - consumed));
+  }
+  return { type: "timeout" };
+}
+
+async function waitGlobalQueue({
+  flowId,
+  worktree,
+  intervalMs,
+  previous,
+  globalUsage,
+  check,
+  markQueue,
+  random,
+  sleep,
+  now,
+  timeoutMs,
+}) {
+  const commandStartedAt = now();
+  let transientUsageFailures = 0;
+  while (now() - commandStartedAt < timeoutMs) {
+    const lockFresh = await dispatchLockFresh({ now });
+    let usage = null;
+    if (!lockFresh) {
+      try {
+        usage = await globalUsage();
+        transientUsageFailures = 0;
+      } catch (error) {
+        // Orca 偶发瞬时错误时当作"仍满"继续轮询；持续失败才把错误交给上层。
+        const transient = TRANSIENT_ORCA_RE.test(String(error?.message ?? ""));
+        if (!transient || ++transientUsageFailures >= MAX_TRANSIENT_QUEUE_FAILURES) throw error;
+      }
+    }
+    if (!lockFresh && usage !== null && !usage.full) {
+      await clearQueued(worktree);
+      return { type: "timeout" };
+    }
+    if (lockFresh || usage?.full) await markQueue(flowId, worktree);
+    const pollMs = 15_000 + Math.floor(Number(random()) * 5_000);
+    const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
+    const waitRemaining = timeoutMs - (now() - commandStartedAt);
+    const segmentMs = Math.min(pollMs, remaining, waitRemaining);
+    const checkStartedAt = now();
+    const result = await check(segmentMs);
+    if (result.type !== "timeout") return result;
+    const consumed = now() - checkStartedAt;
+    await sleep(Math.max(0, segmentMs - consumed));
+    if (reportWaitMs(previous?.reportedAt, intervalMs, now()) <= 0) return { type: "report_due" };
+    if (now() - commandStartedAt >= timeoutMs) return { type: "timeout" };
   }
   return { type: "timeout" };
 }
@@ -2316,6 +2454,252 @@ async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
   return { text, routes: parseRoutes(text, options) };
 }
 
+export function flowStateDir() {
+  const home = process.env.HOME || os.userInfo().homedir;
+  const stateHome = process.env.XDG_STATE_HOME || path.join(home, ".local/state");
+  return path.join(stateHome, "orca-workflow");
+}
+
+const QUEUE_TTL_MS = 60_000;
+
+function queuedWorktree(worktree) {
+  return path.resolve(String(worktree));
+}
+
+function queuedMarkerFile(worktree) {
+  const digest = createHash("sha1").update(queuedWorktree(worktree)).digest("hex");
+  return path.join(flowStateDir(), "queue", `${digest}.json`);
+}
+
+function queueMarkerValue(flowId, worktree, since) {
+  return { flowId, worktree: queuedWorktree(worktree), since };
+}
+
+export async function markQueued(flowId, worktree, { now = Date.now } = {}) {
+  flowIdArgument(flowId);
+  const timestamp = Number(now());
+  const existing = readQueued(worktree, { now: () => timestamp });
+  const value = queueMarkerValue(flowId, worktree, existing?.since ?? new Date(timestamp).toISOString());
+  const file = queuedMarkerFile(worktree);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, `${JSON.stringify(value)}\n`, "utf8");
+  await fs.utimes(file, timestamp / 1000, timestamp / 1000);
+  return true;
+}
+
+export async function clearQueued(worktree) {
+  const file = queuedMarkerFile(worktree);
+  const exists = await fs.stat(file).then(() => true).catch(() => false);
+  if (!exists) return false;
+  await fs.rm(file, { force: true });
+  return true;
+}
+
+export function readQueued(worktree, { now = Date.now } = {}) {
+  const file = queuedMarkerFile(worktree);
+  let stats;
+  try {
+    stats = statSync(file);
+  } catch {
+    return null;
+  }
+  if (Number(now()) - stats.mtimeMs > QUEUE_TTL_MS) {
+    rmSync(file, { force: true });
+    return null;
+  }
+  try {
+    const value = JSON.parse(readFileSync(file, "utf8"));
+    if (value?.flowId === undefined || value.worktree !== queuedWorktree(worktree) || typeof value.since !== "string")
+      return null;
+    return queueMarkerValue(Number(value.flowId), worktree, value.since);
+  } catch {
+    return null;
+  }
+}
+
+const DISPATCH_LOCK_TTL_MS = 180_000;
+
+async function dispatchLockIdentity(lock) {
+  const stats = await fs.stat(lock).catch(() => null);
+  if (stats === null) return null;
+  const token = await fs.readFile(path.join(lock, "token"), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return { mtimeMs: stats.mtimeMs, token };
+}
+
+const sameDispatchLock = (held, taken) =>
+  held.token !== null
+    ? held.token === taken?.token
+    : taken?.token === null && held.mtimeMs === taken?.mtimeMs;
+
+async function claimDispatchLock(lock) {
+  const token = randomUUID();
+  try {
+    await fs.mkdir(lock);
+  } catch (error) {
+    if (error.code === "EEXIST") return null;
+    throw error;
+  }
+  try {
+    await fs.writeFile(path.join(lock, "token"), token, "utf8");
+    return token;
+  } catch (error) {
+    await fs.rm(lock, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function acquireDispatchLock({ stateDir = flowStateDir(), now = Date.now } = {}) {
+  const lock = path.join(stateDir, "dispatch.lock");
+  await fs.mkdir(path.dirname(lock), { recursive: true });
+  const claimed = await claimDispatchLock(lock);
+  if (claimed !== null) return { token: claimed };
+  const held = await dispatchLockIdentity(lock);
+  const reclaim = async () => {
+    const token = await claimDispatchLock(lock);
+    return token === null ? null : { token };
+  };
+  if (held === null) return reclaim();
+  if (Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS) return null;
+  const abandoned = `${lock}.abandoned-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+  } catch (error) {
+    if (error.code === "ENOENT") return reclaim();
+    throw error;
+  }
+  const taken = await dispatchLockIdentity(abandoned);
+  if (!sameDispatchLock(held, taken)) {
+    await fs.rename(abandoned, lock).catch(() => {});
+    return null;
+  }
+  await fs.rm(abandoned, { recursive: true, force: true });
+  return reclaim();
+}
+
+export async function releaseDispatchLock({ stateDir = flowStateDir(), token } = {}) {
+  const lock = path.join(stateDir, "dispatch.lock");
+  // 先就地核对令牌：锁已被别人接管时直接返回，连 rename 都不做，不给第三个进程留下拿锁的空窗。
+  const held = await dispatchLockIdentity(lock);
+  if (held === null) return;
+  if (token !== undefined && held.token !== token) return;
+  const abandoned = `${lock}.release-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    const taken = await dispatchLockIdentity(abandoned);
+    if (taken !== null && token !== undefined && taken.token !== token) {
+      // 就地核对之后、rename 之前被别人接管，放回去，不删。
+      await restoreDispatchLock(abandoned, lock);
+      return;
+    }
+    await fs.rm(abandoned, { recursive: true, force: true });
+  } catch (error) {
+    await restoreDispatchLock(abandoned, lock);
+    throw error;
+  }
+}
+
+async function dispatchLockFresh({ stateDir = flowStateDir(), now = Date.now } = {}) {
+  const held = await dispatchLockIdentity(path.join(stateDir, "dispatch.lock"));
+  return held !== null && Number(now()) - held.mtimeMs <= DISPATCH_LOCK_TTL_MS;
+}
+
+async function dispatchLockWaitAction(flowId) {
+  const worktree = await flowWorktree(flowId);
+  if (worktree === null) return null;
+  if (readQueued(worktree)?.flowId !== flowId) return null;
+  if (!(await dispatchLockFresh())) return null;
+  const usage = await globalWorkerUsage();
+  return globalWorkerWaitAction(usage);
+}
+
+async function restoreDispatchLock(abandoned, lock) {
+  try {
+    await fs.rename(abandoned, lock);
+  } catch {
+    // 原位置已被新持锁者占走，这份副本已过时，直接清理。
+    await fs.rm(abandoned, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function releaseDispatchReservation(reservation) {
+  if (reservation?.held !== true) return;
+  await releaseDispatchLock({ token: reservation.token });
+  reservation.held = false;
+}
+
+async function queuedDispatchResult(flowId, worktree, usage, workerLimit) {
+  await markQueued(flowId, worktree);
+  const running = usage?.running ?? null;
+  const limit = usage?.limit ?? workerLimit;
+  return {
+    queued: true,
+    reason: "global_worker_limit",
+    running,
+    limit,
+    say: `全局排队中（Worker ${running ?? "?"}/${limit}）`,
+  };
+}
+
+async function reserveDispatchSlot({ flowId, worktree, workerLimit }) {
+  if (workerLimit === null) return { queued: null, held: false };
+  const lock = await acquireDispatchLock();
+  if (lock === null) {
+    const usage = await globalWorkerUsage().catch(() => null);
+    return { queued: await queuedDispatchResult(flowId, worktree, usage, workerLimit), held: false };
+  }
+  try {
+    const usage = await globalWorkerUsage();
+    if (usage.full) {
+      const queued = await queuedDispatchResult(flowId, worktree, usage, workerLimit);
+      await releaseDispatchLock({ token: lock.token });
+      return { queued, held: false };
+    }
+    return { queued: null, held: true, token: lock.token };
+  } catch (error) {
+    await releaseDispatchLock({ token: lock.token });
+    throw error;
+  }
+}
+
+function globalOrcaEnv() {
+  const env = { ...process.env };
+  delete env.ORCA_TERMINAL_HANDLE;
+  return env;
+}
+
+export async function globalWorkerUsage({
+  orca = callOrca,
+  readRoutes = readAndParseRoutes,
+} = {}) {
+  const { routes } = await readRoutes();
+  const limit = routes.maxWorkers ?? null;
+  if (limit === null) return { running: null, limit: null, full: false };
+
+  let cursor = null;
+  let running = 0;
+  do {
+    const args = [
+      "worker-list",
+      "--terminal-state",
+      "active",
+      "--json",
+      ...(cursor === null ? [] : ["--cursor", cursor]),
+    ];
+    const result = await orca("orchestration", args, { env: globalOrcaEnv() });
+    running += (result?.workers ?? []).filter((worker) => worker?.terminalState === "active").length;
+    cursor = typeof result?.nextCursor === "string" && result.nextCursor !== "" ? result.nextCursor : null;
+  } while (cursor !== null);
+  return { running, limit, full: running >= limit };
+}
+
 export async function fetchRoutesCatalog(call = callOrca, { strict = false, requiredAgents = null } = {}) {
   const installed = await call("agent", ["installed", "--json"]);
   const results = await Promise.all(
@@ -2398,7 +2782,14 @@ async function flowBranchLocation(flowId, git = callGit, mode) {
 
 export async function collectSnapshot(
   flowId,
-  { gh = callGh, orca = callOrca, git = callGit, tracker, readRoutes = readAndParseRoutes } = {},
+  {
+    gh = callGh,
+    orca = callOrca,
+    git = callGit,
+    tracker,
+    readRoutes = readAndParseRoutes,
+    globalUsage = globalWorkerUsage,
+  } = {},
 ) {
   const selectedTracker = tracker ?? trackerFor(gh);
   const { issue, flow } = await loadFlow(flowId, selectedTracker);
@@ -2414,8 +2805,9 @@ export async function collectSnapshot(
   );
   const sessions = await liveDesignSessions(flow, state.designSessions, flowId, { orca, git });
   const baseRevision = mode.baseRevision(baseBranch);
-  const [{ routes }, current, tickets, log, pr] = await Promise.all([
-    readRoutes(),
+  const routeResult = await readRoutes();
+  const [globalWorkers, current, tickets, log, pr] = await Promise.all([
+    globalUsage({ orca, readRoutes: async () => routeResult }),
     orca("orchestration", ["run-current", "--json"]),
     fetchFlowTickets(flowId, selectedTracker, { body: true }),
     flowLog(flowId, baseBranch, git, baseRevision),
@@ -2447,12 +2839,15 @@ export async function collectSnapshot(
     pr,
     supportsPullRequests: selectedTracker.supportsPullRequests,
     gateChoices: parseGateMarkers(issue.comments).filter((entry) => entry.choice !== undefined),
+    retryIntents: parseRetryIntents(issue.comments),
     ...state,
     designSessions: sessions,
     lastEvent: null,
-    routes,
+    routes: routeResult.routes,
+    globalWorkers,
     run,
     tasks,
+    worktree,
     baseBranch,
     now: Date.now(),
   };
@@ -2768,7 +3163,17 @@ async function localPullRequest(flow, tracker, git) {
   };
 }
 
-async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit, cleanup = true } = {}) {
+async function collectFlowRows(
+  flows,
+  {
+    orca = callOrca,
+    tracker,
+    git = callGit,
+    cleanup = true,
+    globalUsage = globalWorkerUsage,
+    readQueue = readQueued,
+  } = {},
+) {
   const runList = flows.some((flow) => flow.status === "active")
     ? await orca("orchestration", ["run-list", "--limit", "100", "--json"])
     : { runs: [] };
@@ -2794,6 +3199,7 @@ async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit,
         info.coordinatorHandle = runState.handles[0] ?? null;
         info.designSessionHandle =
           state.designSessions.filter((session) => runState.live.has(session.handle)).at(-1)?.handle ?? null;
+        info.queuedMarker = worktree === null ? null : readQueue(worktree);
       } else {
         info.pr = tracker.supportsPullRequests
           ? await tracker.findPullRequest(`flow-${flow.id}`)
@@ -2808,6 +3214,14 @@ async function collectFlowRows(flows, { orca = callOrca, tracker, git = callGit,
     } catch (error) {
       rows.push({ flow, error: String(error.message).split("\n")[0], status: "query_failed" });
     }
+  const queuedRows = rows.filter((row) => row.info?.queuedMarker != null);
+  if (queuedRows.length > 0) {
+    const usage = await globalUsage().catch(() => null);
+    if (usage?.running != null && usage.limit != null) {
+      const label = `全局排队中（Worker ${usage.running}/${usage.limit}）`;
+      for (const row of queuedRows) row.info.globalQueueLabel = label;
+    }
+  }
   const flowStates = new Map(
     rows.map(({ flow, info, status, state }) => [flow.id, {
       status,
@@ -2887,8 +3301,20 @@ export async function collectStatus({
   numbered = true,
   cwd = process.cwd(),
   trackerSetting,
+  globalUsage,
+  readQueue,
 } = {}) {
-  const { numbered: renderNumbered, ...io } = { numbered, orca, gh, git, cleanup, cwd, trackerSetting };
+  const { numbered: renderNumbered, ...io } = {
+    numbered,
+    orca,
+    gh,
+    git,
+    cleanup,
+    cwd,
+    trackerSetting,
+    globalUsage,
+    readQueue,
+  };
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
@@ -2908,9 +3334,17 @@ function trackerMenuActions(recommendGithub) {
   });
 }
 
-export async function statusModel(
-  { orca = callOrca, gh = callGh, git = callGit, cleanup = true, cwd = process.cwd(), tracker, trackerSetting } = {},
-) {
+export async function statusModel({
+  orca = callOrca,
+  gh = callGh,
+  git = callGit,
+  cleanup = true,
+  cwd = process.cwd(),
+  tracker,
+  trackerSetting,
+  globalUsage,
+  readQueue,
+} = {}) {
   const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd, git }) : trackerSetting;
   if (setting === null) {
     const actions = trackerMenuActions(await hasGithubRemote({ cwd, git }));
@@ -2936,7 +3370,7 @@ export async function statusModel(
     (left, right) => left.number - right.number,
   );
   const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
-  const rows = await collectFlowRows(flows, { orca, tracker: selectedTracker, git, cleanup });
+  const rows = await collectFlowRows(flows, { orca, tracker: selectedTracker, git, cleanup, globalUsage, readQueue });
   const actions = [],
     running = [],
     completed = [];
@@ -2979,6 +3413,7 @@ export async function statusModel(
       },
       coordinator: flow.stage === "design" && info.designSessionHandle ? "design" :
         info.coordinatorOnline ? "online" : "interrupted",
+      ...(info.globalQueueLabel == null ? {} : { globalQueueLabel: info.globalQueueLabel }),
       hasAction: steps.length > 0,
     });
   }
@@ -3059,7 +3494,8 @@ export function renderStatusText(model, { numbered = true } = {}) {
   if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
   if (actions.length > 0) lines.push("需要你处理：", ...actions.map(actionLine));
   const running = model.running.filter((flow) => flow.hasAction === false)
-    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}`);
+    .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}` +
+      (flow.globalQueueLabel == null ? "" : ` · ${flow.globalQueueLabel}`));
   if (running.length > 0) lines.push(`运行中：${running.join("、")}`);
   if (model.unclaimed.items.length > 0 || model.unclaimed.error !== null) {
     lines.push(model.unclaimed.mergeFirst.length > 0
@@ -3220,6 +3656,7 @@ function runningLines(flow, now, width, color, showCoordinator = true) {
   }
   const segments = parts.flatMap((part, index) => index > 0 ? [{ text: " · ", code: null }, ...part] : part);
   if (parts.length > 0) lines.push(`${indent}${renderSegments(segments, width - indent.length, color)}`);
+  if (flow.globalQueueLabel != null) lines.push(`${indent}${flow.globalQueueLabel}`);
   return lines;
 }
 
@@ -3434,50 +3871,59 @@ async function execDispatch(flowId, action) {
   const baseRevision = mode.baseRevision(baseBranch);
   if (action.rebase === true && !mode.pullRequests && mode.origin)
     await syncBaseBranch(mode, { git: callGit, root: await mainCheckout(callGit), baseBranch });
-  const route = action.route ?? (await readAndParseRoutes()).routes.routes[action.stage];
+  const { routes: configuredRoutes } = await readAndParseRoutes();
+  const route = action.route ?? configuredRoutes.routes[action.stage];
   if (route === undefined) throw new Error(`no Route for stage ${action.stage}`);
   const runId = await boundRunId();
   const worktree = await requiredFlowWorktree(flowId);
-  const template = dispatchTemplate(action);
-  const skipped =
-    action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
-      ? (await fetchFlowTickets(flowId))
-          .filter((ticket) => ticket.skipped)
-          .map((ticket) => `#${ticket.number}`)
-          .join("、")
-      : "无";
-  const rendered = renderDispatchSpec(
-    await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"),
-    dispatchTemplateValues(flowId, issue, action, {
-      repo: await repositoryReference(worktree),
-      worktree,
-      skipped,
-      baseBranch,
-      baseRevision,
-      ticketReference: action.ticket === undefined ? undefined : tracker.ref(action.ticket),
-      fetchStep: mode.origin ? `git fetch origin ${baseBranch}` : "没有 origin，跳过 fetch",
-      pushStep: tracker.supportsPullRequests
-        ? `git push --force-with-lease origin flow-${flowId}`
-        : "不要 push：本地模式从不 push",
-    }),
-  );
-  const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
-  const retryPrefix =
-    `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
-    "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
-  const spec =
-    action.attempt > 1
-      ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
-      : `${reminderPrefix}${rendered}`;
-  const args = ["worker-start", "--run", runId, ...routeArgs(route)];
-  const title = dispatchTitle(flowId, action);
-  args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
+  const workerLimit = configuredRoutes.maxWorkers ?? null;
+  const slot = await reserveDispatchSlot({ flowId, worktree, workerLimit });
+  if (slot.queued !== null) return slot.queued;
   let receipt;
   try {
-    receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
-  } catch (error) {
-    if (/timed out/i.test(error.message)) throw error;
-    return rejectDispatch(runId, title, error, route);
+    const template = dispatchTemplate(action);
+    const skipped =
+      action.stage === "pr" && action.rebase !== true && flow.kind === "feature"
+        ? (await fetchFlowTickets(flowId))
+            .filter((ticket) => ticket.skipped)
+            .map((ticket) => `#${ticket.number}`)
+            .join("、")
+        : "无";
+    const rendered = renderDispatchSpec(
+      await fs.readFile(path.join(SKILL_DIR, "stages", template), "utf8"),
+      dispatchTemplateValues(flowId, issue, action, {
+        repo: await repositoryReference(worktree),
+        worktree,
+        skipped,
+        baseBranch,
+        baseRevision,
+        ticketReference: action.ticket === undefined ? undefined : tracker.ref(action.ticket),
+        fetchStep: mode.origin ? `git fetch origin ${baseBranch}` : "没有 origin，跳过 fetch",
+        pushStep: tracker.supportsPullRequests
+          ? `git push --force-with-lease origin flow-${flowId}`
+          : "不要 push：本地模式从不 push",
+      }),
+    );
+    const reminderPrefix = action.reminder === undefined ? "" : `${action.reminder}\n\n`;
+    const retryPrefix =
+      `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
+      "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
+    const spec =
+      action.attempt > 1
+        ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
+        : `${reminderPrefix}${rendered}`;
+    const args = ["worker-start", "--run", runId, ...routeArgs(route)];
+    const title = dispatchTitle(flowId, action);
+    args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
+    try {
+      receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
+    } catch (error) {
+      if (/timed out/i.test(error.message)) throw error;
+      return rejectDispatch(runId, title, error, route);
+    }
+  } finally {
+    await releaseDispatchReservation(slot);
+    await clearQueued(worktree);
   }
   return {
     runId: receipt.runId,
@@ -3676,6 +4122,24 @@ export async function execResolveGate(
   }
   const gate = plan.gate,
     choice = plan.choice;
+  if (choice === "retry" || choice === "reroute") {
+    const configured = await readAndParseRoutes();
+    const route = configured.routes.routes[gate.routeKey];
+    const workerLimit = configured.routes.maxWorkers ?? null;
+    // 只有设了 Worker 上限才可能全局排队；此时先把选择记成 Flow 进度，名额满也不会丢。未设上限时不写。
+    if (workerLimit !== null) {
+      await tracker.addComment(flowId, retryIntentComment(snapshot.run?.id, gate.retry, choice));
+    }
+    await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
+    const dispatch = await execDispatch(flowId, { ...gate.retry, route });
+    return {
+      choice,
+      ...dispatch,
+      say: dispatch.queued || dispatch.rejected
+        ? dispatch.say
+        : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
+    };
+  }
   await orca("orchestration", ["gate-resolve", "--id", String(gate.gateId), "--resolution", choice, "--json"]);
   if (gate.kind === "review") {
     const tickets = snapshot.tickets ?? [];
@@ -3694,15 +4158,6 @@ export async function execResolveGate(
       await execSetStage(flowId, "pr");
     }
     if (choice !== "stop") return { choice, say: plan.say };
-  }
-  if (choice === "retry" || choice === "reroute") {
-    const route = (await readAndParseRoutes()).routes.routes[gate.routeKey];
-    const dispatch = await execDispatch(flowId, { ...gate.retry, route });
-    return {
-      choice,
-      ...dispatch,
-      say: dispatch.rejected ? dispatch.say : `已按 ${formatRoute(route)} 重新派发（第 ${gate.retry.attempt} 次）`,
-    };
   }
   if (choice === "skip") {
     const numbers = skipCascade(snapshot.tickets ?? [], gate.ticket);
@@ -3882,6 +4337,13 @@ export async function runWait(
     wait = waitWithHumanTickets,
     print = console.log,
     now = Date.now,
+    check = null,
+    globalUsage = globalWorkerUsage,
+    readQueue = readQueued,
+    markQueue = markQueued,
+    worktree = null,
+    random = Math.random,
+    sleep = delay,
   } = {},
 ) {
   flowIdArgument(flowId);
@@ -3893,10 +4355,14 @@ export async function runWait(
     print(JSON.stringify({ type: "report_due", report: await progress(flowId) }));
   const remaining = reportWaitMs(previous?.reportedAt, intervalMs, now());
   if (remaining <= 0) return reportDue();
+  const queueWorktree = worktree ?? await flowWorktree(flowId);
+  const globallyQueued = queueWorktree !== null && readQueue(queueWorktree) !== null;
   const marker = parseAwaitHumanMarkers(issue.comments).at(-1);
-  const watchTickets = marker === undefined ? [] : await awaitedHumanTickets(flowId, marker.tickets);
+  const watchTickets = globallyQueued || marker === undefined
+    ? []
+    : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const check = async (segmentMs) => {
+  const waitCheck = check ?? (async (segmentMs) => {
     const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
     const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
     if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
@@ -3906,14 +4372,29 @@ export async function runWait(
       );
     const result = parseCheckOutput(run.stdout);
     return result.type === "messages" ? result : { type: "timeout" };
-  };
-  const result = await wait({
-    humanTickets: watchTickets,
-    timeoutMs,
-    check,
-    checkTickets: async (tickets) => (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
-    sleep: delay,
   });
+  const result = globallyQueued
+    ? await waitGlobalQueue({
+        flowId,
+        worktree: queueWorktree,
+        intervalMs,
+        previous,
+        globalUsage,
+        check: waitCheck,
+        markQueue,
+        random,
+        sleep,
+        now,
+        timeoutMs,
+      })
+    : await wait({
+        humanTickets: watchTickets,
+        timeoutMs,
+        check: waitCheck,
+        checkTickets: async (tickets) =>
+          (await fetchFlowTickets(flowId)).filter((entry) => tickets.includes(entry.number)),
+        sleep,
+      });
   if (result.type === "messages") {
     return print(
       JSON.stringify({ type: "messages", messages: result.messages, report: await progress(flowId) }),
@@ -4438,6 +4919,12 @@ async function runRoutes(command, args = []) {
   if (command === "set") {
     const { text } = await readAndParseRoutes(routesFilePath(), { complete: false });
     const [key, ...values] = args;
+    if (key === MAX_WORKERS_KEY) {
+      if (values.length !== 1) throw new Error(`usage: routes set ${key} <positive-integer>`);
+      await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
+      console.log(`${key} = ${values[0]}`);
+      return;
+    }
     if (INTERVALS[key]) {
       if (values.length !== 1) throw new Error(`usage: routes set ${key} <duration>`);
       await fs.writeFile(routesFilePath(), setRoutesText(text, key, values[0]), "utf8");
@@ -4478,7 +4965,16 @@ async function runCli() {
     issue: () => printLines(runIssueCommand(process.argv.slice(3))),
     pr: () => printLines(runPrCommand(process.argv.slice(3))),
     tracker: () => runTrackerCommand(process.argv.slice(3)),
-    next: async () => console.log(JSON.stringify(decideNext(await collectSnapshot(flowIdArgument(first))))),
+    next: async () => {
+      const flowId = flowIdArgument(first);
+      const lockQueuedAction = await dispatchLockWaitAction(flowId);
+      const action = lockQueuedAction ?? decideNext(await collectSnapshot(flowId));
+      if (action.type === "wait" && action.reason === "global_worker_limit") {
+        const worktree = await flowWorktree(flowId);
+        if (worktree !== null) await markQueued(flowId, worktree);
+      }
+      console.log(JSON.stringify(action));
+    },
     status: () => printLines(collectStatus()),
     stop: () =>
       printLines(first === "watch" ? stopWatch() : stopFlows(first === undefined ? null : flowIdArgument(first))),

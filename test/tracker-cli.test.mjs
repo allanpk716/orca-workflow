@@ -12,6 +12,7 @@ import {
   runIssueCommand,
   runPrCommand,
 } from "../skills/flow/flowctl.mjs";
+import { stripGhCiExceptions } from "./helpers/gh-ci-exceptions.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "tracker-cli-state-"));
@@ -182,8 +183,8 @@ test("stage 模板的 flowctl 命令渲染后都能被参数解析接受", () =>
   const issue = { url: "https://example.test/issues/52" };
   for (const file of readdirSync(stageDir).filter((name) => name.endsWith(".md")).sort()) {
     const template = readFileSync(new URL(file, stageDir), "utf8");
-    if (file !== "pr.md" && file !== "ci-fix.md")
-      assert.equal(template.includes("gh "), false, `${file} still contains a gh command`);
+    const ciExceptions = file === "pr.md" || file === "ci-fix.md" ? stripGhCiExceptions(template) : template;
+    assert.equal(ciExceptions.includes("gh "), false, `${file} still contains a gh command outside the CI exceptions`);
 
     const commands = [...template.matchAll(/`\{\{FLOWCTL\}\}([^`]+)`/g)].map((match) => match[0].slice(1, -1));
     if (commands.length === 0) continue;

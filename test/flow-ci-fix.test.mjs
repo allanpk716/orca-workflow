@@ -87,6 +87,17 @@ test("PR MERGEABLE 且 CI failed 时派修 CI Worker", () => {
   });
 });
 
+test("draft PR 维持现状：MERGEABLE 直接 finish，不等 CI 也不派修 CI", () => {
+  assert.deepEqual(decideNext(snapshot({ pr: pr({ isDraft: true }) })), { type: "finish" });
+  const rollup = [
+    { status: "IN_PROGRESS", conclusion: null, startedAt: "2026-12-22T11:55:00Z" },
+  ];
+  assert.deepEqual(
+    decideNext(snapshot({ pr: pr({ isDraft: true, statusCheckRollup: rollup }) })),
+    { type: "finish" },
+  );
+});
+
 test("PR MERGEABLE 且 CI failed 时先等活跃的初次 PR Worker，不并发派修 CI", () => {
   assert.deepEqual(decideNext(snapshot({
     tasks: [{ id: "task_pr", stage: "pr", attempt: 1, status: "active", result: null }],

@@ -1699,7 +1699,7 @@ function decideNextCore(snapshot) {
     return settleUnit(snapshot, initialTasks, initialUnit);
   if (prState === "OPEN" && mergeable === "CONFLICTING")
     return settleUnit(snapshot, rebaseTasks, rebaseUnit);
-  if (prState === "OPEN" && mergeable === "MERGEABLE") {
+  if (prState === "OPEN" && mergeable === "MERGEABLE" && pr?.isDraft !== true) {
     if (tasks.some((task) => task.status === "active")) {
       if (initialTasks.some((task) => task.status === "active"))
         return settleUnit(snapshot, initialTasks, initialUnit);
@@ -1988,19 +1988,13 @@ export function dispatchTemplate(action) {
 }
 
 export function dispatchTitle(flowId, action) {
-  const suffix =
-    action.ciFix
-      ? " cifix"
-      : action.ticket !== undefined
-      ? ` ticket=${action.ticket}`
-      : action.round !== undefined
-        ? ` round=${action.round}`
-        : action.findingsRound !== undefined
-          ? ` findings=${action.findingsRound}`
-          : action.rebase
-            ? " rebase"
-            : "";
-  return `flow-${flowId} ${action.stage} attempt=${action.attempt}${suffix}`;
+  const base = `flow-${flowId} ${action.stage} attempt=${action.attempt}`;
+  if (action.ciFix) return `${base} cifix`;
+  if (action.ticket !== undefined) return `${base} ticket=${action.ticket}`;
+  if (action.round !== undefined) return `${base} round=${action.round}`;
+  if (action.findingsRound !== undefined) return `${base} findings=${action.findingsRound}`;
+  if (action.rebase) return `${base} rebase`;
+  return base;
 }
 
 export function verifyLayers(paths, flowctlDiff = "") {

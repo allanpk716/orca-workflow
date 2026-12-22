@@ -390,6 +390,9 @@ test("rebase dispatch uses the rebase template and a marked task title", () => {
   assert.equal(dispatchTitle(7, { stage: "pr", rebase: true, attempt: 2 }), "flow-7 pr attempt=2 rebase");
   assert.equal(dispatchTitle(7, { stage: "pr", attempt: 1 }), "flow-7 pr attempt=1");
   assert.equal(dispatchTitle(7, { stage: "review", round: 3, attempt: 1 }), "flow-7 review attempt=1 round=3");
+  assert.equal(dispatchTitle(7, { stage: "implement", ticket: 5, attempt: 2 }), "flow-7 implement attempt=2 ticket=5");
+  assert.equal(dispatchTitle(7, { stage: "implement", findingsRound: 1, attempt: 1 }), "flow-7 implement attempt=1 findings=1");
+  assert.equal(dispatchTitle(7, { stage: "pr", ciFix: true, attempt: 2 }), "flow-7 pr attempt=2 cifix");
 });
 
 test("run-create receipt parses result.runId and rejects result.id", () => {

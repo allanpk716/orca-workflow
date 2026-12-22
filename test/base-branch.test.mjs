@@ -16,6 +16,7 @@ import {
   renderDispatchSpec,
 } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
+import { stripGhCiExceptions } from "./helpers/gh-ci-exceptions.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-base-state-"));
 process.env.XDG_STATE_HOME = testState;
@@ -137,7 +138,8 @@ test("pr 和 review 模板渲染 master 基准分支", async () => {
   const reviewSpec = renderDispatchSpec(await read("review.md"), reviewValues);
 
   assert.match(prSpec, /pr create --base master --head flow-58/);
-  assert.equal(prSpec.includes("gh pr create"), false);
+  const ciExceptions = stripGhCiExceptions(prSpec);
+  assert.equal(ciExceptions.includes("gh "), false);
   assert.match(reviewSpec, /git diff origin\/master\.\.\.HEAD/);
   assert.equal(prSpec.includes("{{BASE_BRANCH}}"), false);
   assert.equal(reviewSpec.includes("{{BASE_BRANCH}}"), false);

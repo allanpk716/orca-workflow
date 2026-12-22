@@ -273,7 +273,9 @@ test("runWait resets the GitHub tracker round before checking human tickets", as
 });
 
 test("statusModel and Watch fill model.throttle from the shared budget", async () => {
-  const now = 1_800_000_000_000;
+  // 用本地时间构造（UTC+8 下与 1_800_000_000_000 同一时刻）：时钟断言 16:10 依赖
+  // toLocaleTimeString 的本地时区渲染，纪元常量在 UTC CI 上会漂成 08:10。
+  const now = new Date(2027, 0, 15, 16, 0).getTime();
   const resetAt = now + 600_000;
   await fs.writeFile(path.join(flowStateDir(), "github-budget.json"), `${JSON.stringify({
     version: 1,

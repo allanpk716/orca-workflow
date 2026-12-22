@@ -194,7 +194,7 @@ async function readComments(root, number) {
   );
 }
 
-export function filesTracker({ root }) {
+export function filesTracker({ root, firstNumber }) {
   // root 对外是路径；createTracker 是同步接口，因此内部可传一个懒解析 root 的函数。
   if (root === undefined) throw new TypeError("filesTracker expects a root");
   let resolvedRoot;
@@ -238,12 +238,20 @@ export function filesTracker({ root }) {
         const rootPath = await getRoot();
         const nextFile = path.join(rootPath, "next-id");
         const current = await fs.readFile(nextFile, "utf8").catch((error) => {
-          if (error.code === "ENOENT") return "1\n";
+          if (error.code === "ENOENT") return null;
           throw error;
         });
-        const number = Number(current.trim());
-        if (!Number.isInteger(number) || number <= 0)
-          throw new Error(`invalid next-id in file tracker: ${current.trim()}`);
+        let number;
+        if (current === null) {
+          const first = firstNumber === undefined ? 1 : await firstNumber();
+          number = first;
+          if (!Number.isInteger(number) || number <= 0)
+            throw new Error(`invalid first number in file tracker: ${number}`);
+        } else {
+          number = Number(current.trim());
+          if (!Number.isInteger(number) || number <= 0)
+            throw new Error(`invalid next-id in file tracker: ${current.trim()}`);
+        }
         await atomicWrite(nextFile, `${number + 1}\n`);
         const fields = {
           title: title ?? "",

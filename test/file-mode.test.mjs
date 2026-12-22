@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { filesTracker } from "../skills/flow/tracker-files.mjs";
+import { createTracker } from "../skills/flow/tracker.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 import {
   MATTPCCOCK_SKILLS,
@@ -352,6 +353,78 @@ test("file mode start creates a Flow issue and worktree without GitHub", async (
     ]);
     assert.equal(lines.includes("Issue: /flow issue show 1"), true);
     assert.equal(gitCalls.includes("fetch origin main"), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file tracker continues numbering from git history on its first issue", async () => {
+  const root = await repository("files");
+  try {
+    await git(["branch", "flow-7"], root);
+    await git(["update-ref", "refs/remotes/origin/flow-9", "HEAD"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+
+    const injectedGit = (args, options = {}) => git(args, options.cwd ?? root);
+    const issue = await createTracker("files", { cwd: root, git: injectedGit }).createIssue({
+      title: "Continue after GitHub history",
+      body: "body",
+    });
+
+    assert.equal(issue.number, 115);
+    assert.equal(issue.url, "/flow issue show 115");
+    assert.equal(await fs.readFile(path.join(root, ".git", "flow", "next-id"), "utf8"), "116\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file tracker keeps an existing next-id despite git history", async () => {
+  const root = await repository("files");
+  try {
+    await git(["branch", "flow-7"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+    await fs.mkdir(path.join(root, ".git", "flow"), { recursive: true });
+    await fs.writeFile(path.join(root, ".git", "flow", "next-id"), "20\n");
+
+    const injectedGit = (args, options = {}) => git(args, options.cwd ?? root);
+    const issue = await createTracker("files", { cwd: root, git: injectedGit }).createIssue({
+      title: "Keep the existing counter",
+      body: "body",
+    });
+
+    assert.equal(issue.number, 20);
+    assert.equal(await fs.readFile(path.join(root, ".git", "flow", "next-id"), "utf8"), "21\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("file mode start continues after GitHub history when switching trackers", async () => {
+  const root = await repository("github");
+  try {
+    await git(["branch", "flow-7"], root);
+    await fs.writeFile(path.join(root, "old-work.md"), "old\n");
+    await git(["add", "old-work.md"], root);
+    await git(["commit", "--message", "Finish old Flow (#114)"], root);
+    await git(["config", "flow.tracker", "files"], root);
+
+    const { lines } = await captureStart(root);
+    const commonDir = path.resolve(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+    const issue = await fs.readFile(path.join(commonDir, "flow", "issues", "115", "issue.md"), "utf8");
+    const nextId = await fs.readFile(path.join(commonDir, "flow", "next-id"), "utf8");
+    const worktrees = await git(["worktree", "list", "--porcelain"], root);
+    const branch = await git(["branch", "--list", "flow-115"], root);
+
+    assert.equal(nextId, "116\n");
+    assert.match(issue, /labels: \["flow:feature","flow:active","stage:design"\]/);
+    assert.match(worktrees, /branch refs\/heads\/flow-115/);
+    assert.equal(branch.trim(), "+ flow-115");
+    assert.equal(lines.includes("Issue: /flow issue show 115"), true);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

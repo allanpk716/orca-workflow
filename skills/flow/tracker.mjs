@@ -61,6 +61,20 @@ export function trackerMenuLines(menu) {
   ];
 }
 
+export async function firstFileTrackerNumber({ cwd, git }) {
+  if (typeof git !== "function") throw new TypeError("firstFileTrackerNumber needs a git function");
+  const refs = await git(
+    ["for-each-ref", "--format=%(refname)", "refs/heads/flow-*", "refs/remotes/origin/flow-*"],
+    { cwd },
+  );
+  const messages = await git(["log", "--format=%B", "HEAD"], { cwd }).catch(() => "");
+  const numbers = [
+    ...String(refs).matchAll(/(?:refs\/heads|refs\/remotes\/origin)\/flow-(\d+)$/gm),
+    ...String(messages).matchAll(/#(\d+)/g),
+  ].map((match) => Number(match[1]));
+  return numbers.length === 0 ? 1 : Math.max(...numbers) + 1;
+}
+
 export function createTracker(kind, { cwd, gh, git } = {}) {
   if (kind === "github") return githubTracker({ gh });
   if (kind === "files") {
@@ -71,6 +85,7 @@ export function createTracker(kind, { cwd, gh, git } = {}) {
         const commonDir = path.resolve(cwd ?? process.cwd(), String(output).trim());
         return path.join(commonDir, "flow");
       },
+      firstNumber: () => firstFileTrackerNumber({ cwd, git }),
     });
   }
   throw new Error(`unknown tracker kind: ${kind ?? "(missing)"} (expected ${TRACKER_KINDS.join(" or ")})`);

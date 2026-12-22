@@ -434,6 +434,9 @@ from the old Tracker.
 File tracker data is kept under `<git-common-dir>/flow/`, which you can print
 with `git rev-parse --git-common-dir`. It is plain, human-readable markdown and
 JSON metadata, is not committed, and all worktrees in the repository share it.
+When it creates its first issue and `next-id` does not exist yet, numbering
+continues from the largest existing local or `origin` `flow-N` branch or `#N`
+in the current branch's commit history; an existing `next-id` is used unchanged.
 
 Use the `/flow issue new`, `/flow issue list`, `/flow issue show <ID>`,
 `/flow issue comment`, and `/flow issue close` commands to work with file

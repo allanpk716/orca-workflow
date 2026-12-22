@@ -141,7 +141,14 @@ test("createTracker: files uses the shared git common dir", async () => {
       body: "body",
     });
     assert.equal(created.number, 1);
-    assert.deepEqual(calls, [{ args: ["rev-parse", "--git-common-dir"], options: { cwd: worktree } }]);
+    assert.deepEqual(calls, [
+      { args: ["rev-parse", "--git-common-dir"], options: { cwd: worktree } },
+      {
+        args: ["for-each-ref", "--format=%(refname)", "refs/heads/flow-*", "refs/remotes/origin/flow-*"],
+        options: { cwd: worktree },
+      },
+      { args: ["log", "--format=%B", "HEAD"], options: { cwd: worktree } },
+    ]);
     assert.equal(
       await fs.readFile(path.join(repositoryRoot, ".git", "flow", "next-id"), "utf8"),
       "2\n",

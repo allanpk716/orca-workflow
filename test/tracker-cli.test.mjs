@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -10,6 +12,10 @@ import {
   runIssueCommand,
   runPrCommand,
 } from "../skills/flow/flowctl.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "tracker-cli-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function ghRecording(responses = []) {
   const calls = [];

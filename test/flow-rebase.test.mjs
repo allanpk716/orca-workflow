@@ -15,6 +15,8 @@ function json(name) {
 const runList = json("orca-run-list-flow.json");
 const runShow = json("orca-run-show-flow.json");
 const terminals = json("orca-terminal-list-flow.json");
+const testState = trackedMkdtempSync(join(tmpdir(), "flow-rebase-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断", async () => {
   const root = realpathSync(trackedMkdtempSync(join(tmpdir(), "flow-rebase-")));

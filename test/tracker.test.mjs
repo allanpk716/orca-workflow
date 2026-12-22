@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import fs from "node:fs/promises";
 import test from "node:test";
 
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import { TRACKER_KINDS, createTracker, readTrackerSetting } from "../skills/flow/tracker.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 test("TRACKER_KINDS：只有 github 和 local", () => {
   assert.deepEqual(TRACKER_KINDS, ["github", "local"]);
@@ -70,6 +76,175 @@ test("githubTracker.getIssue：沿用 gh issue view 命令并归一化字段", a
     ],
   });
   assert.deepEqual(calls, [["issue", "view", "7", "--json", "labels,state,body,title,url,comments"]]);
+});
+
+test("githubTracker.getIssue：GraphQL 主限流进入整机冷却并记录恢复时间", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-reset-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 13, 45).getTime();
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    if (args[0] === "api" && args[1] === "rate_limit") {
+      return JSON.stringify({
+        resources: {
+          core: { remaining: 0, reset: Math.floor((until - 60_000) / 1000) },
+          graphql: { remaining: 0, reset: Math.floor(until / 1000) },
+        },
+      });
+    }
+    throw new Error("GraphQL: API rate limit exceeded");
+  };
+  try {
+    const tracker = createTracker("github", { gh });
+    await assert.rejects(() => tracker.getIssue(7), (error) => {
+      assert.equal(error.code, "github_cooldown");
+      assert.equal(error.until, until);
+      assert.equal(error.message, "GitHub 限流冷却中，至 13:45 恢复");
+      return true;
+    });
+    assert.deepEqual(calls, [
+      ["issue", "view", "7", "--json", "labels,state,body,title,url,comments"],
+      ["api", "rate_limit"],
+    ]);
+    assert.deepEqual(JSON.parse(readFileSync(join(state, "orca-workflow", "github-cooldown.json"), "utf8")), {
+      until,
+      level: 0,
+      reason: "GraphQL: API rate limit exceeded",
+    });
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("githubTracker.getIssue：识别 GitHub 真实主限流报错 already exceeded", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-already-exceeded-"));
+  const until = new Date(2027, 0, 1, 13, 45).getTime();
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    if (args[0] === "api" && args[1] === "rate_limit") {
+      return JSON.stringify({
+        resources: {
+          graphql: { remaining: 0, reset: Math.floor(until / 1000) },
+        },
+      });
+    }
+    throw new Error("GraphQL: API rate limit already exceeded for user ID 1176000.");
+  };
+  const tracker = githubTracker({ gh, stateDir: state });
+
+  await assert.rejects(() => tracker.getIssue(7), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, until);
+    return true;
+  });
+  assert.deepEqual(calls, [
+    ["issue", "view", "7", "--json", "labels,state,body,title,url,comments"],
+    ["api", "rate_limit"],
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(join(state, "github-cooldown.json"), "utf8")), {
+    until,
+    level: 0,
+    reason: "GraphQL: API rate limit already exceeded for user ID 1176000.",
+  });
+});
+
+test("githubTracker：冷却中读写直接失败，到点后首次成功调用清除标记", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-active-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+  const until = new Date(2027, 0, 1, 14, 15).getTime();
+  const issue = JSON.stringify({ title: "T", url: "https://github.com/o/r/issues/7" });
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    return issue;
+  };
+  try {
+    await fs.mkdir(dirname(markerFile), { recursive: true });
+    await fs.writeFile(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    const tracker = createTracker("github", { gh });
+    for (const operation of [() => tracker.getIssue(7), () => tracker.addComment(7, "写"), () => tracker.check()]) {
+      await assert.rejects(operation, (error) => {
+        assert.equal(error.code, "github_cooldown");
+        assert.equal(error.until, until);
+        return true;
+      });
+    }
+    assert.deepEqual(calls, []);
+
+    await fs.writeFile(markerFile, `${JSON.stringify({ until: Date.now() - 1, level: 2, reason: "old" })}\n`);
+    assert.deepEqual(await tracker.getIssue(7), {
+      number: 7,
+      title: "T",
+      body: null,
+      state: null,
+      labels: [],
+      url: "https://github.com/o/r/issues/7",
+      parent: null,
+      comments: [],
+    });
+    assert.deepEqual(calls, [["issue", "view", "7", "--json", "labels,state,body,title,url,comments"]]);
+    assert.equal(existsSync(markerFile), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("githubTracker：次级限流优先使用 Retry-After", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-retry-after-"));
+  const startedAt = new Date(2026, 11, 22, 12, 0).getTime();
+  const now = { value: startedAt };
+  const gh = async () => {
+    throw new Error("HTTP 429: secondary rate limit\nRetry-After: 30");
+  };
+  const tracker = githubTracker({ gh, stateDir: state, now: () => now.value });
+
+  await assert.rejects(() => tracker.getIssue(7), (error) => {
+    assert.equal(error.code, "github_cooldown");
+    assert.equal(error.until, startedAt + 30_000);
+    return true;
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(state, "github-cooldown.json"), "utf8")), {
+    until: startedAt + 30_000,
+    level: 0,
+    reason: "HTTP 429: secondary rate limit",
+  });
+});
+
+test("githubTracker：拿不到重置时间时按 60 秒指数退避，上限 15 分钟", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "tracker-cooldown-backoff-"));
+  const startedAt = new Date(2026, 11, 22, 12, 0).getTime();
+  const now = { value: startedAt };
+  const gh = async (args) => {
+    if (args[0] === "api" && args[1] === "rate_limit") throw new Error("rate_limit probe failed");
+    throw new Error("secondary rate limit");
+  };
+  const markerFile = join(state, "github-cooldown.json");
+  const tracker = githubTracker({ gh, stateDir: state, now: () => now.value });
+  const fail = () => assert.rejects(() => tracker.getIssue(7), /GitHub 限流冷却中/);
+  const marker = () => JSON.parse(readFileSync(markerFile, "utf8"));
+
+  await fail();
+  assert.deepEqual(marker(), { until: startedAt + 60_000, level: 1, reason: "secondary rate limit" });
+
+  now.value = startedAt + 60_001;
+  await fail();
+  assert.deepEqual(marker(), { until: now.value + 120_000, level: 2, reason: "secondary rate limit" });
+
+  now.value = startedAt + 180_002;
+  await fail();
+  assert.deepEqual(marker(), { until: now.value + 240_000, level: 3, reason: "secondary rate limit" });
+
+  await fs.writeFile(markerFile, `${JSON.stringify({ until: now.value - 1, level: 8, reason: "old" })}\n`);
+  now.value += 1;
+  await fail();
+  assert.deepEqual(marker(), { until: now.value + 900_000, level: 9, reason: "secondary rate limit" });
 });
 
 test("githubTracker.ref：已知 issue 返回原 URL，同仓库其他编号拼出 issue URL", async () => {

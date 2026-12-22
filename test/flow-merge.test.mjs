@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { mergeFlow } from "../skills/flow/flowctl.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-merge-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 function flowIssue(overrides = {}) {
   return {

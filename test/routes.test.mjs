@@ -213,7 +213,7 @@ test("watch_interval parses, validates, defaults, and renders in the menu", () =
   assert.equal(parseRoutes(ROUTE_TABLE_TEXT).watchInterval, "30s");
 
   const oldText = ROUTE_TABLE_TEXT.replace("watch_interval = 30s\n", "");
-  assert.equal(parseRoutes(oldText).watchInterval, "30s");
+  assert.equal(parseRoutes(oldText).watchInterval, "60s");
   assert.throws(() => parseRoutes(`${oldText}watch_interval = 0m\n`), /invalid watch_interval.*0m/);
   assert.throws(() => setRoutesText(oldText, "watch_interval", "5x"), /invalid watch_interval: 5x/);
 
@@ -272,7 +272,7 @@ test("routes init claude writes the Claude Route preset", async () => {
       "review = claude / opus / high",
       "diagnose = claude / opus / high",
       "report_interval = 30m",
-      "watch_interval = 30s",
+      "watch_interval = 60s",
       "",
     ].join("\n"),
   );
@@ -304,7 +304,7 @@ test("routes init codex uses the catalog's default codex model", async () => {
       "review = codex / glm-5.3 / high",
       "diagnose = codex / glm-5.3 / high",
       "report_interval = 30m",
-      "watch_interval = 30s",
+      "watch_interval = 60s",
       "",
     ].join("\n"),
   );
@@ -325,7 +325,7 @@ test("routes init mixed uses the requested codex model for its codex Stages", as
       "review = claude / opus / high",
       "diagnose = claude / opus / high",
       "report_interval = 30m",
-      "watch_interval = 30s",
+      "watch_interval = 60s",
       "",
     ].join("\n"),
   );
@@ -380,7 +380,7 @@ test("routes init omits effort when the codex model does not support it", async 
       "review = codex / glm-5-turbo",
       "diagnose = codex / glm-5-turbo",
       "report_interval = 30m",
-      "watch_interval = 30s",
+      "watch_interval = 60s",
       "",
     ].join("\n"),
   );

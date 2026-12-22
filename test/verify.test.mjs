@@ -35,8 +35,15 @@ test("verifyRunnerPrompt：单条命令也生成编号和串行要求", () => {
   assert.ok(prompt.includes("不要并行"));
 });
 
-test("verifyLayers：flowctl、安装脚本和 test/** 选 L0", () => {
-  for (const path of ["skills/flow/flowctl.mjs", "install.sh", "uninstall.sh", "test/routes.test.mjs"]) {
+test("verifyLayers：flowctl、状态目录、安装脚本和 test/** 选 L0", () => {
+  const paths = [
+    "skills/flow/flowctl.mjs",
+    "skills/flow/state.mjs",
+    "install.sh",
+    "uninstall.sh",
+    "test/routes.test.mjs",
+  ];
+  for (const path of paths) {
     assert.deepEqual(verifyLayers([path]), { ...NONE, l0: true });
   }
 });

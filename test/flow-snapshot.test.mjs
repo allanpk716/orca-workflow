@@ -6,7 +6,10 @@ import test from "node:test";
 
 import { collectSnapshot } from "../skills/flow/flowctl.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-snapshot-state-"));
+process.env.XDG_STATE_HOME = testState;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function flowIssue() {

@@ -4,18 +4,21 @@ import fs from "node:fs/promises";
 import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   TRACKER_KINDS,
-  createTracker,
+  createTracker as createBaseTracker,
   hasGithubRemote,
   readTrackerSetting,
   trackerMenu,
   trackerMenuLines,
 } from "./tracker.mjs";
+import { githubCooldownMessage, readGithubCooldown } from "./tracker-github.mjs";
+import { flowStateDir } from "./state.mjs";
+
+export { flowStateDir };
 
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
@@ -108,7 +111,7 @@ export function parseRoutes(text, { complete = true } = {}) {
     if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
     if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
   }
-  parsed.watchInterval ??= "30s";
+  parsed.watchInterval ??= "60s";
   return parsed;
 }
 export function isReportInterval(value) {
@@ -134,7 +137,7 @@ function formatRoutesText(preset, routes) {
     `# Route preset: ${preset}`,
     ...ROUTE_STAGES.map((stage) => `${stage} = ${formatRoute(routes[stage])}`),
     "report_interval = 30m",
-    "watch_interval = 30s",
+    "watch_interval = 60s",
     "",
   ].join("\n");
 }
@@ -1919,7 +1922,7 @@ export function verifyLayers(paths, flowctlDiff = "") {
   const has = (re) => paths.some((file) => re.test(file));
   const adapterDiff = /^[+-](?![+-]{2}).*\b(callOrca|callGh|callGit|captureTool|runProcess)\b/m.test(flowctlDiff);
   return {
-    l0: has(/^(skills\/flow\/(flowctl|tracker|tracker-github)\.mjs|install\.sh|uninstall\.sh|test\/)/),
+    l0: has(/^(skills\/flow\/(flowctl|tracker|tracker-github|state)\.mjs|install\.sh|uninstall\.sh|test\/)/),
     contract:
       has(/^(contract|test\/fixtures)\//) ||
       has(/^skills\/flow\/tracker(-github)?\.mjs$/) ||
@@ -2041,7 +2044,7 @@ const trackerFor = (gh = callGh) => {
     return commandTracker;
   }
   // 未经 CLI 绑定时（单测直接注入 gh）保持原来的回退行为。
-  return commandTracker ?? createTracker("github", { gh });
+  return commandTracker ?? createTracker("github", { cwd: process.cwd(), gh, git: callGit });
 };
 const callGit = captureTool("git");
 
@@ -2452,12 +2455,6 @@ async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
     throw routeError;
   });
   return { text, routes: parseRoutes(text, options) };
-}
-
-export function flowStateDir() {
-  const home = process.env.HOME || os.userInfo().homedir;
-  const stateHome = process.env.XDG_STATE_HOME || path.join(home, ".local/state");
-  return path.join(stateHome, "orca-workflow");
 }
 
 const QUEUE_TTL_MS = 60_000;
@@ -3318,6 +3315,306 @@ export async function collectStatus({
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
+function emptyStatusModel(cooldown = null) {
+  return {
+    actions: [],
+    running: [],
+    unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+    waiting: { items: [], more: 0, error: null },
+    completed: [],
+    cooldown,
+    cache: null,
+  };
+}
+
+const STATUS_CACHE_READ_METHODS = [
+  "getIssue",
+  "listIssues",
+  "listTickets",
+  "ticketSummary",
+  "issueStates",
+  "findPullRequest",
+];
+const STATUS_CACHE_WRITE_METHODS = [
+  "ensureLabels",
+  "createIssue",
+  "editIssueBody",
+  "setLabels",
+  "addComment",
+  "editComment",
+  "closeIssue",
+  "createPullRequest",
+  "mergePullRequest",
+];
+const STATUS_CACHE_LOCK_TTL_MS = 120_000;
+const STATUS_CACHE_WAIT_MS = 30_000;
+
+function realpathOrResolved(value) {
+  try {
+    return realpathSync(value);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return value;
+  }
+}
+
+async function statusCacheKey({ cwd = process.cwd(), git = callGit } = {}) {
+  const output = await git(["rev-parse", "--git-common-dir"], { cwd });
+  const commonDir = path.resolve(cwd, String(output).trim());
+  const realPath = realpathOrResolved(commonDir);
+  return createHash("sha256").update(realPath).digest("hex").slice(0, 16);
+}
+
+function statusCacheFiles(key, { stateDir = flowStateDir() } = {}) {
+  const directory = path.join(stateDir, "status-cache");
+  return {
+    file: path.join(directory, `${key}.json`),
+    lock: path.join(directory, `${key}.lock`),
+    invalidation: path.join(directory, `${key}.invalidated`),
+  };
+}
+
+async function readStatusInvalidation(key, { stateDir = flowStateDir() } = {}) {
+  const { invalidation } = statusCacheFiles(key, { stateDir });
+  try {
+    const value = Number(await fs.readFile(invalidation, "utf8"));
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readStatusCache(key, { stateDir = flowStateDir() } = {}) {
+  const { file } = statusCacheFiles(key, { stateDir });
+  let value;
+  try {
+    value = JSON.parse(await fs.readFile(file, "utf8"));
+  } catch {
+    // 状态缓存是可丢的运行时状态；损坏或读不了的文件直接当作没有缓存。
+    return null;
+  }
+  const generatedAt = Number(value?.generatedAt);
+  if (!Number.isFinite(generatedAt)) return null;
+  const invalidatedAt = await readStatusInvalidation(key, { stateDir });
+  if (invalidatedAt !== null && invalidatedAt >= generatedAt) return null;
+  const entries = new Map();
+  for (const entry of Array.isArray(value?.entries) ? value.entries : []) {
+    if (typeof entry?.key === "string") entries.set(entry.key, entry.result);
+  }
+  return { generatedAt, entries };
+}
+
+async function writeStatusInvalidation(key, timestamp, { stateDir = flowStateDir() } = {}) {
+  const { invalidation } = statusCacheFiles(key, { stateDir });
+  await fs.mkdir(path.dirname(invalidation), { recursive: true });
+  const temporary = path.join(path.dirname(invalidation), `.invalidated-${randomUUID()}`);
+  await fs.writeFile(temporary, `${timestamp}\n`, "utf8");
+  try {
+    await fs.rename(temporary, invalidation);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function writeStatusCache(key, cache, { stateDir = flowStateDir() } = {}) {
+  const { file } = statusCacheFiles(key, { stateDir });
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temporary = path.join(path.dirname(file), `.status-cache-${randomUUID()}.json`);
+  const value = {
+    generatedAt: cache.generatedAt,
+    entries: [...cache.entries].map(([entryKey, result]) => ({ key: entryKey, result })),
+  };
+  await fs.writeFile(temporary, `${JSON.stringify(value)}\n`, "utf8");
+  try {
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function statusLockIdentity(lock) {
+  const stats = await fs.stat(lock).catch(() => null);
+  if (stats === null) return null;
+  const token = await fs.readFile(path.join(lock, "token"), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return { mtimeMs: stats.mtimeMs, token };
+}
+
+async function claimStatusLock(lock) {
+  const token = randomUUID();
+  try {
+    await fs.mkdir(lock);
+  } catch (error) {
+    if (error.code === "EEXIST") return null;
+    throw error;
+  }
+  try {
+    await fs.writeFile(path.join(lock, "token"), token, "utf8");
+    return token;
+  } catch (error) {
+    await fs.rm(lock, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+const sameStatusLock = (held, taken) =>
+  held.token !== null
+    ? held.token === taken?.token
+    : taken?.token === null && held.mtimeMs === taken?.mtimeMs;
+
+async function restoreStatusLock(abandoned, lock) {
+  try {
+    await fs.rename(abandoned, lock);
+  } catch {
+    await fs.rm(abandoned, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function acquireStatusLock(key, { stateDir = flowStateDir(), now = Date.now } = {}) {
+  const { lock } = statusCacheFiles(key, { stateDir });
+  await fs.mkdir(path.dirname(lock), { recursive: true });
+  const claimed = await claimStatusLock(lock);
+  if (claimed !== null) return { token: claimed };
+  const held = await statusLockIdentity(lock);
+  if (held === null) {
+    const token = await claimStatusLock(lock);
+    return token === null ? null : { token };
+  }
+  if (Number(now()) - held.mtimeMs <= STATUS_CACHE_LOCK_TTL_MS) return null;
+  const abandoned = `${lock}.abandoned-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  const taken = await statusLockIdentity(abandoned);
+  if (!sameStatusLock(held, taken)) {
+    await restoreStatusLock(abandoned, lock);
+    return null;
+  }
+  await fs.rm(abandoned, { recursive: true, force: true });
+  const token = await claimStatusLock(lock);
+  return token === null ? null : { token };
+}
+
+async function releaseStatusLock(key, token, { stateDir = flowStateDir() } = {}) {
+  const { lock } = statusCacheFiles(key, { stateDir });
+  const held = await statusLockIdentity(lock);
+  if (held === null || token !== undefined && held.token !== token) return;
+  const abandoned = `${lock}.release-${randomUUID()}`;
+  try {
+    await fs.rename(lock, abandoned);
+    const taken = await statusLockIdentity(abandoned);
+    if (taken !== null && token !== undefined && taken.token !== token) {
+      await restoreStatusLock(abandoned, lock);
+      return;
+    }
+    await fs.rm(abandoned, { recursive: true, force: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      await restoreStatusLock(abandoned, lock);
+      throw error;
+    }
+  }
+}
+
+const statusCacheEntryKey = (method, args) => JSON.stringify([method, ...args]);
+const encodeTrackerResult = (result) =>
+  result instanceof Map ? { statusCacheMap: true, entries: [...result] } : result;
+const decodeTrackerResult = (result) =>
+  result?.statusCacheMap === true ? new Map(result.entries) : result;
+
+function statusCacheTracker(tracker, { cache, replay = false, record = false } = {}) {
+  if (cache == null) return tracker;
+  const entries = cache.entries;
+  const wrapped = { ...tracker };
+  for (const method of STATUS_CACHE_READ_METHODS) {
+    const read = tracker[method];
+    if (typeof read !== "function") continue;
+    wrapped[method] = async (...args) => {
+      const key = statusCacheEntryKey(method, args);
+      if (replay && entries.has(key)) return decodeTrackerResult(entries.get(key));
+      const result = await read.apply(tracker, args);
+      if (record) entries.set(key, encodeTrackerResult(result));
+      return result;
+    };
+  }
+  return wrapped;
+}
+
+async function statusCacheTtl({ routes, readRoutes = readAndParseRoutes } = {}) {
+  try {
+    const value = routes ?? (await readRoutes()).routes;
+    return parseDurationMs(value?.watchInterval ?? "60s");
+  } catch {
+    return 60_000;
+  }
+}
+
+async function invalidateStatusCache({ cwd = process.cwd(), git = callGit } = {}) {
+  const key = await statusCacheKey({ cwd, git });
+  const { file } = statusCacheFiles(key);
+  await writeStatusInvalidation(key, Date.now());
+  await fs.rm(file, { force: true });
+}
+
+function createTracker(kind, options = {}) {
+  const tracker = createBaseTracker(kind, options);
+  if (kind !== "github" || typeof options.git !== "function") return tracker;
+  const wrapped = { ...tracker };
+  for (const method of STATUS_CACHE_WRITE_METHODS) {
+    const write = tracker[method];
+    if (typeof write !== "function") continue;
+    wrapped[method] = async (...args) => {
+      const result = await write.apply(tracker, args);
+      await invalidateStatusCache(options).catch(() => {});
+      return result;
+    };
+  }
+  return wrapped;
+}
+
+async function replayStatusModel(selectedTracker, cache, io, cooldown = null) {
+  try {
+    const model = await collectStatusModel(statusCacheTracker(selectedTracker, { cache, replay: true }), io);
+    return {
+      ...model,
+      cooldown: cooldown === null ? null : { until: cooldown.until },
+      cache: { generatedAt: cache.generatedAt },
+    };
+  } catch (error) {
+    if (error?.code !== "github_cooldown") throw error;
+    return { ...emptyStatusModel({ until: error.until }), cache: { generatedAt: cache.generatedAt } };
+  }
+}
+
+async function refreshStatusModel(selectedTracker, key, cache, io, generatedAt, lock, now = Date.now) {
+  const recordingCache = { generatedAt, entries: new Map() };
+  const recordingTracker = statusCacheTracker(selectedTracker, { cache: recordingCache, record: true });
+  try {
+    const model = await collectStatusModel(recordingTracker, io);
+    const cooldown = readGithubCooldown({ now });
+    if (cooldown !== null) {
+      return replayStatusModel(selectedTracker, cache ?? recordingCache, io, cooldown);
+    }
+    await writeStatusCache(key, recordingCache);
+    return { ...model, cooldown: null, cache: { generatedAt } };
+  } catch (error) {
+    if (error?.code === "github_cooldown" && cache !== null) {
+      return replayStatusModel(selectedTracker, cache, io, { until: error.until });
+    }
+    if (error?.code === "github_cooldown") return emptyStatusModel({ until: error.until });
+    throw error;
+  } finally {
+    await releaseStatusLock(key, lock.token);
+  }
+}
+
 function trackerMenuActions(recommendGithub) {
   return trackerMenu(null, { recommendGithub }).items.map((item) => {
     const text = `${item.text}${item.recommended ? "（推荐）" : ""} → ${item.command}`;
@@ -3344,6 +3641,10 @@ export async function statusModel({
   trackerSetting,
   globalUsage,
   readQueue,
+  now = Date.now,
+  readRoutes = readAndParseRoutes,
+  routes,
+  sleep = delay,
 } = {}) {
   const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd, git }) : trackerSetting;
   if (setting === null) {
@@ -3351,16 +3652,64 @@ export async function statusModel({
     actions.forEach((item, index) => {
       item.index = index + 1;
     });
-    return {
-      actions,
-      running: [],
-      unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
-      waiting: { items: [], more: 0, error: null },
-      completed: [],
-    };
+    return { ...emptyStatusModel(), actions };
   }
   const selectedTracker = tracker ?? createTracker(setting.kind, { cwd, gh, git });
-  const [active, ready, open] = await Promise.all([
+  if (selectedTracker.kind === "github") {
+    const key = await statusCacheKey({ cwd, git });
+    const cache = await readStatusCache(key);
+    const cooldown = readGithubCooldown({ now });
+    const io = { orca, git, cleanup, globalUsage, readQueue };
+    if (cooldown !== null) {
+      if (cache === null) return emptyStatusModel({ until: cooldown.until });
+      return replayStatusModel(selectedTracker, cache, io, cooldown);
+    }
+
+    const timestamp = Number(now());
+    const ttlMs = await statusCacheTtl({ routes, readRoutes });
+    const fresh = cache !== null && timestamp - cache.generatedAt < ttlMs;
+    if (fresh) {
+      return replayStatusModel(selectedTracker, cache, io);
+    }
+
+    const lock = await acquireStatusLock(key, { now });
+    if (lock !== null) {
+      return refreshStatusModel(selectedTracker, key, cache, io, timestamp, lock, now);
+    }
+
+    if (cache !== null) {
+      return replayStatusModel(selectedTracker, cache, io);
+    }
+
+    for (let attempt = 0; attempt <= 30; attempt += 1) {
+      const waited = await readStatusCache(key);
+      if (waited !== null) return replayStatusModel(selectedTracker, waited, io);
+      const taken = await acquireStatusLock(key, { now });
+      if (taken !== null) {
+        return refreshStatusModel(selectedTracker, key, null, io, Number(now()), taken, now);
+      }
+      const current = Number(now());
+      if (attempt === 30 || current - timestamp >= STATUS_CACHE_WAIT_MS) break;
+      await sleep(Math.min(1_000, STATUS_CACHE_WAIT_MS - (current - timestamp)));
+    }
+
+    const directGeneratedAt = Number(now());
+    try {
+      const model = await collectStatusModel(selectedTracker, io);
+      return { ...model, cooldown: null, cache: { generatedAt: directGeneratedAt } };
+    } catch (error) {
+      if (error?.code === "github_cooldown") return emptyStatusModel({ until: error.until });
+      throw error;
+    }
+  }
+
+  const model = await collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue });
+  return { ...model, cooldown: null, cache: null };
+}
+
+async function collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue }) {
+  let active, ready, open;
+  [active, ready, open] = await Promise.all([
     ...["flow:active", "flow:ready"].map((label) => selectedTracker.listIssues({ state: "open", label })),
     selectedTracker
       .listIssues({ state: "open", withComments: true })
@@ -3481,8 +3830,17 @@ export async function statusModel({
   };
 }
 
-export function renderStatusText(model, { numbered = true } = {}) {
+function githubDataAgeMessage(cache, now) {
+  const timestamp = Number(typeof now === "function" ? now() : now);
+  const seconds = Math.max(0, Math.floor((timestamp - Number(cache?.generatedAt)) / 1000));
+  if (seconds < 60) return `GitHub 数据 ${seconds} 秒前`;
+  return `GitHub 数据 ${Math.floor(seconds / 60)} 分钟前`;
+}
+
+export function renderStatusText(model, { numbered = true, now = Date.now() } = {}) {
   const lines = [];
+  if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
+  if (model.cache != null) lines.push(githubDataAgeMessage(model.cache, now));
   const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
   const actionLine = (item) => {
     const text = item.progress === undefined
@@ -3660,9 +4018,12 @@ function runningLines(flow, now, width, color, showCoordinator = true) {
   return lines;
 }
 
-export function renderWatch(model, { now = Date.now(), interval = "30s", color = false, columns } = {}) {
+export function renderWatch(model, { now = Date.now(), interval = "60s", color = false, columns } = {}) {
   const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
-  const lines = [paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color)];
+  const lines = [];
+  if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
+  if (model.cache != null) lines.push(githubDataAgeMessage(model.cache, now));
+  lines.push(paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color));
   const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);
   const group = (title, count, code) => [paint(truncateDisplay(`【${title} ${count}】`, width), code, color)];
   const groups = [];
@@ -3722,7 +4083,7 @@ export async function watchStatus({
   ...io
 } = {}) {
   const { routes } = await readRoutes();
-  return renderWatch(await statusModel({ ...io, cleanup: false }), {
+  return renderWatch(await statusModel({ ...io, cleanup: false, routes, now }), {
     now: now(),
     interval: routes.watchInterval,
     color: stdout.isTTY === true && !process.env.NO_COLOR,
@@ -4317,12 +4678,21 @@ async function printLines(lines) {
   for (const line of await lines) console.log(line);
 }
 
+function reportCooldownCliError(error) {
+  console.error(error.message);
+  process.exitCode = 75;
+}
+
 async function runExec(flowId, actionJson) {
   try {
     const action = JSON.parse(actionJson ?? "");
     const result = await executeAction(flowId, action);
     if (result !== null) console.log(JSON.stringify(result));
   } catch (error) {
+    if (error?.code === "github_cooldown") {
+      reportCooldownCliError(error);
+      return;
+    }
     console.log(JSON.stringify({ error: error.message }));
     process.exitCode = 1;
   }
@@ -4331,6 +4701,7 @@ async function runExec(flowId, actionJson) {
 export async function runWait(
   flowId,
   {
+    tracker = trackerFor(),
     view = viewIssue,
     readRoutes = readAndParseRoutes,
     progress = writeProgress,
@@ -4347,6 +4718,27 @@ export async function runWait(
   } = {},
 ) {
   flowIdArgument(flowId);
+  const waitCheck = check ?? (async (segmentMs) => {
+    const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
+    const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
+    if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
+    if (run.code !== 0)
+      throw new Error(
+        [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
+      );
+    const result = parseCheckOutput(run.stdout);
+    return result.type === "messages" ? result : { type: "timeout" };
+  });
+  const timestamp = now();
+  const cooldown = tracker.kind === "github" ? readGithubCooldown({ now: () => timestamp }) : null;
+  if (cooldown !== null) {
+    const result = await waitCheck(Math.min(cooldown.until - timestamp, WAIT_LIMIT_MS));
+    if (result.type === "messages") {
+      return print(JSON.stringify({ type: "messages", messages: result.messages }));
+    }
+    if (result.type === "interrupted") return print(JSON.stringify(result));
+    return print(JSON.stringify({ type: "timeout" }));
+  }
   const issue = await view(flowId);
   const previous = parseProgress(issue.comments);
   const { routes } = await readRoutes();
@@ -4362,17 +4754,6 @@ export async function runWait(
     ? []
     : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const waitCheck = check ?? (async (segmentMs) => {
-    const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
-    const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
-    if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
-    if (run.code !== 0)
-      throw new Error(
-        [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
-      );
-    const result = parseCheckOutput(run.stdout);
-    return result.type === "messages" ? result : { type: "timeout" };
-  });
   const result = globallyQueued
     ? await waitGlobalQueue({
         flowId,
@@ -5015,6 +5396,10 @@ function invokedDirectly() {
 
 if (invokedDirectly()) {
   runCli().catch((error) => {
+    if (error?.code === "github_cooldown") {
+      reportCooldownCliError(error);
+      return;
+    }
     console.error(`flowctl: ${error.message}`);
     if (error.fix) console.error(`fix: ${error.fix}`);
     process.exitCode = 1;

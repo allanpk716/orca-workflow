@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -9,6 +11,10 @@ import {
   WAIT_LIMIT_MS,
   waitWithHumanTickets,
 } from "../skills/flow/flowctl.mjs";
+import { trackedMkdtemp } from "./helpers/tempdir.mjs";
+
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "wait-human-state-"));
+process.env.XDG_STATE_HOME = testState;
 
 test("waitWithHumanTickets：人工票分段后关闭，提前返回 human_ticket_closed", async () => {
   let now = 0;

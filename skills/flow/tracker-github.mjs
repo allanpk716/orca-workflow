@@ -73,6 +73,14 @@ function isoTimeValue(text) {
   return Number.isFinite(value) ? value : null;
 }
 
+function restDateCursor(probe) {
+  const text = probe?.headers?.get?.("date") ?? null;
+  const value = isoTimeValue(text);
+  if (value === null) return null;
+  // since 含该时刻：向下取整到秒，宁可多列几条，也不让偏快的本机时钟把新 issue 挡在游标外。
+  return new Date(Math.floor(value / 1000) * 1000).toISOString();
+}
+
 function trackerFailure(message, fix) {
   return Object.assign(new Error(message), { fix });
 }
@@ -708,8 +716,9 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
 
     // 重建分页期间 GitHub 仍可能改动旧记录；游标停在重建前的探测值，才能在下一轮列出它们。
     const cursor = Array.isArray(probe.body) ? probe.body[0]?.updated_at ?? null : null;
-    // 空仓库拿不到 updated_at：退回重建开始前的时间（since 含该时刻），下一轮没变就只发 304。
-    snapshot.cursor = cursor ?? startedAt;
+    // 空仓库拿不到 updated_at：退回探测响应的 Date 头（GitHub 服务器时间，取整到秒），
+    // 不依赖本机时钟；连 Date 头都没有时才用重建开始前的本机时间兜底。
+    snapshot.cursor = cursor ?? restDateCursor(probe) ?? startedAt;
     snapshot.reconciledAt = now();
     snapshot.etag = probe.etag ?? snapshot.etag;
     snapshot.coverage.open = true;

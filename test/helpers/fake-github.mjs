@@ -369,6 +369,8 @@ export function fakeGithub({
         "x-ratelimit-resource": "core",
       };
     }
+    // Date 头代表 GitHub 服务器时钟：它和调用方注入的 now 无关，测试用它复现本机时钟偏差。
+    headers.date = new Date(state.sequence).toUTCString();
     const etag = `"${createHash("sha256").update(`${requestPath}:${JSON.stringify(body)}`).digest("hex")}"`;
     headers.etag = etag;
     const ifNoneMatch = init.headers?.["If-None-Match"] ?? init.headers?.ifNoneMatch;

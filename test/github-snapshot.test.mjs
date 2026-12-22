@@ -110,6 +110,28 @@ test("github snapshot: 空仓库第二轮整轮 304，不整仓重建", async ()
   assert.equal(graphqlRequests(github).length, 0);
 });
 
+test("github snapshot: 本机时钟偏快时空仓库游标仍用 GitHub 服务器时间", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-server-date-"));
+  const github = fakeGithub();
+  const makeFastClockTracker = () => githubTracker({
+    gh: github.gh,
+    git: github.git,
+    fetch: github.fetch,
+    stateDir,
+    now: () => Date.parse("2026-12-22T00:02:00Z"),
+  });
+
+  assert.deepEqual(await makeFastClockTracker().listIssues({ state: "all" }), []);
+
+  // 网页上建第一个 issue：GitHub 服务器时间只到 00:00:00.001，本机时钟却快了 2 分钟。
+  await github.gh(["issue", "create", "--title", "web issue", "--body", "web body"]);
+
+  const listed = await makeFastClockTracker().listIssues({ state: "all" });
+  assert.deepEqual(listed.map(({ number, title }) => ({ number, title })), [
+    { number: 1, title: "web issue" },
+  ]);
+});
+
 test("github snapshot: 全量重建期间的旧改动不会被增量游标越过", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-rebuild-cursor-"));
   const issues = Array.from({ length: 15 }, (_, index) => ({

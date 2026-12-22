@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { trackedMkdtempSync } from "./helpers/tempdir.mjs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -13,7 +13,9 @@ import {
   liveCoordinatorHandles,
   markQueued,
   parseRoutes,
+  renderStatusText,
   statusFlows,
+  statusModel,
   stopFlows,
   workersToStop,
 } from "../skills/flow/flowctl.mjs";
@@ -268,6 +270,85 @@ test("collectStatus summarizes active Flows without ever calling orchestration c
   assert.deepEqual(await collectStatus(io), ["无需操作", "运行中：#7 stage:implement 票 4/14"]);
   assert.equal(io.calls.filter((call) => call.tool === "orca" && call.command === "orchestration" && call.args.includes("check")).length, 0);
   assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]), ["flow:active", "flow:ready"]);
+});
+
+test("statusModel：冷却中不调用 gh，返回冷却信息并渲染顶部横幅", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 15, 30).getTime();
+  try {
+    const cooldownDir = join(state, "orca-workflow");
+    mkdirSync(cooldownDir, { recursive: true });
+    writeFileSync(
+      join(cooldownDir, "github-cooldown.json"),
+      `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`,
+    );
+    const io = makeIo();
+    const model = await statusModel({ ...io, cleanup: false });
+    assert.deepEqual(model, {
+      actions: [],
+      running: [],
+      unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+      waiting: { items: [], more: 0, error: null },
+      completed: [],
+      cooldown: { until },
+    });
+    assert.equal(io.calls.some((call) => call.tool === "gh"), false);
+    assert.deepEqual(renderStatusText(model), ["GitHub 限流冷却中，15:30 恢复", "无需操作"]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：冷却结束后恢复查询并返回 cooldown 为 null", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-cooldown-recovered-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+  try {
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until: Date.now() - 1, level: 2, reason: "old" })}\n`);
+    const io = makeIo();
+    const model = await statusModel({ ...io, cleanup: false });
+
+    assert.equal(model.cooldown, null);
+    assert.equal(model.running.length, 1);
+    assert.deepEqual(
+      io.calls.filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").map((call) => call.args[5]),
+      ["flow:active", "flow:ready"],
+    );
+    assert.equal(existsSync(markerFile), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("statusModel：并发读取撞上限流时只探测一次 rate_limit", async () => {
+  const state = await trackedMkdtempSync(join(tmpdir(), "flow-status-rate-limit-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 16, 0).getTime();
+  const calls = [];
+  try {
+    const gh = async (args) => {
+      calls.push(args);
+      if (args[0] === "api" && args[1] === "rate_limit") {
+        return JSON.stringify({ resources: { graphql: { remaining: 0, reset: Math.floor(until / 1000) } } });
+      }
+      throw new Error("GraphQL: API rate limit exceeded");
+    };
+    const model = await statusModel({ gh, orca: async () => ({}), git: async () => "", trackerSetting: { kind: "github", scope: "global" }, cleanup: false });
+
+    assert.deepEqual(model.cooldown, { until });
+    assert.equal(calls.filter((args) => args[0] === "api" && args[1] === "rate_limit").length, 1);
+    assert.equal(calls.length > 1, true);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("collectStatus marks a fresh global queue in the running line", async () => {

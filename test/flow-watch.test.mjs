@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -205,6 +206,19 @@ test("renderWatch matches the narrow-screen sample verbatim without color", () =
   assert.deepEqual(lines, sampleLines);
   assertWithinWidth(lines, 40);
   assert.equal(lines.some((line) => line.includes("\x1b")), false);
+});
+
+test("renderWatch puts the GitHub cooldown banner at the top", () => {
+  const lines = renderWatch(renderModel({
+    cooldown: { until: new Date(2026, 11, 20, 14, 30).getTime() },
+  }), { now: sampleNow, interval: "30s", color: false, columns: 40 });
+
+  assert.deepEqual(lines.slice(0, 3), [
+    "GitHub 限流冷却中，14:30 恢复",
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+  ]);
+  assertWithinWidth(lines, 40);
 });
 
 test("renderWatch shows a global queue in the running line", () => {
@@ -487,6 +501,38 @@ test("watchStatus keeps active action progress in the running group only", async
     "  票 4/14 · 已中断",
   ]);
   assert.equal(lines.filter((line) => line.includes("4/14")).length, 1);
+});
+
+test("watchStatus shows the cooldown banner without querying GitHub", async () => {
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-watch-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 14, 30).getTime();
+  try {
+    const markerDir = path.join(state, "orca-workflow");
+    await fs.mkdir(markerDir, { recursive: true });
+    await fs.writeFile(
+      path.join(markerDir, "github-cooldown.json"),
+      `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`,
+    );
+    const io = makeStatusIo({ active: [issue(7)] });
+    const lines = await watchStatus({
+      ...io,
+      now: () => sampleNow,
+      readRoutes: async () => ({ routes: { watchInterval: "30s" } }),
+      stdout: { isTTY: false, columns: 40 },
+    });
+
+    assert.deepEqual(lines.slice(0, 3), [
+      "GitHub 限流冷却中，14:30 恢复",
+      "Watch 13:40:05 · 每 30s 刷新",
+      "",
+    ]);
+    assert.equal(io.calls.some((call) => call.tool === "gh"), false);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("watchStatus shows a fresh global queue from the local marker", async () => {

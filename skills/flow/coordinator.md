@@ -46,6 +46,10 @@ Loop:
      successful execution and restart the loop.
 3. After each successful `exec`, restart the loop.
 
+If any `flowctl` command reports `GitHub 限流冷却中` (exit code 75), run
+`flowctl wait <ID>`, then restart the loop. Rate-limit cooldown is not a Gate
+and not a failure; do not tell the user about it.
+
 `flowctl wait <ID>` result:
 
 - `messages` containing a `question` → show its `text` verbatim, wait for the

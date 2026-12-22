@@ -4,7 +4,6 @@ import fs from "node:fs/promises";
 import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -16,6 +15,10 @@ import {
   trackerMenu,
   trackerMenuLines,
 } from "./tracker.mjs";
+import { githubCooldownMessage, readGithubCooldown } from "./tracker-github.mjs";
+import { flowStateDir } from "./state.mjs";
+
+export { flowStateDir };
 
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
@@ -2454,12 +2457,6 @@ async function readAndParseRoutes(filePath = routesFilePath(), options = {}) {
   return { text, routes: parseRoutes(text, options) };
 }
 
-export function flowStateDir() {
-  const home = process.env.HOME || os.userInfo().homedir;
-  const stateHome = process.env.XDG_STATE_HOME || path.join(home, ".local/state");
-  return path.join(stateHome, "orca-workflow");
-}
-
 const QUEUE_TTL_MS = 60_000;
 
 function queuedWorktree(worktree) {
@@ -3318,6 +3315,17 @@ export async function collectStatus({
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
+function emptyStatusModel(cooldown = null) {
+  return {
+    actions: [],
+    running: [],
+    unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+    waiting: { items: [], more: 0, error: null },
+    completed: [],
+    cooldown,
+  };
+}
+
 function trackerMenuActions(recommendGithub) {
   return trackerMenu(null, { recommendGithub }).items.map((item) => {
     const text = `${item.text}${item.recommended ? "（推荐）" : ""} → ${item.command}`;
@@ -3351,21 +3359,25 @@ export async function statusModel({
     actions.forEach((item, index) => {
       item.index = index + 1;
     });
-    return {
-      actions,
-      running: [],
-      unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
-      waiting: { items: [], more: 0, error: null },
-      completed: [],
-    };
+    return { ...emptyStatusModel(), actions };
   }
   const selectedTracker = tracker ?? createTracker(setting.kind, { cwd, gh, git });
-  const [active, ready, open] = await Promise.all([
-    ...["flow:active", "flow:ready"].map((label) => selectedTracker.listIssues({ state: "open", label })),
-    selectedTracker
-      .listIssues({ state: "open", withComments: true })
-      .catch((error) => ({ error: String(error.message).split("\n")[0] })),
-  ]);
+  if (selectedTracker.kind === "github") {
+    const cooldown = readGithubCooldown();
+    if (cooldown !== null) return emptyStatusModel({ until: cooldown.until });
+  }
+  let active, ready, open;
+  try {
+    [active, ready, open] = await Promise.all([
+      ...["flow:active", "flow:ready"].map((label) => selectedTracker.listIssues({ state: "open", label })),
+      selectedTracker
+        .listIssues({ state: "open", withComments: true })
+        .catch((error) => ({ error: String(error.message).split("\n")[0] })),
+    ]);
+  } catch (error) {
+    if (error?.code === "github_cooldown") return emptyStatusModel({ until: error.until });
+    throw error;
+  }
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()].sort(
     (left, right) => left.number - right.number,
   );
@@ -3478,11 +3490,13 @@ export async function statusModel({
       error: waitingError,
     },
     completed,
+    cooldown: null,
   };
 }
 
 export function renderStatusText(model, { numbered = true } = {}) {
   const lines = [];
+  if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
   const itemLine = (item) => item.index !== null && numbered ? `${item.index}. ${item.text}` : item.text;
   const actionLine = (item) => {
     const text = item.progress === undefined
@@ -3662,7 +3676,9 @@ function runningLines(flow, now, width, color, showCoordinator = true) {
 
 export function renderWatch(model, { now = Date.now(), interval = "60s", color = false, columns } = {}) {
   const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
-  const lines = [paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color)];
+  const lines = [];
+  if (model.cooldown != null) lines.push(githubCooldownMessage(model.cooldown));
+  lines.push(paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color));
   const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);
   const group = (title, count, code) => [paint(truncateDisplay(`【${title} ${count}】`, width), code, color)];
   const groups = [];
@@ -4317,12 +4333,21 @@ async function printLines(lines) {
   for (const line of await lines) console.log(line);
 }
 
+function reportCooldownCliError(error) {
+  console.error(error.message);
+  process.exitCode = 75;
+}
+
 async function runExec(flowId, actionJson) {
   try {
     const action = JSON.parse(actionJson ?? "");
     const result = await executeAction(flowId, action);
     if (result !== null) console.log(JSON.stringify(result));
   } catch (error) {
+    if (error?.code === "github_cooldown") {
+      reportCooldownCliError(error);
+      return;
+    }
     console.log(JSON.stringify({ error: error.message }));
     process.exitCode = 1;
   }
@@ -4347,6 +4372,27 @@ export async function runWait(
   } = {},
 ) {
   flowIdArgument(flowId);
+  const waitCheck = check ?? (async (segmentMs) => {
+    const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
+    const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
+    if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
+    if (run.code !== 0)
+      throw new Error(
+        [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
+      );
+    const result = parseCheckOutput(run.stdout);
+    return result.type === "messages" ? result : { type: "timeout" };
+  });
+  const timestamp = now();
+  const cooldown = readGithubCooldown({ now: () => timestamp });
+  if (cooldown !== null) {
+    const result = await waitCheck(Math.min(cooldown.until - timestamp, WAIT_LIMIT_MS));
+    if (result.type === "messages") {
+      return print(JSON.stringify({ type: "messages", messages: result.messages }));
+    }
+    if (result.type === "interrupted") return print(JSON.stringify(result));
+    return print(JSON.stringify({ type: "timeout" }));
+  }
   const issue = await view(flowId);
   const previous = parseProgress(issue.comments);
   const { routes } = await readRoutes();
@@ -4362,17 +4408,6 @@ export async function runWait(
     ? []
     : await awaitedHumanTickets(flowId, marker.tickets);
   const timeoutMs = Math.min(remaining, WAIT_LIMIT_MS);
-  const waitCheck = check ?? (async (segmentMs) => {
-    const checkArgs = ["orchestration", "check", "--wait", "--timeout-ms", String(segmentMs), "--json"];
-    const run = await retryTransient(() => runProcess("orca", checkArgs, { timeoutMs: segmentMs + 60_000 }));
-    if (run.signal === "SIGINT" || run.code === 130) return { type: "interrupted" };
-    if (run.code !== 0)
-      throw new Error(
-        [run.stderr, run.stdout].filter(Boolean).join("\n").trim() || `orchestration check failed (exit ${run.code})`,
-      );
-    const result = parseCheckOutput(run.stdout);
-    return result.type === "messages" ? result : { type: "timeout" };
-  });
   const result = globallyQueued
     ? await waitGlobalQueue({
         flowId,
@@ -5015,6 +5050,10 @@ function invokedDirectly() {
 
 if (invokedDirectly()) {
   runCli().catch((error) => {
+    if (error?.code === "github_cooldown") {
+      reportCooldownCliError(error);
+      return;
+    }
     console.error(`flowctl: ${error.message}`);
     if (error.fix) console.error(`fix: ${error.fix}`);
     process.exitCode = 1;

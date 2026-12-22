@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { retryTransient, TRANSIENT_ORCA_RE } from "../skills/flow/flowctl.mjs";
+import { retryTransient, runWait, TRANSIENT_ORCA_RE } from "../skills/flow/flowctl.mjs";
+import { trackedMkdtemp, trackedMkdtempSync } from "./helpers/tempdir.mjs";
 
 const run = (overrides = {}) => ({ stdout: "", stderr: "", code: 0, signal: null, error: null, ...overrides });
 const transientFailure = () => run({ code: 1, stderr: "orchestration read failed: previous worker still exiting" });
@@ -67,4 +73,91 @@ test("retryTransient：首次成功时不等待", async () => {
   assert.equal(result, success);
   assert.equal(recorded.calls.length, 1);
   assert.deepEqual(recorded.sleeps, []);
+});
+
+test("runWait：冷却中不读 GitHub，只用 Orca 等到恢复时间", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "wait-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const now = { value: new Date(2026, 11, 22, 12, 0).getTime() };
+  const until = now.value + 30_000;
+  const output = [];
+  const checks = [];
+  try {
+    const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    await runWait(7, {
+      view: async () => {
+        throw new Error("view must not run during cooldown");
+      },
+      readRoutes: async () => {
+        throw new Error("routes must not run during cooldown");
+      },
+      check: async (timeoutMs) => {
+        checks.push(timeoutMs);
+        return { type: "timeout" };
+      },
+      print: (line) => output.push(line),
+      now: () => now.value,
+    });
+
+    assert.deepEqual(checks, [30_000]);
+    assert.deepEqual(output, [JSON.stringify({ type: "timeout" })]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("runWait：冷却等待期间收到 Orca 消息时照常返回", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "wait-cooldown-message-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const now = { value: new Date(2026, 11, 22, 12, 0).getTime() };
+  const until = now.value + 30_000;
+  const output = [];
+  try {
+    const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    const messages = [{ id: "msg_1", body: "worker done" }];
+    await runWait(7, {
+      view: async () => {
+        throw new Error("view must not run during cooldown");
+      },
+      check: async () => ({ type: "messages", messages }),
+      print: (line) => output.push(line),
+      now: () => now.value,
+    });
+
+    assert.deepEqual(output, [JSON.stringify({ type: "messages", messages })]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
+  const state = trackedMkdtempSync(join(tmpdir(), "wait-cooldown-cli-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 14, 30).getTime();
+  try {
+    const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`);
+    const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [flowctl, "issue", "show", "7"], {
+      encoding: "utf8",
+      env: { ...process.env, XDG_STATE_HOME: state },
+    });
+
+    assert.equal(result.status, 75);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "GitHub 限流冷却中，14:30 恢复\n");
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });

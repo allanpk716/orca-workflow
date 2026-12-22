@@ -366,7 +366,7 @@ test("tracker set 查不了旧 Tracker 时拒绝", async () => {
   }
 });
 
-test("tracker set 在没有 GitHub 远端的仓库跳过 GitHub 检查", async () => {
+test("tracker set 在 gh 认不出 GitHub 仓库时放行", async () => {
   for (const origin of [null, "https://gitlab.example/example/repo.git"]) {
     const root = await repository(origin);
     const { env, git } = isolatedGit(root);
@@ -374,13 +374,17 @@ test("tracker set 在没有 GitHub 远端的仓库跳过 GitHub 检查", async (
     try {
       await fs.writeFile(globalConfig, "", "utf8");
       await runGit(root, ["config", "--global", "flow.tracker", "github"], env);
-      const gh = fakeGh({ error: new Error("must not query") });
+      const message = origin === null
+        ? "no git remotes found"
+        : "none of the git remotes configured for this repository point to a known GitHub host. " +
+          "To tell gh about a new GitHub host, please use `gh auth login`";
+      const gh = fakeGh({ error: new Error(message) });
       const lines = await captureTrackerOutput(
         ["set", "files"],
         { cwd: root, git, gh: gh.gh },
       );
       assert.deepEqual(lines, ["Tracker：文件 Tracker（本仓库）"]);
-      assert.deepEqual(gh.calls, []);
+      assert.equal(gh.calls.length, 1);
       assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "files\n");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
@@ -388,14 +392,14 @@ test("tracker set 在没有 GitHub 远端的仓库跳过 GitHub 检查", async (
   }
 });
 
-test("tracker set --global 在没有 GitHub 远端的仓库跳过当前仓库检查", async () => {
+test("tracker set --global 在 gh 认不出 GitHub 仓库时放行", async () => {
   const root = await repository();
   const { env, git } = isolatedGit(root);
   const globalConfig = path.join(root, "empty-git-config");
   try {
     await fs.writeFile(globalConfig, "", "utf8");
     await runGit(root, ["config", "--global", "flow.tracker", "github"], env);
-    const gh = fakeGh({ error: new Error("must not query") });
+    const gh = fakeGh({ error: new Error("no git remotes found") });
     const lines = await captureTrackerOutput(
       ["set", "files", "--global"],
       { cwd: root, git, gh: gh.gh },
@@ -404,7 +408,7 @@ test("tracker set --global 在没有 GitHub 远端的仓库跳过当前仓库检
       "Tracker：文件 Tracker（全局）",
       "提醒：其他依赖全局默认、还有开着的 Flow 的仓库，先在那些仓库里单独设定 Tracker",
     ]);
-    assert.deepEqual(gh.calls, []);
+    assert.equal(gh.calls.length, 1);
     assert.equal(await fs.readFile(globalConfig, "utf8"), "[flow]\n\ttracker = files\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -424,6 +428,35 @@ test("tracker set 在指向 github.com 的 ssh 远端仓库仍检查", async () 
           "不能切换 Tracker：查不了 GitHub 里的 Flow（gh is down），恢复访问后再切换",
       },
     );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tracker set 在 SSH 主机别名远端仍检查 GitHub Flow", async () => {
+  const root = await repository("git@github-alias:example/repo.git");
+  const { env, git } = isolatedGit(root);
+  const openFlow = {
+    number: 7,
+    title: "Fix login",
+    url: "https://example.test/issues/7",
+    state: "OPEN",
+    labels: [{ name: "flow:feature" }],
+    parent: null,
+  };
+  try {
+    await runGit(root, ["config", "flow.tracker", "github"], env);
+    const gh = fakeGh({ issues: [openFlow] });
+    await assert.rejects(
+      () => runTrackerCommand(["set", "files"], { cwd: root, git, gh: gh.gh }),
+      {
+        message: [
+          "不能切换 Tracker：GitHub 里还有开着的 Flow，先把它们做完或关闭：",
+          "#7 Fix login",
+        ].join("\n"),
+      },
+    );
+    assert.equal(await runGit(root, ["config", "--get", "flow.tracker"], env), "github\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

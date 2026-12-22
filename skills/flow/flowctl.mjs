@@ -2085,22 +2085,14 @@ async function insideGitRepository({ cwd, git }) {
   }
 }
 
-function gitRemoteHost(remoteUrl) {
-  const text = String(remoteUrl ?? "").trim();
-  const matched =
-    /^git@([^:/?#]+)(?::|\/)/.exec(text) ??
-    /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(text);
-  return (matched?.[1] ?? "")
-    .replace(/^[^@/]+@/, "")
-    .replace(/:\d+$/, "")
-    .toLowerCase();
-}
-
-async function hasGitHubRemote({ cwd, git }) {
-  const remotes = await git(["remote", "-v"], { cwd });
-  return remotes
-    .split("\n")
-    .some((line) => gitRemoteHost(line.split(/\s+/)[1]) === "github.com");
+function ghCannotIdentifyRepository(error) {
+  const message = String(error?.message ?? "");
+  return (
+    message.includes("no git remotes found") ||
+    message.includes(
+      "none of the git remotes configured for this repository point to a known GitHub host",
+    )
+  );
 }
 
 async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
@@ -2110,7 +2102,6 @@ async function trackerSwitchNeedsCheck(setting, kind, global, { cwd, git }) {
   } else if (setting.scope !== "local" && !(await insideGitRepository({ cwd, git }))) {
     return false;
   }
-  if (setting.kind === "github" && !(await hasGitHubRemote({ cwd, git }))) return false;
   return true;
 }
 
@@ -2125,6 +2116,7 @@ async function refuseTrackerSwitchWhenFlowsAreOpen(setting, { cwd, git, gh }) {
       }
     }
   } catch (error) {
+    if (setting.kind === "github" && ghCannotIdentifyRepository(error)) return;
     throw new Error(
       `不能切换 Tracker：查不了 ${trackerDisplayName(setting.kind)} 里的 Flow（${error.message}），恢复访问后再切换`,
     );

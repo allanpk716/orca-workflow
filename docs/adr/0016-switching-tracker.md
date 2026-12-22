@@ -8,7 +8,7 @@ ADR 0013 要求每个仓库明确选定 Tracker，"Flow 进行中不切换"，�
 
 - 切换只影响之后新开的 Flow。旧 Tracker 里的 issue、评论、PR 原样留作档案，不做导入命令（与 0013 一致）。
 - 仓库里还有开着的 Flow issue（open，带 `flow:feature` 或 `flow:fix`，不论进行中还是已停止）时，`tracker set` 拒绝改变当前仓库实际生效的 Tracker 种类，并列出这些 Flow。旧 Tracker 查不了（例如 `gh` 未登录）也拒绝。两个方向都拦，不提供 `--force`。普通 issue 和子票不算。
-- 例外（2026-12-22，第 2 轮审查取舍）：当前生效 Tracker 是 GitHub、而仓库没有任何指向 github.com 的远端（无远端，或远端在 GitLab 等非 GitHub 主机）时，视为没有开着的 Flow，跳过检查直接放行。这类仓库不可能有 GitHub 上的 Flow，"恢复访问"永远做不到；这与规格"查询失败一律拒绝"有出入，是唯一例外。
+- 例外（2026-12-22，第 2 轮审查取舍）：当前生效 Tracker 是 GitHub、而 `gh` 认不出仓库对应的 GitHub 仓库（无远端，或远端在 GitLab 等非 GitHub 主机）时，视为没有开着的 Flow，跳过检查直接放行。先照常查询，只在这种认不出仓库的失败上放行；这类仓库不可能有 GitHub 上的 Flow，"恢复访问"永远做不到。这与规格"查询失败一律拒绝"有出入，是唯一例外。
 - 文件 Tracker 第一次建 issue（还没有 `next-id`）时，起始编号取本地和 origin 远端跟踪的 `flow-N` 分支、HEAD 历史提交说明里 `#N` 的最大值再加 1；只用 git，不调 `gh`。已有的 `next-id` 不动，全新仓库仍从 1 开始。
 - 推荐标记一律在文件 Tracker 上，但仍须用户明确选定，没有配置时不静默默认。
 

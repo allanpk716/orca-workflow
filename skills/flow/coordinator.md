@@ -12,8 +12,9 @@ Loop:
 
 1. Run `flowctl next <ID>`.
 2. Act on the returned action:
-   - `wait` → run `flowctl wait <ID>`, then handle its result below. If the
-     reason is `global_worker_limit`, this is normal global queueing: it is not
+   - `wait` → run `flowctl wait <ID>`, then handle its result below. If `wait`
+     has `waitMs`, run `flowctl wait <ID> --wait-ms <waitMs>`. If the reason
+     is `global_worker_limit`, this is normal global queueing: it is not
      a Gate and not a failure, so do not tell the user.
    - `await_human` → treat it exactly like `wait`: run `flowctl wait <ID>`,
      then handle its result below and restart the loop. It is not a Gate and

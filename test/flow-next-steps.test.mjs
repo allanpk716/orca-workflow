@@ -6,7 +6,10 @@ import test from "node:test";
 import { trackedMkdtemp, trackedMkdtempSync } from "./helpers/tempdir.mjs";
 
 import {
+  ciFailureSummary,
+  ciState,
   collectStatus,
+  failedChecks,
   flowState,
   parseDependencies,
   renderStatusText,
@@ -91,6 +94,31 @@ function makeStatusIo({
 
 const flow = { id: 7, kind: "fix", status: "ready", stage: "pr", title: "Fix greeting output" };
 
+test("failedChecks uses the CI failure rule and shared check metadata", () => {
+  const pr = { statusCheckRollup: [
+    { name: "build", conclusion: "FAILURE", detailsUrl: "https://ci.test/actions/runs/123" },
+    { context: "lint", state: "ERROR", targetUrl: "https://ci.test/checks/lint" },
+    { conclusion: "ACTION_REQUIRED" },
+    { name: "ok", conclusion: "SUCCESS" },
+  ] };
+  assert.deepEqual(failedChecks(pr), [
+    { name: "build", url: "https://ci.test/actions/runs/123", runId: "123" },
+    { name: "lint", url: "https://ci.test/checks/lint", runId: null },
+    { name: "未命名 check", url: null, runId: null },
+  ]);
+  assert.equal(ciState(pr).status, "failed");
+});
+
+test("ciFailureSummary lists two failed checks and counts the rest", () => {
+  const pr = (conclusions) => ({
+    statusCheckRollup: conclusions.map((conclusion, index) => ({ name: `check ${index + 1}`, conclusion })),
+  });
+  assert.equal(ciFailureSummary(pr([])), "");
+  assert.equal(ciFailureSummary(pr(["FAILURE"])), "check 1");
+  assert.equal(ciFailureSummary(pr(["FAILURE", "ERROR"])), "check 1、check 2");
+  assert.equal(ciFailureSummary(pr(["FAILURE", "ERROR", "ACTION_REQUIRED"])), "check 1、check 2 等 3 项");
+});
+
 test("status 在未选 Tracker 时把 4 项编号菜单排在最前且跳过 Tracker 查询", async () => {
   const io = makeStatusIo({ unclaimed: [issue(20)] });
   const lines = await collectStatus({ ...io, trackerSetting: null });
@@ -114,8 +142,18 @@ test("flowState covers every user-visible next-step state", () => {
   assert.deepEqual(flowState(flow, { pr: pr() }).steps, [
     { text: "#7 已完成 · 只差合并 → /flow merge 7", command: "/flow merge 7" },
   ]);
+  assert.deepEqual(flowState(flow, { pr: pr({ local: true, statusCheckRollup: [] }) }).steps, [
+    { text: "#7 已完成 · 只差合并 → /flow merge 7", command: "/flow merge 7" },
+  ]);
   assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" }] }) }).steps, [
-    { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
+    { text: "#7 PR CI 失败：未命名 check → /flow resume 7", command: "/flow resume 7" },
+  ]);
+  assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [
+    { name: "build", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" },
+    { name: "lint", status: "COMPLETED", conclusion: "ERROR", detailsUrl: "https://ci.test/failed" },
+    { name: "test", status: "COMPLETED", conclusion: "ACTION_REQUIRED", detailsUrl: "https://ci.test/failed" },
+  ] }) }).steps, [
+    { text: "#7 PR CI 失败：build、lint 等 3 项 → /flow resume 7", command: "/flow resume 7" },
   ]);
   assert.deepEqual(flowState(flow, { pr: pr({ statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" }] }) }).steps, [
     { text: "#7 PR CI 进行中 → https://ci.test/running", link: "https://ci.test/running" },
@@ -124,7 +162,7 @@ test("flowState covers every user-visible next-step state", () => {
     { status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/running" },
     { status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/failed" },
   ] }) }).steps, [
-    { text: "#7 PR CI 失败 → https://ci.test/failed", link: "https://ci.test/failed" },
+    { text: "#7 PR CI 失败：未命名 check → /flow resume 7", command: "/flow resume 7" },
   ]);
   assert.deepEqual(flowState(flow, { pr: pr({ isDraft: true }) }).steps, [
     { text: "#7 PR 是 draft → 先标记 ready：https://example.test/pull/9", link: "https://example.test/pull/9" },

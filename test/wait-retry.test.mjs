@@ -178,6 +178,60 @@ test("runWait：文件模式不受整机 GitHub 冷却影响", async () => {
   }
 });
 
+test("runWait：waitMs 限制普通等待时长", async () => {
+  const output = [];
+  const checks = [];
+  const now = 1_700_000_000_000;
+  await runWait(7, {
+    tracker: { kind: "files" },
+    view: async () => ({
+      comments: [{ body: `<!-- flow:progress reported=${now - 60_000} stages= -->` }],
+    }),
+    readRoutes: async () => ({ routes: { reportInterval: "30m" } }),
+    progress: async () => "progress report",
+    waitMs: 60_000,
+    check: async (timeoutMs) => {
+      checks.push(timeoutMs);
+      return { type: "timeout" };
+    },
+    print: (line) => output.push(line),
+    now: () => now,
+  });
+
+  assert.deepEqual(checks, [60_000]);
+  assert.deepEqual(output, [JSON.stringify({ type: "timeout" })]);
+});
+
+test("runWait：waitMs 也限制限流冷却等待时长", async () => {
+  const state = await trackedMkdtemp(join(tmpdir(), "wait-wait-ms-cooldown-"));
+  const previous = process.env.XDG_STATE_HOME;
+  const now = 1_700_000_000_000;
+  const output = [];
+  const checks = [];
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const markerFile = join(state, "orca-workflow", "github-cooldown.json");
+    mkdirSync(dirname(markerFile), { recursive: true });
+    writeFileSync(markerFile, `${JSON.stringify({ until: now + 30 * 60_000, level: 0, reason: "rate limit" })}\n`);
+    await runWait(7, {
+      tracker: { kind: "github" },
+      waitMs: 60_000,
+      check: async (timeoutMs) => {
+        checks.push(timeoutMs);
+        return { type: "timeout" };
+      },
+      print: (line) => output.push(line),
+      now: () => now,
+    });
+
+    assert.deepEqual(checks, [60_000]);
+    assert.deepEqual(output, [JSON.stringify({ type: "timeout" })]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
 test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
   const state = trackedMkdtempSync(join(tmpdir(), "wait-cooldown-cli-"));
   const previous = process.env.XDG_STATE_HOME;

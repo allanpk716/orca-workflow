@@ -12,6 +12,7 @@ import {
   runIssueCommand,
   runPrCommand,
 } from "../skills/flow/flowctl.mjs";
+import { stripGhCiExceptions } from "./helpers/gh-ci-exceptions.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "tracker-cli-state-"));
@@ -177,12 +178,13 @@ test("pr create：GitHub 沿用 gh 命令，文件模式报错", async () => {
   );
 });
 
-test("stage 模板不再出现 gh，flowctl 命令渲染后都能被参数解析接受", () => {
+test("stage 模板的 flowctl 命令渲染后都能被参数解析接受", () => {
   const stageDir = new URL("../skills/flow/stages/", import.meta.url);
   const issue = { url: "https://example.test/issues/52" };
   for (const file of readdirSync(stageDir).filter((name) => name.endsWith(".md")).sort()) {
     const template = readFileSync(new URL(file, stageDir), "utf8");
-    assert.equal(template.includes("gh "), false, `${file} still contains a gh command`);
+    const ciExceptions = file === "pr.md" || file === "ci-fix.md" ? stripGhCiExceptions(template) : template;
+    assert.equal(ciExceptions.includes("gh "), false, `${file} still contains a gh command outside the CI exceptions`);
 
     const commands = [...template.matchAll(/`\{\{FLOWCTL\}\}([^`]+)`/g)].map((match) => match[0].slice(1, -1));
     if (commands.length === 0) continue;
@@ -205,6 +207,17 @@ test("stage 模板不再出现 gh，flowctl 命令渲染后都能被参数解析
       else parsePrCommand(tokens.slice(3));
     }
   }
+});
+
+test("ADR 0013 记录 pr/ci-fix 模板直接用 gh 的 CI 例外", () => {
+  const adr = readFileSync(
+    new URL("../docs/adr/0013-tracker-abstraction-and-local-mode.md", import.meta.url),
+    "utf8",
+  );
+  assert.match(adr, /gh pr checks/);
+  assert.match(adr, /gh run view/);
+  assert.match(adr, /gh run rerun/);
+  assert.match(adr, /GitHub 独有例外/);
 });
 
 function shellTokens(text) {

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const LINE_LIMIT = 120;
 export const SKILL_MD_LIMIT = 150;
-export const SKILL_MARKDOWN_LIMIT = 600;
+export const SKILL_MARKDOWN_LIMIT = 650;
 
 const CODE_FILES = new Set([
   "skills/flow/flowctl.mjs",

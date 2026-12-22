@@ -94,7 +94,7 @@ test("merge rejects each failed preflight and never merges", async () => {
     ["merged PR", { prView: { state: "MERGED" } }, /已合并.*运行 \/flow 完成清理.*https:\/\/example\.test\/pull\/9/],
     ["closed PR", { prView: { state: "CLOSED" } }, /已关闭未合并.*\/flow resume 7/],
     ["draft", { prView: { isDraft: true } }, /是 draft.*先标记 ready，再 \/flow merge 7/],
-    ["CI failed", { prView: { statusCheckRollup: [{ name: "build", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/9" }] } }, /CI 失败.*查看 https:\/\/ci\.test\/9/],
+    ["CI failed", { prView: { statusCheckRollup: [{ name: "build", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.test/9" }] } }, /CI 失败（build）；下一步：\/flow resume 7：https:\/\/ci\.test\/9/],
     ["CI running", { prView: { statusCheckRollup: [{ name: "build", status: "IN_PROGRESS", conclusion: null, detailsUrl: "https://ci.test/9" }] } }, /CI 进行中.*稍后重跑 \/flow merge 7.*https:\/\/ci\.test\/9/],
     ["mergeable unknown", { prView: { mergeable: "UNKNOWN" } }, /mergeable=UNKNOWN.*稍后重试 \/flow merge 7/],
     ["mergeable conflicting", { prView: { mergeable: "CONFLICTING" } }, /与 main 冲突.*\/flow resume 7/],

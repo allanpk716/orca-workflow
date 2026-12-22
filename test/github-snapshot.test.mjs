@@ -81,6 +81,45 @@ test("github snapshot: 第二轮 304 不发 GraphQL，读结果与上一轮相�
   assert.equal(graphqlRequests(github).length, 0);
 });
 
+test("github snapshot: 全量重建期间的旧改动不会被增量游标越过", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-rebuild-cursor-"));
+  const issues = Array.from({ length: 15 }, (_, index) => ({
+    number: index + 1,
+    title: `issue ${index + 1}`,
+    body: "",
+    updatedAt: new Date(Date.parse("2025-12-22T00:00:00Z") + (index + 1) * 1000).toISOString(),
+  }));
+  const github = fakeGithub({ issues });
+  let graphqlCount = 0;
+  const fetch = async (input, init = {}) => {
+    const response = await github.fetch(input, init);
+    if (String(input).endsWith("/graphql") && ++graphqlCount === 1) {
+      github.state.issues.find((issue) => issue.number === 1).state = "CLOSED";
+      github.state.touch(1);
+      github.state.touch(12);
+    }
+    return response;
+  };
+  const tracker = githubTracker({
+    gh: github.gh,
+    git: github.git,
+    fetch,
+    stateDir,
+    now: () => NOW,
+  });
+
+  assert.equal((await tracker.getIssue(1)).state, "OPEN");
+
+  const afterRebuild = await githubTracker({
+    gh: github.gh,
+    git: github.git,
+    fetch: github.fetch,
+    stateDir,
+    now: () => NOW,
+  }).getIssue(1);
+  assert.equal(afterRebuild.state, "CLOSED");
+});
+
 test("github snapshot: statusModel 读调用一轮 GraphQL ≤ 2，稳定轮为 0", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-budget-"));
   const github = fakeGithub({

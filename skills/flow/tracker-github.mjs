@@ -694,15 +694,8 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
     }
     snapshot.dirty = { issues: [], pulls: [] };
 
-    let cursor = Array.isArray(probe.body) ? probe.body[0]?.updated_at ?? null : null;
-    let cursorValue = isoTimeValue(cursor);
-    for (const record of [...Object.values(snapshot.issues), ...Object.values(snapshot.pulls)]) {
-      const value = isoTimeValue(record.updatedAt);
-      if (value !== null && (cursorValue === null || value > cursorValue)) {
-        cursor = record.updatedAt;
-        cursorValue = value;
-      }
-    }
+    // 重建分页期间 GitHub 仍可能改动旧记录；游标停在重建前的探测值，才能在下一轮列出它们。
+    const cursor = Array.isArray(probe.body) ? probe.body[0]?.updated_at ?? null : null;
     snapshot.cursor = cursor ?? "";
     snapshot.reconciledAt = now();
     snapshot.etag = probe.etag ?? snapshot.etag;

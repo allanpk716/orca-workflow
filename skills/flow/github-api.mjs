@@ -10,6 +10,7 @@ const USAGE_FILE = "github-usage.jsonl";
 const COOLDOWN_FILE = "github-cooldown.json";
 const COOLDOWN_MAX_DELAY_MS = 15 * 60_000;
 const USAGE_MAX_LINES = 5000;
+const USAGE_TRIM_TRIGGER_LINES = 6000;
 const USAGE_TRIM_INTERVAL = 500;
 const USAGE_LOCK_TTL_MS = 30_000;
 const MAX_INTERVAL_MS = 2_147_483_647;
@@ -335,6 +336,9 @@ function rateLimitUntil({ headers, graphqlRateLimit, now }) {
   const retryAfterText = responseHeaderValue(headers, "retry-after");
   const retryAfter = retryAfterText === null || retryAfterText === "" ? null : Number(retryAfterText);
   if (retryAfter !== null && Number.isFinite(retryAfter) && retryAfter >= 0) return now() + retryAfter * 1000;
+  const graphqlRemaining = graphqlRateLimit === null ? null : Number(graphqlRateLimit.remaining);
+  const remaining = headerNumber(headers, "x-ratelimit-remaining") ?? graphqlRemaining;
+  if (remaining !== null && remaining !== 0) return null;
   const reset = epochValue(responseHeaderValue(headers, "x-ratelimit-reset") ?? graphqlRateLimit?.resetAt);
   if (reset !== null) return reset;
   return null;
@@ -498,7 +502,8 @@ export function createGithubApi({
     try {
       const text = await fs.readFile(file, "utf8").catch(() => "");
       const lines = text.split("\n").filter((value) => value !== "");
-      if (lines.length <= USAGE_MAX_LINES) return;
+      // 5000 行附近的滞后让每次命令只追加，不会反复读入并原子重写整个日志。
+      if (lines.length <= USAGE_TRIM_TRIGGER_LINES) return;
       await writeTextFileAtomic(file, `${lines.slice(-USAGE_MAX_LINES).join("\n")}\n`);
     } finally {
       await releaseUsageLock(lock, token);

@@ -136,8 +136,7 @@ test("github-api：正文的 rate limit 字样让 403 进入冷却", async () =>
   github.state.force = {
     status: 403,
     body: { message: "You have exceeded a secondary rate limit" },
-    headers: {},
-    noRateHeaders: true,
+    headers: { "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "3000" },
   };
 
   await assert.rejects(() => api.rest("/repos/o/r/issues"), (error) => {
@@ -318,7 +317,7 @@ test("github-api.graphql：NOT_FOUND 返回部分数据，其他错误带详情�
   });
 });
 
-test("github-api：花费日志超过 5000 行时截掉最旧的", async () => {
+test("github-api：花费日志先加滞后，超过 6000 行才截回 5000 行", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-usage-trim-"));
   const github = fakeGithub();
   const api = createGithubApi({ ...github, stateDir, now: () => 1_000, command: "status" });
@@ -328,9 +327,18 @@ test("github-api：花费日志超过 5000 行时截掉最旧的", async () => {
 
   await api.rest("/repos/o/r/issues");
   const lines = (await fs.readFile(join(stateDir, "github-usage.jsonl"), "utf8")).trim().split("\n");
-  assert.equal(lines.length, 5000);
+  assert.equal(lines.length, 5001);
   assert.equal(JSON.parse(lines[0]).old, true);
   assert.equal(JSON.parse(lines.at(-1)).path, "/repos/o/r/issues");
+
+  const crowdedLines = Array.from({ length: 6000 }, (_, index) => JSON.stringify({ at: index, old: true }));
+  await fs.writeFile(join(stateDir, "github-usage.jsonl"), `${crowdedLines.join("\n")}\n`);
+  const trimApi = createGithubApi({ ...github, stateDir, now: () => 1_000, command: "status" });
+  await trimApi.rest("/repos/o/r/pulls");
+  const trimmed = (await fs.readFile(join(stateDir, "github-usage.jsonl"), "utf8")).trim().split("\n");
+  assert.equal(trimmed.length, 5000);
+  assert.equal(JSON.parse(trimmed[0]).old, true);
+  assert.equal(JSON.parse(trimmed.at(-1)).path, "/repos/o/r/pulls");
 });
 
 test("github-api：每个进程只取一次 token 和仓库信息", async () => {

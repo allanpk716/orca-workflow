@@ -373,7 +373,7 @@ export function createGithubApi({
       if (reference === null) {
         let view = null;
         try {
-          view = JSON.parse(await gh(["repo", "view", "--json", "nameWithOwner", "url"]));
+          view = JSON.parse(await gh(["repo", "view", "--json", "nameWithOwner,url"]));
         } catch {
           view = null;
         }
@@ -517,7 +517,13 @@ export function createGithubApi({
     }
     if (status < 200 || status >= 300) throw githubError("github_http", `GitHub 请求失败：HTTP ${status} graphql`);
     if (Array.isArray(body?.errors) && body.errors.length > 0) {
-      throw githubError("github_http", "GitHub 请求失败：HTTP 200 graphql");
+      // GitHub 对不存在的编号会同时给出 NOT_FOUND 错误和部分数据（该 alias 为 null）；
+      // 这是快照层识别 missing 编号的途径，只有非 NOT_FOUND 的错误才算查询失败。
+      if (body?.data != null && body.errors.every((error) => error?.type === "NOT_FOUND")) {
+        return body.data;
+      }
+      const detail = body.errors.map((error) => error?.message).filter(Boolean).join("; ");
+      throw githubError("github_http", `GitHub 请求失败：HTTP 200 graphql${detail === "" ? "" : `：${detail}`}`);
     }
     return body?.data ?? {};
   }

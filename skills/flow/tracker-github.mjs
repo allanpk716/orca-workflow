@@ -1,9 +1,9 @@
-// GitHub Tracker 适配器：gh 调用全部收在这里。命令与适配层改造前的 flowctl 保持一致，
-// 注入的 gh mock 与用户可见行为因此不变（Flow #91）。
+// GitHub Tracker 适配器：读路径直连 GitHub REST/GraphQL 的仓库快照，
+// 写路径继续走 gh（Flow #91、#112/#129）。
 //
-// 注入 fetch（options.fetch ?? gh.fetch）时，读路径改走 GitHub REST/GraphQL 的仓库快照：
-// 每条命令先做一轮变化检测（ETag + since + PR 条件请求），没变就整轮复用快照，
-// 变了只重读变化的 issue/PR；写路径仍走 gh，成功后把涉及的编号标脏（Flow #112/#125）。
+// fetch 取 options.fetch ?? gh.fetch ?? globalThis.fetch。每条命令先做一轮变化检测
+// （ETag + since + PR 条件请求），没变就整轮复用快照，变了只重读变化的 issue/PR；
+// 写成功后把涉及的编号标脏。offline 模式只读已落盘的快照、不发任何请求，供限流冷却展示。
 
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -19,11 +19,13 @@ import {
 } from "./github-api.mjs";
 import { flowStateDir } from "./state.mjs";
 
-const PR_FIELDS = "number,url,state,isDraft,mergeable,statusCheckRollup";
-
 const SNAPSHOT_VERSION = 1;
 const SNAPSHOT_RECONCILE_MS = 6 * 60 * 60 * 1000;
 const SNAPSHOT_LOCK_TTL_MS = 120_000;
+// 深字段（评论 + subIssues + labels + blockedBy）的每个 issue 最多可能展开约 7000 个节点，
+// GitHub 单条 GraphQL 上限 500,000 个可能节点：深列表每页取 10，alias 重读每批取 25。
+const DEEP_ISSUE_PAGE_SIZE = 10;
+const RECORD_BATCH_SIZE = 25;
 
 const ISSUE_FIELDS = `
   number title url body state updatedAt
@@ -41,7 +43,10 @@ const PULL_FIELDS = `
   number title url state updatedAt
   labels(first:20){nodes{name}}
   headRefName headRefOid isDraft mergeable
-  statusCheckRollup{state contexts(first:100){conclusion state detailsUrl targetUrl}}
+  statusCheckRollup{state contexts(first:100){nodes{
+    ... on CheckRun{conclusion detailsUrl}
+    ... on StatusContext{state targetUrl}
+  }}}
 `;
 const COMMENTS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
   rateLimit{cost remaining resetAt}
@@ -52,7 +57,10 @@ const COMMENTS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:S
 const CLOSED_LISTING_QUERY = `query($owner:String!,$name:String!,$after:String){
   rateLimit{cost remaining resetAt}
   repository(owner:$owner,name:$name){
-    issues(first:100,states:CLOSED,after:$after){pageInfo{hasNextPage endCursor}nodes{${ISSUE_FIELDS}}}
+    issues(first:${DEEP_ISSUE_PAGE_SIZE},states:CLOSED,after:$after){
+      pageInfo{hasNextPage endCursor}
+      nodes{${ISSUE_FIELDS}}
+    }
   }
 }`;
 
@@ -83,71 +91,6 @@ function issueNumberFromUrl(url) {
   return Number(/\/(\d+)$/.exec(String(url ?? ""))?.[1]);
 }
 
-async function ghGraphql(query, variables, gh) {
-  const args = ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", `query=${query}`];
-  for (const [key, value] of Object.entries(variables ?? {}))
-    if (value !== null && value !== undefined) args.push("-F", `${key}=${value}`);
-  return JSON.parse(await gh(args));
-}
-
-function dependencyStatesFrom(repository, numbers) {
-  const states = new Map();
-  for (const [index, number] of numbers.entries()) {
-    const entry = repository[`n${index}`];
-    states.set(number, entry === null || entry === undefined ? null : String(entry.state ?? "").toUpperCase());
-  }
-  return states;
-}
-
-function partialGraphqlRepository(message) {
-  const text = String(message ?? "");
-  const start = text.indexOf('{"data"');
-  if (start === -1) return null;
-  const parsed = parseJson(text.slice(start));
-  const repository = parsed?.data?.repository;
-  return repository && typeof repository === "object" ? repository : null;
-}
-
-async function completeIssueComments(issue, gh) {
-  if (issue?.comments === undefined || issue?.comments === null || Array.isArray(issue.comments)) return issue;
-  let comments = issue.comments;
-  while (comments.pageInfo?.hasNextPage === true) {
-    const query = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
-      repository(owner:$owner,name:$name){issue(number:$number){
-        comments(first:100,after:$after){nodes{body}pageInfo{hasNextPage endCursor}}
-      }}
-    }`;
-    const next = (await ghGraphql(query, { number: issue.number, after: comments.pageInfo.endCursor }, gh))
-      ?.data?.repository?.issue?.comments;
-    comments = {
-      nodes: [...(comments.nodes ?? []), ...(next?.nodes ?? [])],
-      pageInfo: next?.pageInfo ?? { hasNextPage: false, endCursor: null },
-    };
-  }
-  return { ...issue, comments: comments.nodes ?? [] };
-}
-
-async function openIssuesNodes(state, gh) {
-  const states = state === "all" ? "" : `,states:${String(state).toUpperCase()}`;
-  const query = `query($owner:String!,$name:String!,$after:String){
-    repository(owner:$owner,name:$name){
-      issues(first:100${states},after:$after){
-        pageInfo{hasNextPage endCursor}
-        nodes{number title url body
-          comments(first:100){nodes{body}pageInfo{hasNextPage endCursor}}
-          labels(first:20){nodes{name}} parent{number}}
-      }
-    }
-  }`;
-  let cursor = null, nodes = [];
-  do {
-    const page = (await ghGraphql(query, { after: cursor }, gh))?.data?.repository?.issues;
-    nodes.push(...await Promise.all((page?.nodes ?? []).map((node) => completeIssueComments(node, gh))));
-    cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
-  } while (cursor !== null);
-  return nodes;
-}
-
 function commentShape(comment) {
   return {
     id: comment?.id ?? null,
@@ -155,19 +98,6 @@ function commentShape(comment) {
     createdAt: comment?.createdAt ?? null,
     url: comment?.url ?? null,
   };
-}
-
-function issueRow(row, withComments = false) {
-  const base = {
-    number: row?.number,
-    title: row?.title ?? null,
-    state: row?.state ?? null,
-    labels: labelNames(row?.labels),
-    url: row?.url ?? null,
-    parent: row?.parent?.number ?? row?.parent ?? null,
-  };
-  if (!withComments) return base;
-  return { ...base, body: row?.body ?? null, comments: (row?.comments ?? []).map(commentShape) };
 }
 
 function isRateLimitError(error) {
@@ -233,6 +163,7 @@ function emptySnapshot() {
     etag: null,
     cursor: null,
     reconciledAt: 0,
+    generatedAt: 0,
     issues: {},
     pulls: {},
     dirty: { issues: [], pulls: [] },
@@ -250,6 +181,7 @@ function normalizeSnapshot(value) {
     etag: value.etag ?? null,
     cursor: typeof value.cursor === "string" ? value.cursor : null,
     reconciledAt: Number(value.reconciledAt ?? 0),
+    generatedAt: Number(value.generatedAt ?? 0),
     issues: { ...value.issues },
     pulls: { ...value.pulls },
     dirty: {
@@ -280,6 +212,7 @@ function serializeSnapshot(snapshot) {
     etag: snapshot.etag,
     cursor: snapshot.cursor,
     reconciledAt: snapshot.reconciledAt,
+    generatedAt: snapshot.generatedAt,
     issues: snapshot.issues,
     pulls: snapshot.pulls,
     dirty: {
@@ -381,8 +314,8 @@ function normalizePullRecord(node, previous = undefined) {
     headSha: node.headRefOid ?? previous?.headSha ?? null,
     isDraft: node.isDraft === true,
     mergeable: String(node.mergeable ?? "UNKNOWN").toUpperCase(),
-    statusCheckRollup: Array.isArray(node.statusCheckRollup?.contexts)
-      ? node.statusCheckRollup.contexts
+    statusCheckRollup: Array.isArray(node.statusCheckRollup?.contexts?.nodes)
+      ? node.statusCheckRollup.contexts.nodes
       : (previous?.statusCheckRollup ?? []),
     pullEtag: previous?.pullEtag ?? null,
     checkEtag: previous?.checkEtag ?? null,
@@ -402,8 +335,15 @@ function subIssueRecord(node) {
   };
 }
 
-function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
-  const api = createGithubApi({ gh, fetch, stateDir, now });
+function createSnapshotReader({ gh, fetch, stateDir, now, learn, offline = false }) {
+  // 冷却中不允许任何可能触发网络的 gh 回退（gh repo view 会打 API），只信本地配置和快照。
+  const offlineGh = offline
+    ? async (args, options = {}) => {
+        if (args?.[0] === "repo" && args?.[1] === "view") throw new Error("offline tracker cannot resolve repo view");
+        return gh(args, options);
+      }
+    : gh;
+  const api = createGithubApi({ gh: offlineGh, fetch, stateDir, now });
   let snapshot = null;
   let snapshotFilePromise = null;
   let roundPromise = null;
@@ -411,14 +351,22 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
 
   const snapshotFile = () => {
     snapshotFilePromise ??= (async () => {
+      const directory = path.join(stateDir, "status-cache");
+      if (offline) {
+        // 冷却中优先用本地快照文件本身定位仓库，避免为了找文件再发可能联网的 gh 命令。
+        const names = await fs.readdir(directory).catch(() => []);
+        const snapshots = names.filter((name) => name.startsWith("github.com__") && name.endsWith(".json"));
+        if (snapshots.length === 1) return path.join(directory, snapshots[0]);
+      }
       const repo = await api.repo();
-      return path.join(stateDir, "status-cache", `${repo.host}__${repo.owner}__${repo.name}.json`);
+      return path.join(directory, `${repo.host}__${repo.owner}__${repo.name}.json`);
     })();
     return snapshotFilePromise;
   };
 
   async function save() {
     if (snapshot === null) return;
+    snapshot.generatedAt = now();
     await writeSnapshotFile(await snapshotFile(), snapshot);
   }
 
@@ -428,6 +376,10 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
   }
 
   function ensureRound() {
+    if (offline) {
+      roundPromise ??= ensureLoaded();
+      return roundPromise;
+    }
     roundPromise ??= runRound();
     return roundPromise;
   }
@@ -540,8 +492,10 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
       variables.push(`$pullNumber${index}:Int!`);
       aliases.push(`n${index}: pullRequest(number:$pullNumber${index}){${PULL_FIELDS}}`);
     });
+    const issueListing = `issues(first:${DEEP_ISSUE_PAGE_SIZE},states:OPEN,after:$issueAfter){`
+      + `pageInfo{hasNextPage endCursor}nodes{${ISSUE_FIELDS}}}`;
     return `query(${variables.join(",")}){rateLimit{cost remaining resetAt}repository(owner:$owner,name:$name){
-      issues(first:100,states:OPEN,after:$issueAfter){pageInfo{hasNextPage endCursor}nodes{${ISSUE_FIELDS}}}
+      ${issueListing}
       ${aliases.join(" ")}
     }}`;
   }
@@ -549,19 +503,29 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
   async function fetchRecords(repo, entries, { persist = true } = {}) {
     const list = [...entries.entries()];
     if (list.length === 0) return [];
+    const fetched = [];
+    for (let start = 0; start < list.length; start += RECORD_BATCH_SIZE) {
+      fetched.push(...await fetchRecordBatch(repo, list.slice(start, start + RECORD_BATCH_SIZE), { persist }));
+    }
+    return fetched;
+  }
+
+  async function fetchRecordBatch(repo, list, { persist = true } = {}) {
     const declarations = ["$owner:String!", "$name:String!"];
     const variables = { owner: repo.owner, name: repo.name };
     const aliases = [];
     list.forEach(([number, kind], index) => {
       declarations.push(`$number${index}:Int!`);
       variables[`number${index}`] = Number(number);
-      const selection = kind === "issue"
-        ? `issue(number:$number${index}){${ISSUE_FIELDS}}`
-        : kind === "pull"
-          ? `pullRequest(number:$number${index}){${PULL_FIELDS}}`
-          : `issueOrPullRequest(number:$number${index}){__typename ` +
-            `... on Issue{${ISSUE_FIELDS}} ... on PullRequest{${PULL_FIELDS}}}`;
-      aliases.push(`n${index}: ${selection}`);
+      if (kind === "issue") {
+        aliases.push(`n${index}: issue(number:$number${index}){${ISSUE_FIELDS}}`);
+      } else if (kind === "pull") {
+        aliases.push(`n${index}: pullRequest(number:$number${index}){${PULL_FIELDS}}`);
+      } else {
+        // issueOrPullRequest 对不存在的编号会报整条查询错误；分查两个 alias，缺失时都是 null。
+        aliases.push(`n${index}i: issue(number:$number${index}){${ISSUE_FIELDS}}`);
+        aliases.push(`n${index}p: pullRequest(number:$number${index}){${PULL_FIELDS}}`);
+      }
     });
     const query = `query(${declarations.join(",")}){rateLimit{cost remaining resetAt} ` +
       `repository(owner:$owner,name:$name){${aliases.join(" ")}}}`;
@@ -569,12 +533,14 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
     const repository = data?.repository ?? {};
     const fetched = [];
     for (const [index, [number, kind]] of list.entries()) {
-      const node = repository[`n${index}`];
+      const issueNode = kind === "unknown" ? repository[`n${index}i`] : undefined;
+      const pullNode = kind === "unknown" ? repository[`n${index}p`] : undefined;
+      const node = kind === "unknown" ? (issueNode ?? pullNode ?? null) : repository[`n${index}`];
       if (node === null || node === undefined) {
         if (persist && !snapshot.missing.includes(Number(number))) snapshot.missing.push(Number(number));
         continue;
       }
-      const isPull = kind === "pull" || (kind !== "issue" && node.__typename === "PullRequest");
+      const isPull = kind === "pull" || (kind === "unknown" && issueNode == null);
       const record = isPull
         ? normalizePullRecord(node, persist ? snapshot.pulls[number] : undefined)
         : await completeIssueRecord(node);
@@ -688,6 +654,9 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
   }
 
   async function runRound() {
+    // 变化检测前先看冷却标记：仓库解析本身不需要网络，但冷却中不应继续推进读取。
+    const marker = readCooldownMarker({ stateDir, now });
+    if (marker !== null) throw cooldownError(marker);
     const file = await snapshotFile();
     await withSnapshotLock(file, { now }, async () => {
       const stored = await loadSnapshot(file);
@@ -740,13 +709,14 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
       }
       snapshot.cursor = cursor ?? snapshot.cursor;
       if (probe.status === 200) snapshot.etag = probe.etag ?? snapshot.etag;
-      if (changed.size > 0 || probe.status === 200) await save();
+      // 304 也代表 GitHub 确认过这份数据仍然新鲜；落盘 generatedAt 供冷却展示数据年龄。
+      await save();
     });
   }
 
   function flushDirty() {
     const run = flushChain.then(async () => {
-      if (snapshot === null) return;
+      if (offline || snapshot === null) return;
       const entries = new Map();
       for (const number of snapshot.dirty.issues) entries.set(number, "issue");
       for (const number of snapshot.dirty.pulls) entries.set(number, "pull");
@@ -791,6 +761,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
     const record = snapshot.issues[id];
     if (record !== undefined) return record;
     if (snapshot.missing.includes(id)) return null;
+    if (offline) return null;
     const repo = await api.repo();
     const fetched = await fetchRecords(repo, new Map([[id, "issue"]]));
     await save();
@@ -801,6 +772,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
     const wanted = String(state ?? "open").toLowerCase();
     if (wanted !== "closed" && wanted !== "all") return;
     if (snapshot.coverage.closed) return;
+    if (offline) return;
     const repo = await api.repo();
     let after = null;
     do {
@@ -865,6 +837,10 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
     ensureRound,
     flushDirty,
     markDirty,
+    async snapshotGeneratedAt() {
+      await ensureLoaded();
+      return snapshot.generatedAt > 0 ? snapshot.generatedAt : snapshot.reconciledAt > 0 ? snapshot.reconciledAt : null;
+    },
     issueNumberForComment(id) {
       for (const record of Object.values(snapshot?.issues ?? {})) {
         if ((record.comments ?? []).some((comment) => String(comment.id) === String(id))) return record.number;
@@ -958,6 +934,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
             const record = snapshot.issues[number] ?? snapshot.pulls[number];
             if (record !== undefined) states.set(number, String(record.state).toUpperCase());
             else if (snapshot.missing.includes(Number(number))) states.set(number, null);
+            else if (offline) states.set(number, null);
             else uncached.push(Number(number));
           }
           if (uncached.length > 0) {
@@ -976,7 +953,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
         });
     },
     findPullRequest(branch, { fresh = false } = {}) {
-      if (fresh) {
+      if (fresh && !offline) {
         return api.repo().then((repo) => livePullRequest(repo, branch, { persist: false }));
       }
       return ensureRound()
@@ -984,6 +961,7 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
         .then(async () => {
           const cached = Object.values(snapshot.pulls).find((record) => record.headBranch === branch);
           if (cached !== undefined) return pullShape(cached);
+          if (offline) return null;
           const repo = await api.repo();
           return livePullRequest(repo, branch, { persist: true });
         });
@@ -991,7 +969,13 @@ function createSnapshotReader({ gh, fetch, stateDir, now, learn }) {
   };
 }
 
-export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now = Date.now } = {}) {
+export function githubTracker({
+  gh,
+  fetch = null,
+  stateDir = flowStateDir(),
+  now = Date.now,
+  offline = false,
+} = {}) {
   if (typeof gh !== "function") throw new TypeError("githubTracker expects a gh function");
   // ref(N) 是同步接口：GitHub 的 issue URL 由已读到的 URL 推导，不额外发 gh 请求。
   const issueUrls = new Map();
@@ -1004,125 +988,19 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
   };
 
   const guardedGh = createGuardedGh({ gh, stateDir, now });
-  const injectedFetch = fetch ?? (typeof gh?.fetch === "function" ? gh.fetch : null);
-  const reader = injectedFetch === null
-    ? null
-    : createSnapshotReader({ gh, fetch: injectedFetch, stateDir, now, learn });
+  const resolvedFetch = fetch
+    ?? (typeof gh?.fetch === "function" ? gh.fetch : null)
+    ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
+  if (typeof resolvedFetch !== "function") throw new TypeError("githubTracker needs a fetch implementation");
+  const reader = createSnapshotReader({ gh, fetch: resolvedFetch, stateDir, now, learn, offline });
 
-  const markDirtySafe = (kind, number) =>
-    reader === null ? Promise.resolve() : reader.markDirty(kind, number).catch(() => {});
+  const markDirtySafe = (kind, number) => reader.markDirty(kind, number).catch(() => {});
 
   let commentWriteChain = Promise.resolve();
   const serializeCommentWrite = (fn) => {
     const run = commentWriteChain.then(fn, fn);
     commentWriteChain = run.then(() => {}, () => {});
     return run;
-  };
-
-  const ghGetIssue = async (number) => {
-    const issue = JSON.parse(
-      await guardedGh(["issue", "view", String(number), "--json", "labels,state,body,title,url,comments"]),
-    );
-    learn(issue?.url);
-    return {
-      number: issue?.number ?? Number(number),
-      title: issue?.title ?? null,
-      body: issue?.body ?? null,
-      state: issue?.state ?? null,
-      labels: labelNames(issue?.labels),
-      url: issue?.url ?? null,
-      // gh issue view 的字段列表按原命令保持不变，因此这里不额外查 parent。
-      parent: null,
-      comments: (issue?.comments ?? []).map(commentShape),
-    };
-  };
-
-  const ghListIssues = async ({ state = "open", label = null, withComments = false } = {}) => {
-    let rows;
-    if (withComments) {
-      rows = (await openIssuesNodes(state, guardedGh)).map((row) => issueRow(row, true));
-    } else {
-      const args = ["issue", "list", "--state", String(state)];
-      if (label !== null && label !== undefined) args.push("--label", label);
-      args.push("--json", "number,title,labels,url,state,parent");
-      rows = (JSON.parse(await guardedGh(args)) ?? []).map((row) => issueRow(row));
-    }
-    return label === null || withComments === false
-      ? rows
-      : rows.filter((row) => row.labels.includes(label));
-  };
-
-  const ghListTickets = async (flowId, { body = false } = {}) => {
-    const query =
-      "query($owner:String!,$name:String!,$number:Int!){" +
-      "repository(owner:$owner,name:$name){issue(number:$number){" +
-      `subIssues(first:100){nodes{number state url title ${body ? "body " : ""}` +
-      "labels(first:20){nodes{name}} blockedBy(first:50){nodes{number}}}}}}}";
-    const nodes = (await ghGraphql(query, { number: flowId }, guardedGh))
-      ?.data?.repository?.issue?.subIssues?.nodes ?? [];
-    return nodes.map((node) => {
-      learn(node?.url);
-      return {
-        number: node?.number,
-        title: node?.title ?? null,
-        state: node?.state ?? null,
-        url: node?.url ?? null,
-        ...(body ? { body: node?.body ?? null } : {}),
-        labels: labelNames(node?.labels),
-        blockedBy: (node?.blockedBy?.nodes ?? []).map((entry) => entry.number),
-      };
-    });
-  };
-
-  const ghTicketSummary = async (flowId) => {
-    const value = parseJson(
-      await guardedGh(["api", `repos/{owner}/{repo}/issues/${flowId}`, "--jq", ".sub_issues_summary"]),
-    );
-    return { completed: Number(value?.completed ?? 0), total: Number(value?.total ?? 0) };
-  };
-
-  const ghIssueStates = async (numbers) => {
-    if ((numbers ?? []).length === 0) return new Map();
-    const variables = numbers.map((_, index) => `$number${index}:Int!`).join(",");
-    const aliases = numbers
-      .map(
-        (_, index) =>
-          `n${index}: issueOrPullRequest(number:$number${index}) { ... on Issue { number state } ` +
-          `... on PullRequest { number state } }`,
-      )
-      .join(" ");
-    const query =
-      `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${aliases}}}`;
-    const values = Object.fromEntries(numbers.map((number, index) => [`number${index}`, number]));
-    try {
-      const repository = (await ghGraphql(query, values, guardedGh))?.data?.repository ?? {};
-      return dependencyStatesFrom(repository, numbers);
-    } catch (error) {
-      const repository = partialGraphqlRepository(error.message);
-      if (repository === null) throw error;
-      return dependencyStatesFrom(repository, numbers);
-    }
-  };
-
-  const ghFindPullRequest = async (branch) => {
-    const prs = JSON.parse(
-      await guardedGh([
-        "pr",
-        "list",
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--json",
-        "number,url,state",
-        "--limit",
-        "1",
-      ]),
-    );
-    const listed = prs[0] ?? null;
-    return listed !== null && String(listed.state).toUpperCase() === "OPEN"
-      ? JSON.parse(await guardedGh(["pr", "view", String(listed.number), "--json", PR_FIELDS]))
-      : listed;
   };
 
   return {
@@ -1134,6 +1012,10 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
       if (issueUrls.has(id)) return issueUrls.get(id);
       if (repoUrl !== null) return `${repoUrl}/issues/${id}`;
       throw new Error(`github tracker has no URL for issue #${number}; read the issue first`);
+    },
+
+    snapshotGeneratedAt() {
+      return reader.snapshotGeneratedAt();
     },
 
     async check() {
@@ -1160,27 +1042,22 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
     },
 
     async getIssue(number) {
-      if (reader === null) return ghGetIssue(number);
       return reader.getIssue(number);
     },
 
     async listIssues(options = {}) {
-      if (reader === null) return ghListIssues(options);
       return reader.listIssues(options);
     },
 
     async listTickets(flowId, options = {}) {
-      if (reader === null) return ghListTickets(flowId, options);
       return reader.listTickets(flowId, options);
     },
 
     async ticketSummary(flowId) {
-      if (reader === null) return ghTicketSummary(flowId);
       return reader.ticketSummary(flowId);
     },
 
     async issueStates(numbers) {
-      if (reader === null) return ghIssueStates(numbers);
       return reader.issueStates(numbers);
     },
 
@@ -1217,10 +1094,6 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
     // gh issue comment 成功时不输出任何内容；注入 fetch 时写后标脏并重读该 issue，
     // 返回真实的 id/url/createdAt（契约用例需要），失败时退回 null 形状。
     async addComment(number, body) {
-      if (reader === null) {
-        await guardedGh(["issue", "comment", String(number), "--body", body]);
-        return { id: null, url: null, createdAt: null };
-      }
       return serializeCommentWrite(async () => {
         await guardedGh(["issue", "comment", String(number), "--body", body]);
         await reader.markDirty("issues", number).catch(() => {});
@@ -1238,10 +1111,8 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
 
     async editComment(id, body) {
       await guardedGh(["api", "-X", "PATCH", `repos/{owner}/{repo}/issues/comments/${id}`, "-f", `body=${body}`]);
-      if (reader !== null) {
-        const number = reader.issueNumberForComment(id);
-        if (number !== null) await markDirtySafe("issues", number);
-      }
+      const number = reader.issueNumberForComment(id);
+      if (number !== null) await markDirtySafe("issues", number);
     },
 
     async closeIssue(number, { reason = "completed", comment = null } = {}) {
@@ -1253,7 +1124,6 @@ export function githubTracker({ gh, fetch = null, stateDir = flowStateDir(), now
     },
 
     async findPullRequest(branch, { fresh = false } = {}) {
-      if (reader === null) return ghFindPullRequest(branch);
       return reader.findPullRequest(branch, { fresh });
     },
 

@@ -114,3 +114,69 @@ test("collectSnapshot：修复 Flow 也取子 issue，识别取舍人工票", as
     await fs.rm(routesFile, { force: true });
   }
 });
+
+test("collectSnapshot：仓库没变化时第二轮不发 GraphQL", async () => {
+  const routesFile = path.join(os.tmpdir(), `flow-snapshot-stable-${process.pid}-${Date.now()}`);
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
+  const previousRoutes = process.env.FLOW_ROUTES_FILE;
+  process.env.FLOW_ROUTES_FILE = routesFile;
+  const { github } = makeGithub([flowIssue()]);
+  const orca = async (_command, args) => {
+    if (args[0] === "run-current") return { runId: null };
+    throw new Error(`unexpected orca call: ${args.join(" ")}`);
+  };
+  const git = async (args) => {
+    if (args[0] === "worktree" && args[1] === "list") return "";
+    if (args[0] === "log") return "";
+    throw new Error(`unexpected git call: ${args.join(" ")}`);
+  };
+  const options = { gh: github.gh, orca, git };
+  try {
+    const first = await collectSnapshot(7, options);
+    github.requests.length = 0;
+    const second = await collectSnapshot(7, options);
+
+    assert.deepEqual(second.tickets, first.tickets);
+    assert.deepEqual(second.pr, first.pr);
+    assert.equal(github.requests.filter((request) => request.kind === "graphql").length, 0);
+    assert.ok(github.requests.some((request) => request.status === 304));
+  } finally {
+    if (previousRoutes === undefined) delete process.env.FLOW_ROUTES_FILE;
+    else process.env.FLOW_ROUTES_FILE = previousRoutes;
+    await fs.rm(routesFile, { force: true });
+  }
+});
+
+test("collectSnapshot：变化检测失败时报错，不拿快照推进", async () => {
+  const routesFile = path.join(os.tmpdir(), `flow-snapshot-network-${process.pid}-${Date.now()}`);
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
+  const previousRoutes = process.env.FLOW_ROUTES_FILE;
+  process.env.FLOW_ROUTES_FILE = routesFile;
+  const { github } = makeGithub([flowIssue()]);
+  const orca = async (_command, args) => {
+    if (args[0] === "run-current") return { runId: null };
+    throw new Error(`unexpected orca call: ${args.join(" ")}`);
+  };
+  const git = async (args) => {
+    if (args[0] === "worktree" && args[1] === "list") return "";
+    if (args[0] === "log") return "";
+    throw new Error(`unexpected git call: ${args.join(" ")}`);
+  };
+  try {
+    await collectSnapshot(7, { gh: github.gh, orca, git });
+    const failingGh = Object.assign(
+      (args, options) => github.gh(args, options),
+      { fetch: async () => { throw new Error("socket hang up"); } },
+    );
+
+    await assert.rejects(collectSnapshot(7, { gh: failingGh, orca, git }), (error) => {
+      assert.equal(error.code, "github_network");
+      assert.match(error.message, /GitHub 请求失败/);
+      return true;
+    });
+  } finally {
+    if (previousRoutes === undefined) delete process.env.FLOW_ROUTES_FILE;
+    else process.env.FLOW_ROUTES_FILE = previousRoutes;
+    await fs.rm(routesFile, { force: true });
+  }
+});

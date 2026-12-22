@@ -262,7 +262,7 @@ test("githubTracker.setLabels：沿用 gh issue edit 的参数形状", async () 
   await tracker.setLabels(7, { add: "flow:stopped", remove: ["flow:active"] });
   await tracker.setLabels(7, { add: ["flow:done", "flow:merged"], remove: [] });
   await tracker.setLabels(7, { add: [], remove: ["flow:active"] });
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter((args) => !["auth", "repo"].includes(args[0])), [
     ["issue", "edit", "7", "--add-label", "flow:stopped", "--remove-label", "flow:active"],
     ["issue", "edit", "7", "--add-label", "flow:done,flow:merged"],
     ["issue", "edit", "7", "--remove-label", "flow:active"],
@@ -282,7 +282,7 @@ test("githubTracker 评论：addComment 沿用 gh issue comment，editComment �
     createdAt: null,
   });
   await tracker.editComment(101, "progress");
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter((args) => !["auth", "repo"].includes(args[0])), [
     ["issue", "comment", "7", "--body", "<!-- flow:base-branch=main -->"],
     ["api", "-X", "PATCH", "repos/{owner}/{repo}/issues/comments/101", "-f", "body=progress"],
   ]);
@@ -298,7 +298,7 @@ test("githubTracker.closeIssue：默认不带参数，评论和 not planned 照�
   await tracker.closeIssue(7);
   await tracker.closeIssue(8, { comment: "已由 flow-7 的提交 abcdef 完成" });
   await tracker.closeIssue(9, { reason: "not planned" });
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter((args) => !["auth", "repo"].includes(args[0])), [
     ["issue", "close", "7"],
     ["issue", "close", "8", "--comment", "已由 flow-7 的提交 abcdef 完成"],
     ["issue", "close", "9", "--reason", "not planned"],
@@ -316,7 +316,7 @@ test("githubTracker.createIssue：沿用 gh issue create 并解析编号", async
     await tracker.createIssue({ title: "标题", body: "正文", labels: ["flow:fix", "flow:active"] }),
     { number: 12, url: "https://github.com/o/r/issues/12" },
   );
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter((args) => !["auth", "repo"].includes(args[0])), [
     ["issue", "create", "--title", "标题", "--body", "正文", "--label", "flow:fix,flow:active"],
   ]);
   assert.equal(tracker.ref(12), "https://github.com/o/r/issues/12");
@@ -334,7 +334,10 @@ test("githubTracker.editIssueBody：用 --body-file - 传正文", async () => {
   };
   const tracker = createTracker("github", { gh });
   await tracker.editIssueBody(7, "新正文");
-  assert.deepEqual(calls, [{ args: ["issue", "edit", "7", "--body-file", "-"], options: { input: "新正文" } }]);
+  assert.deepEqual(
+    calls.filter(({ args }) => !["auth", "repo"].includes(args[0])),
+    [{ args: ["issue", "edit", "7", "--body-file", "-"], options: { input: "新正文" } }],
+  );
 });
 
 test("githubTracker.listIssues：走 API 读取、按 label 过滤并归一化行", async () => {
@@ -384,7 +387,7 @@ test("githubTracker.listIssues：withComments 走 GraphQL 并归一化评论", a
     },
   ]);
   const query = String(github.requests.find((request) => request.kind === "graphql")?.query ?? "");
-  assert.match(query, /issues\(first:100,states:OPEN,after:\$issueAfter\)/);
+  assert.match(query, /issues\(first:10,states:OPEN,after:\$issueAfter\)/);
   assert.match(query, /body/);
   assert.match(query, /comments\(first:100\)\{nodes\{id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
 });
@@ -446,8 +449,10 @@ test("githubTracker.issueStates：批量查询编号状态，缺失编号仍可�
     [60, "CLOSED"],
     [61, null],
   ]));
-  assert.equal(github.requests.some((request) =>
-    request.kind === "graphql" && String(request.query ?? "").includes("issueOrPullRequest(number:")), true);
+  const statesQuery = String(github.requests
+    .find((request) => request.kind === "graphql" && String(request.query ?? "").includes("n0i: issue(number:"))?.query ?? "");
+  assert.match(statesQuery, /n0i: issue\(number:\$number0\)\{/);
+  assert.match(statesQuery, /n0p: pullRequest\(number:\$number0\)\{/);
 
   const partial = await makeGithub({
     issues: [{ number: 59, state: "CLOSED", labels: [] }],
@@ -510,7 +515,7 @@ test("githubTracker 的 PR 写操作沿用 gh 命令", async () => {
     { number: 9, url: "https://github.com/o/r/pull/9" },
   );
   await tracker.mergePullRequest(9);
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter((args) => !["auth", "repo"].includes(args[0])), [
     ["pr", "create", "--base", "main", "--head", "flow-7", "--title", "T", "--body", "B"],
     ["pr", "merge", "9", "--squash"],
   ]);

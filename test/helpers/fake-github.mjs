@@ -98,7 +98,7 @@ function pullNode(pull) {
     mergeable: pull.mergeable ?? "UNKNOWN",
     statusCheckRollup: {
       state: (pull.checks ?? []).length === 0 ? "SUCCESS" : "PENDING",
-      contexts: pull.checks ?? [],
+      contexts: { nodes: pull.checks ?? [] },
     },
   };
 }
@@ -168,17 +168,18 @@ function pullListing(state, url) {
 
 function graphqlResponse(state, query, variables) {
   const repository = {};
-  const listing = /issues\(first:100(?:,states:(OPEN|CLOSED))?(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
+  const listing = /issues\(first:(\d+)(?:,states:(OPEN|CLOSED))?(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
   if (listing !== null) {
-    const wanted = listing[1];
-    const offset = listing[2] !== undefined ? Number(variables[listing[2]] ?? 0) || 0 : 0;
+    const pageSize = Number(listing[1]) || 100;
+    const wanted = listing[2];
+    const offset = listing[3] !== undefined ? Number(variables[listing[3]] ?? 0) || 0 : 0;
     const filtered = state.issues.filter((issue) => wanted === undefined || issue.state === wanted);
     repository.issues = {
       pageInfo: {
-        hasNextPage: offset + 100 < filtered.length,
-        endCursor: String(Math.min(offset + 100, filtered.length)),
+        hasNextPage: offset + pageSize < filtered.length,
+        endCursor: String(Math.min(offset + pageSize, filtered.length)),
       },
-      nodes: filtered.slice(offset, offset + 100).map((issue) => issueNode(state, issue)),
+      nodes: filtered.slice(offset, offset + pageSize).map((issue) => issueNode(state, issue)),
     };
   }
   const pullListingMatch = /pullRequests\(first:100,states:OPEN(?:,after:\$(\w+))?\)/.exec(String(query ?? ""));
@@ -382,7 +383,7 @@ export function fakeGithub({
       if (state.defaultRepo !== null) return state.defaultRepo;
       throw new Error("no default repository has been set");
     }
-    if (args[0] === "repo" && args[1] === "view" && args[2] === "--json") {
+    if (args[0] === "repo" && args[1] === "view" && args[2] === "--json" && args[3] === "nameWithOwner,url") {
       return JSON.stringify({
         nameWithOwner: `${state.owner}/${state.name}`,
         url: state.origin,

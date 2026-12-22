@@ -187,6 +187,35 @@ test("github-api.graphql：要求 rateLimit 并把 cost 写进花费日志", asy
   assert.equal(github.requests.length, 1);
 });
 
+test("github-api.graphql：NOT_FOUND 返回部分数据，其他错误带详情报错", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-not-found-"));
+  const bodies = [
+    {
+      data: { repository: { n0: null } },
+      errors: [{ type: "NOT_FOUND", message: "Could not resolve to an Issue with the number of 999999." }],
+    },
+    {
+      data: null,
+      errors: [{ type: "MAX_NODE_LIMIT_EXCEEDED", message: "This query requests too many nodes." }],
+    },
+  ];
+  const fetch = async () => ({
+    status: 200,
+    headers: new Headers({ "x-ratelimit-remaining": "5000", "x-ratelimit-reset": "1900000000" }),
+    text: async () => JSON.stringify(bodies.shift()),
+  });
+  const gh = async (args) => (args[0] === "auth" && args[1] === "token" ? "TOKEN" : "o/r");
+  const api = createGithubApi({ gh, fetch, stateDir, now: () => 1_000 });
+  const query = "query { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { name } }";
+
+  assert.deepEqual(await api.graphql(query), { repository: { n0: null } });
+  await assert.rejects(() => api.graphql(query), (error) => {
+    assert.equal(error.code, "github_http");
+    assert.match(error.message, /HTTP 200 graphql：.*too many nodes/);
+    return true;
+  });
+});
+
 test("github-api：花费日志超过 5000 行时截掉最旧的", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-api-usage-trim-"));
   const github = fakeGithub();

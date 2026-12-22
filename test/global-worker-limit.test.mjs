@@ -16,6 +16,7 @@ import {
   clearQueued,
   collectSnapshot,
   decideNext,
+  execDispatch,
   execResolveGate,
   flowStateDir,
   globalWorkerUsage,
@@ -496,13 +497,41 @@ test("GitHub tracker snapshots use the same local worker limit decision", async 
 
 test("GitHub tracker exec dispatch rechecks the worker limit and queues", async () => {
   const { root, worktree, state, orcaLog, env } = await githubQueuedFlowRepository();
-  const previousState = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = state;
+  const previous = {
+    cwd: process.cwd(),
+    state: process.env.XDG_STATE_HOME,
+    routes: process.env.FLOW_ROUTES_FILE,
+    path: process.env.PATH,
+    orcaLog: process.env.ORCA_LOG,
+    specLog: process.env.SPEC_LOG,
+    workerCount: process.env.WORKER_COUNT,
+  };
+  process.chdir(root);
+  Object.assign(process.env, {
+    XDG_STATE_HOME: state,
+    FLOW_ROUTES_FILE: env.FLOW_ROUTES_FILE,
+    PATH: env.PATH,
+    ORCA_LOG: env.ORCA_LOG,
+    SPEC_LOG: env.SPEC_LOG,
+    WORKER_COUNT: "1",
+  });
+  const github = fakeGithub({
+    owner: "example",
+    name: `repo${++fakeRepoSequence}`,
+    issues: [{
+      number: 1,
+      title: "全局排队",
+      state: "OPEN",
+      labels: ["flow:feature", "flow:active", "stage:implement"],
+      body: "<!-- flow:base-branch=main -->",
+      url: "https://example.invalid/repo/issues/1",
+    }],
+  });
+  const tracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
   try {
-    const run = await runDispatch(root, env);
+    const result = await execDispatch(1, dispatchAction(), { tracker });
 
-    assert.equal(run.status, 0, run.stderr);
-    assert.deepEqual(JSON.parse(run.stdout), {
+    assert.deepEqual(result, {
       queued: true,
       reason: "global_worker_limit",
       running: 1,
@@ -517,8 +546,18 @@ test("GitHub tracker exec dispatch rechecks the worker limit and queues", async 
     );
     assert.equal(readQueued(worktree)?.flowId, 1);
   } finally {
-    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
-    else process.env.XDG_STATE_HOME = previousState;
+    process.chdir(previous.cwd);
+    for (const [key, value] of Object.entries({
+      XDG_STATE_HOME: previous.state,
+      FLOW_ROUTES_FILE: previous.routes,
+      PATH: previous.path,
+      ORCA_LOG: previous.orcaLog,
+      SPEC_LOG: previous.specLog,
+      WORKER_COUNT: previous.workerCount,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await fs.rm(root, { recursive: true, force: true });
   }
 });
@@ -719,12 +758,26 @@ test("a retry Gate resolves first, records the intent, and queues without losing
     }],
     pendingGate: { id: "gate_9" },
   });
+  const github = fakeGithub({
+    owner: "example",
+    name: `repo${++fakeRepoSequence}`,
+    issues: [{
+      number: 1,
+      title: "全局排队",
+      state: "OPEN",
+      labels: ["flow:feature", "flow:active", "stage:implement"],
+      body: "<!-- flow:base-branch=main -->",
+      url: "https://example.invalid/repo/issues/1",
+    }],
+  });
+  const baseTracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
   const options = {
     collect: async () => gateSnapshot,
     tracker: {
+      ...baseTracker,
       addComment: async (flowId, body) => {
         trackerComments.push({ flowId, body });
-        return {};
+        return baseTracker.addComment(flowId, body);
       },
     },
     orca: async (command, args) => {
@@ -844,12 +897,26 @@ test("未设 Worker 上限时选 retry 不新增重试意图评论，行为与�
     }],
     pendingGate: { id: "gate_9" },
   });
+  const github = fakeGithub({
+    owner: "example",
+    name: `repo${++fakeRepoSequence}`,
+    issues: [{
+      number: 1,
+      title: "全局排队",
+      state: "OPEN",
+      labels: ["flow:feature", "flow:active", "stage:implement"],
+      body: "<!-- flow:base-branch=main -->",
+      url: "https://example.invalid/repo/issues/1",
+    }],
+  });
+  const baseTracker = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir: flowStateDir() });
   const options = {
     collect: async () => gateSnapshot,
     tracker: {
+      ...baseTracker,
       addComment: async (flowId, body) => {
         trackerComments.push({ flowId, body });
-        return {};
+        return baseTracker.addComment(flowId, body);
       },
     },
     orca: async (command, args) => {

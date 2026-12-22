@@ -170,7 +170,7 @@ test("GitHub adopt labels one issue with comma-separated labels", async () => {
   assert.equal(lines.includes("Issue: https://example.test/issues/12"), true);
 });
 
-test("GitHub 写成功后缓存作废失败不把写当失败", async () => {
+test("GitHub 写成功后快照标脏失败不把写当失败", async () => {
   const launches = [];
   const existingIssue = {
     ...issue(["bug"]),

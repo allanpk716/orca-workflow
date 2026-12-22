@@ -349,7 +349,7 @@ test("statusModel exposes running Flow metadata and stage start time", async () 
   });
   const model = await statusModel(io);
   const { cache, ...modelWithoutCache } = model;
-  assert.equal(typeof cache.generatedAt, "number");
+  assert.deepEqual(cache, null);
   assert.deepEqual(modelWithoutCache, {
     actions: [],
     running: [{
@@ -448,7 +448,6 @@ test("collectStatus orders actions, applies merge-first, and uses the shared ren
   io.github.state.restError = (requestPath) =>
     String(requestPath).includes("flow-9") ? new Error("boom") : null;
   const expected = [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "#9 Flow 9 查询失败：GitHub 请求失败：boom",
     "1. #5 stage:pr 票 - · PR 是 draft → 先标记 ready：https://example.test/pull/15",
@@ -499,7 +498,6 @@ test("statusModel keeps Watch numbers stable when /flow cleanup succeeds", async
     [3, 20, "/flow #20"],
   ]);
   assert.deepEqual(renderStatusText(afterCleanup), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "2. #8 stage:pr 票 4/14 · PR CI 进行中 → https://ci.test/10",
     "未接手 issue：",
@@ -533,7 +531,7 @@ test("statusModel moves issues with unresolved dependencies into waiting", async
   });
   const model = await statusModel(io);
   const listingQuery = io.github.requests
-    .find((request) => request.kind === "graphql" && /issues\(first:100,states:OPEN/.test(String(request.query ?? "")))?.query;
+    .find((request) => request.kind === "graphql" && /issues\(first:10,states:OPEN/.test(String(request.query ?? "")))?.query;
   assert.match(String(listingQuery), /body/);
   assert.match(String(listingQuery), /comments\(first:100\)\{nodes\{id body createdAt url\}pageInfo\{hasNextPage endCursor\}\}/);
   assert.deepEqual(model.unclaimed.items.map((item) => item.number), [22, 23]);
@@ -549,7 +547,6 @@ test("statusModel moves issues with unresolved dependencies into waiting", async
     waitingOn: [63],
   }]);
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "未接手 issue：",
     "1. #22 Issue 22 → /flow #22",
     "2. #23 Issue 23 → /flow #23",
@@ -564,13 +561,12 @@ test("dependency query failures affect only the waiting group", async () => {
     issues: [issue(21, { body: "依赖: #59" }), issue(23)],
   });
   io.github.state.graphqlError = (query) =>
-    String(query ?? "").includes("issueOrPullRequest") ? new Error("dependency timeout") : null;
+    String(query ?? "").includes("n0i: issue(number:") ? new Error("dependency timeout") : null;
   const model = await statusModel(io);
   assert.deepEqual(model.unclaimed.items.map((item) => item.number), [23]);
   assert.deepEqual(model.waiting.items, [{ number: 21, title: "Issue 21", triage: false, waitingOn: [59] }]);
   assert.equal(model.waiting.error, "GitHub 请求失败：dependency timeout");
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "未接手 issue：",
     "1. #23 Issue 23 → /flow #23",
     "等待中：",
@@ -589,7 +585,7 @@ test("dependency batch queries treat missing numbers as unresolved without per-i
   });
   const model = await statusModel(io);
   const dependencyQueries = io.github.requests
-    .filter((request) => request.kind === "graphql" && String(request.query ?? "").includes("issueOrPullRequest"));
+    .filter((request) => request.kind === "graphql" && String(request.query ?? "").includes("n0i: issue(number:"));
   assert.equal(dependencyQueries.length, 1);
   assert.equal(Object.keys(dependencyQueries[0]?.variables ?? {}).filter((key) => key.startsWith("number")).length, 2);
   assert.deepEqual(model.unclaimed.items.map((item) => item.number), [21]);
@@ -618,7 +614,6 @@ test("collectStatus renders no-op, running Flows, numbering, and unclaimed issue
     issues: [activeFlow, secondFlow, ...flowTickets(7, 14, 4), ...flowTickets(8, 14, 4, 1100)],
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "无需操作",
     "运行中：#7 stage:implement 票 4/14、#8 stage:review 票 4/14",
   ]);
@@ -627,7 +622,6 @@ test("collectStatus renders no-op, running Flows, numbering, and unclaimed issue
   rows[3].labels = ["needs-triage"];
   const empty = makeStatusIo({ issues: rows });
   assert.deepEqual(await collectStatus(empty), [
-    "GitHub 数据 0 秒前",
     "未接手 issue：",
     "1. #101 Issue 101 → /flow #101",
     "2. #102 Issue 102 → /flow #102",
@@ -655,7 +649,6 @@ test("collectStatus keeps other Flows visible when one Flow query fails", async 
   const model = await statusModel(io);
   assert.deepEqual(model.running.map((flow) => flow.flowId), [8]);
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "#7 Fix greeting output 查询失败：GitHub 请求失败：boom",
     "运行中：#8 stage:review 票 1/2",
@@ -679,7 +672,6 @@ test("collectStatus does not invent a state for a failed dependency query", asyn
   io.github.state.restError = (requestPath) =>
     String(requestPath).includes("flow-8") ? new Error("boom") : null;
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "#8 Second Flow 查询失败：GitHub 请求失败：boom",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
@@ -704,7 +696,6 @@ test("collectStatus keeps dependency order hints short", async () => {
     gates: { run_8: [{ id: "gate_8", question: "rebase 解冲突 第 2 次失败：rebase Worker 已结束，但 PR 仍与 base 冲突\n系统建议：再试一次" }] },
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
       "→ 等 #8 完成（当前 待决 Gate） → https://example.test/issues/12",
@@ -733,7 +724,6 @@ test("collectStatus keeps a conflicting dependency hint free of commands and lin
     }],
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
       "→ 等 #8 完成（当前 PR 与 main 冲突） → https://example.test/issues/12",
@@ -768,7 +758,6 @@ test("collectStatus says an interrupted dependency must be resumed", async () =>
     return originalOrca(command, args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
       "→ 等 #8 完成（当前 已中断） → https://example.test/issues/12",
@@ -795,7 +784,6 @@ test("collectStatus finds pending Gates outside the current Run", async () => {
     gates: { run_7: [{ id: "gate_1", question: "合并前确认" }] },
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 4/14 · 待决 Gate：合并前确认 → 到 Coordinator 标签页回答（/flow switch term_coord）",
   ]);
@@ -827,7 +815,7 @@ test("collectStatus ignores pending Gates from Runs without a live Coordinator",
     return original(command, args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前","无需操作", "运行中：#7 stage:implement 票 4/14"]);
+    "无需操作", "运行中：#7 stage:implement 票 4/14"]);
   assert.deepEqual(io.calls.filter((call) => call.tool === "orca" && call.args[0] === "gate-list").map((call) => call.args[2]), ["run_new"]);
 });
 
@@ -844,7 +832,6 @@ test("collectStatus keeps human-ticket links only", async () => {
     ],
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 4/14 · 等人工票 #12，做完关票即可 → https://example.test/issues/12",
   ]);
@@ -879,7 +866,6 @@ test("collectStatus shows progress, reasons, order, and ready completion", async
   const model = await statusModel(io);
   assert.equal(model.actions.find((action) => action.flowId === 7).hint, "先 /flow merge 8");
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8（Second Flow）合并到 main 后关闭本票 " +
       "→ 先 /flow merge 8 → https://example.test/issues/12",
@@ -903,7 +889,6 @@ test("collectStatus does not tell the user to merge an unfinished dependency", a
     ],
   });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:implement 票 1/3 · 等人工票 #12：#8 合并到 main 后关闭本票 " +
       "→ 等 #8 完成（当前 stage:implement） → https://example.test/issues/12",
@@ -925,7 +910,6 @@ test("collectStatus switches to a live Design session", async () => {
     return original(command, args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "需要你处理：",
     "1. #7 stage:design 票 4/14 · 讨论中 → 到 Design session 标签页参与（/flow switch term_design）",
   ]);
@@ -935,7 +919,7 @@ test("collectStatus treats a design gap with a live Coordinator as running", asy
   const activeFlow = issue(7, { title: "Add feature", labels: ["flow:feature", "flow:active", "stage:design"] });
   const io = makeStatusIo({ issues: [activeFlow, ...flowTickets(7, 14, 4)] });
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前","无需操作", "运行中：#7 stage:design 票 4/14"]);
+    "无需操作", "运行中：#7 stage:design 票 4/14"]);
 });
 
 test("collectStatus still cleans up a merged Flow and reports the result", async () => {
@@ -950,7 +934,6 @@ test("collectStatus still cleans up a merged Flow and reports the result", async
     return originalGit(args);
   };
   assert.deepEqual(await collectStatus(io), [
-    "GitHub 数据 0 秒前",
     "无需操作",
     "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
   ]);

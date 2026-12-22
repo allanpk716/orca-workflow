@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { mergeFlow } from "../skills/flow/flowctl.mjs";
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import { fakeGithub } from "./helpers/fake-github.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
@@ -132,6 +133,22 @@ test("merge rejects each failed preflight and never merges", async () => {
     assert.equal(io.calls.some((call) => call.tool === "gh" && call.args[1] === "merge"), false, name);
     assert.equal(io.calls.some((call) => ["rm", "branch", "push"].includes(call.command)), false, name);
   }
+});
+
+test("merge always reads the PR live for the pre-merge check", async () => {
+  const io = makeIo();
+  const tracker = githubTracker({ gh: io.gh });
+  await tracker.findPullRequest("flow-7");
+  io.github.requests.length = 0;
+
+  io.github.state.pulls[0].state = "CLOSED";
+  io.github.state.touch(9);
+
+  await assert.rejects(() => mergeFlow(7, io), /已关闭未合并.*\/flow resume 7/);
+  assert.equal(io.github.requests.some((request) =>
+    request.kind === "rest" && String(request.path).includes("/pulls?head=")
+    && String(request.path).includes("state=all")), true);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "pr" && call.args[1] === "merge"), false);
 });
 
 test("merge accepts all-green CI checks", async () => {

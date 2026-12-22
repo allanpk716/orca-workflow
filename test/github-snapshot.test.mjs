@@ -239,7 +239,7 @@ test("github snapshot: 缓存损坏、版本不符、超过 6 小时未对账时
     assert.equal(issue.title, "Flow 1");
     const requests = graphqlRequests(github);
     assert.ok(requests.length > 0, `${label}: expected a rebuild`);
-    assert.match(requests[0].query, /issues\(first:100,states:OPEN,after:\$issueAfter\)/);
+    assert.match(requests[0].query, /issues\(first:10,states:OPEN,after:\$issueAfter\)/);
   }
 });
 
@@ -375,4 +375,52 @@ test("github snapshot: createTracker 透传 fetch，读路径走 API", async () 
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
   }
+});
+
+test("github snapshot: 不注入 fetch 时默认用 globalThis.fetch，读路径不走 gh", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-default-fetch-"));
+  const github = fixture();
+  const ghCalls = [];
+  const gh = async (args, options) => {
+    ghCalls.push(args);
+    return github.gh(args, options);
+  };
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = github.fetch;
+  try {
+    const tracker = githubTracker({ gh });
+
+    const issue = await tracker.getIssue(1);
+    assert.equal(issue.title, "Flow 1");
+    assert.ok(github.requests.some((request) => request.kind === "rest" && request.path.includes("/issues?")));
+    assert.ok(github.requests.some((request) => request.kind === "graphql"));
+    assert.deepEqual(
+      ghCalls.filter((args) => ["issue", "pr", "api"].includes(args[0])).map((args) => args.slice(0, 2)),
+      [],
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("github snapshot: offline 只读仓库快照，不发请求并给出数据时间", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-offline-"));
+  const github = fixture();
+  github.state.defaultRepo = "o/r";
+  const generatedAt = 2_000;
+  const expected = await makeTracker(github, stateDir).getIssue(1);
+  const file = snapshotFile(stateDir);
+  const snapshot = JSON.parse(await fs.readFile(file, "utf8"));
+  snapshot.generatedAt = generatedAt;
+  await fs.writeFile(file, `${JSON.stringify(snapshot)}\n`);
+  github.requests.length = 0;
+
+  const offline = githubTracker({ gh: github.gh, fetch: github.fetch, stateDir, now: () => NOW, offline: true });
+  assert.deepEqual(await offline.getIssue(1), expected);
+  assert.equal(await offline.snapshotGeneratedAt(), generatedAt);
+  assert.deepEqual(github.requests, []);
 });

@@ -82,55 +82,6 @@ function makeStatusIo({
   };
 }
 
-// #111 的录制回放用例仍按 gh 读命令的旧语义测试，收尾票再迁移。
-function makeLegacyStatusIo({ active = [], ready = [], views = {}, summaries = {} } = {}) {
-  const calls = [];
-  const record = (tool, command, args) => calls.push({ tool, command, args });
-  const commonDir = trackedMkdtempSync(path.join(os.tmpdir(), "flow-watch-common-"));
-  return {
-    calls,
-    gh: async (args) => {
-      record("gh", args[0], args);
-      if (args[0] === "issue" && args[1] === "list") {
-        return JSON.stringify(args[5] === "flow:ready" ? ready : active);
-      }
-      if (args[0] === "issue" && args[1] === "view") {
-        const id = Number(args[2]);
-        return JSON.stringify(views[id] ?? issue(id, {
-          labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }],
-        }));
-      }
-      if (args[0] === "api" && String(args[1]).startsWith("repos/")) {
-        const id = Number(String(args[1]).split("/").at(-1));
-        if (summaries[id] instanceof Error) throw summaries[id];
-        return JSON.stringify(summaries[id] ?? { completed: 4, total: 14 });
-      }
-      if (args[0] === "api" && args[1] === "graphql") {
-        const numberQuery = args.some((arg) => arg.startsWith("number="));
-        return JSON.stringify(numberQuery
-          ? { data: { repository: { issue: { subIssues: { nodes: [] } } } } }
-          : { data: { repository: { issues: { nodes: [], pageInfo: { hasNextPage: false } } } } });
-      }
-      if (args[0] === "pr" && args[1] === "list") {
-        return JSON.stringify([{ number: 9, url: "https://example.test/pull/9", state: "MERGED" }]);
-      }
-      return "";
-    },
-    git: async (args) => {
-      record("git", args[0], args);
-      if (args[0] === "rev-parse" && args[1] === "--git-common-dir") return `${commonDir}\n`;
-      return args[0] === "worktree" ? "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n" : "";
-    },
-    orca: async (command, args) => {
-      record("orca", command, args);
-      if (command === "orchestration" && args[0] === "run-list") return { runs: [] };
-      if (command === "terminal" && args[0] === "list") return { terminals: [] };
-      return {};
-    },
-    trackerSetting: { kind: "github", scope: "global" },
-  };
-}
-
 function makeTerminalIo(terminals) {
   const calls = [];
   const git = async (args) => {
@@ -537,7 +488,6 @@ test("watchStatus renders the shared model read-only with the route interval", a
     readRoutes: async () => ({ routes: { watchInterval: "1s" } }),
     stdout: { isTTY: false, columns: 40 },
   }), [
-    "GitHub 数据 0 秒前",
     "Watch 12:05:06 · 每 1s 刷新",
     "",
     "【需要你处理 1】",
@@ -548,29 +498,38 @@ test("watchStatus renders the shared model read-only with the route interval", a
   assert.equal(io.calls.some(({ tool, command, args }) => tool === "gh" && command === "issue" && ["edit", "close"].includes(args[1])), false);
 });
 
-test("watchStatus 写下的缓存可供 cleanup=true 的 statusModel 使用", async () => {
-  const ready = [issue(7, { title: "Fix greeting output", labels: [
-    { name: "flow:fix" }, { name: "flow:ready" }, { name: "stage:pr" },
-  ] })];
-  const io = makeLegacyStatusIo({ ready });
-  const originalGit = io.git;
-  io.git = async (args, options) => {
-    if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
-    return originalGit(args, options);
-  };
-  const now = () => new Date(2026, 11, 20, 12, 5, 6).getTime();
-  const readRoutes = async () => ({ routes: { watchInterval: "60s" } });
-  await watchStatus({ ...io, now, readRoutes, stdout: { isTTY: false, columns: 40 } });
-  const listCalls = io.calls
-    .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length;
+test("watchStatus 建立的快照可供 cleanup=true 的 statusModel 使用", async () => {
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-watch-snapshot-cleanup-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const io = makeStatusIo({
+      issues: [
+        issue(7, { title: "Fix greeting output", labels: ["flow:fix", "flow:ready", "stage:pr"] }),
+        ...flowTickets(7, 14, 4),
+      ],
+    });
+    const originalGit = io.git;
+    io.git = async (args, options) => {
+      if (args[0] === "branch" && args[1] === "--list") return "flow-7\n";
+      return originalGit(args, options);
+    };
+    const now = () => new Date(2026, 11, 20, 12, 5, 6).getTime();
+    const readRoutes = async () => ({ routes: { watchInterval: "60s" } });
+    await watchStatus({ ...io, now, readRoutes, stdout: { isTTY: false, columns: 40 } });
+    const networkRequests = io.github.requests.length;
 
-  const model = await statusModel({ ...io, cleanup: true, now, readRoutes });
+    const model = await statusModel({ ...io, cleanup: true, now, readRoutes });
 
-  assert.equal(io.calls
-    .filter((call) => call.tool === "gh" && call.command === "issue" && call.args[1] === "list").length, listCalls);
-  assert.equal(model.completed.length, 1);
-  assert.equal(io.calls.some((call) => call.tool === "orca" && call.args[0] === "rm"), true);
-  assert.equal(io.calls.some((call) => call.tool === "git" && call.args[1] === "-D"), true);
+    assert.ok(io.github.requests.length > networkRequests);
+    assert.ok(io.github.requests.slice(networkRequests).some((request) => request.status === 304));
+    assert.equal(model.completed.length, 1);
+    assert.equal(io.calls.some((call) => call.tool === "orca" && call.args[0] === "rm"), true);
+    assert.equal(io.calls.some((call) => call.tool === "git" && call.args[1] === "-D"), true);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
 });
 
 test("watchStatus keeps active action progress in the running group only", async () => {
@@ -584,7 +543,6 @@ test("watchStatus keeps active action progress in the running group only", async
     stdout: { isTTY: false, columns: 100 },
   });
   assert.deepEqual(lines, [
-    "GitHub 数据 0 秒前",
     "Watch 12:05:06 · 每 1s 刷新",
     "",
     "【需要你处理 1】",
@@ -599,7 +557,7 @@ test("watchStatus keeps active action progress in the running group only", async
   assert.equal(lines.filter((line) => line.includes("4/14")).length, 1);
 });
 
-test("watchStatus shows the cooldown banner without querying GitHub", async () => {
+test("watchStatus shows the cooldown banner without querying GitHub when no snapshot exists", async () => {
   const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-watch-cooldown-"));
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
@@ -624,8 +582,48 @@ test("watchStatus shows the cooldown banner without querying GitHub", async () =
       "Watch 13:40:05 · 每 30s 刷新",
       "",
     ]);
-    assert.equal(io.calls.some((call) => call.tool === "gh"), false);
     assert.equal(io.github.requests.length, 0);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test("watchStatus shows the cooldown banner and snapshot age during cooldown", async () => {
+  const state = await trackedMkdtemp(path.join(os.tmpdir(), "flow-watch-cooldown-snapshot-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = state;
+  const until = new Date(2027, 0, 1, 14, 30).getTime();
+  try {
+    const io = makeStatusIo();
+    io.github.state.defaultRepo = `o/${io.github.state.name}`;
+    const readRoutes = async () => ({ routes: { watchInterval: "30s" } });
+    const first = await watchStatus({
+      ...io,
+      now: () => sampleNow,
+      readRoutes,
+      stdout: { isTTY: false, columns: 40 },
+    });
+    assert.equal(first.some((line) => line.includes("GitHub 数据")), false);
+    const networkRequests = io.github.requests.length;
+    const markerDir = path.join(state, "orca-workflow");
+    await fs.writeFile(
+      path.join(markerDir, "github-cooldown.json"),
+      `${JSON.stringify({ until, level: 0, reason: "GraphQL: API rate limit exceeded" })}\n`,
+    );
+
+    const lines = await watchStatus({
+      ...io,
+      now: () => sampleNow + 5_000,
+      readRoutes,
+      stdout: { isTTY: false, columns: 40 },
+    });
+
+    assert.equal(io.github.requests.length, networkRequests);
+    assert.deepEqual(lines.slice(0, 2), [
+      "GitHub 限流冷却中，14:30 恢复",
+      "GitHub 数据 5 秒前",
+    ]);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
@@ -654,8 +652,7 @@ test("watchStatus shows a fresh global queue from the local marker", async () =>
     });
 
     assert.deepEqual(lines, [
-      "GitHub 数据 0 秒前",
-      "Watch 12:05:06 · 每 1s 刷新",
+        "Watch 12:05:06 · 每 1s 刷新",
       "",
       "【需要你处理 1】",
       "1. #7 已中断",
@@ -753,8 +750,7 @@ test("watchStatus colors only on a TTY and honors NO_COLOR", async () => {
     delete process.env.NO_COLOR;
     const colored = await watchStatus({ ...base, stdout: { isTTY: true, columns: 100 } });
     assert.deepEqual(colored, [
-      "GitHub 数据 0 秒前",
-      sgr(90, "Watch 12:05:06 · 每 1s 刷新"),
+        sgr(90, "Watch 12:05:06 · 每 1s 刷新"),
       "",
       sgr(33, "【需要你处理 1】"),
       sgr(33, "1. #7 stage:pr 票 4/14 · 已合并，未清理"),

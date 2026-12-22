@@ -76,6 +76,7 @@ test("github snapshot: 第二轮 304 不发 GraphQL，读结果与上一轮相�
       { kind: "rest", status: 304 },
       { kind: "rest", status: 304 },
       { kind: "rest", status: 304 },
+      { kind: "rest", status: 304 },
     ],
   );
   assert.equal(graphqlRequests(github).length, 0);
@@ -92,6 +93,21 @@ test("github snapshot: 空仓库建好 issue 后下一轮能读到", async () =>
   assert.deepEqual(listed.map(({ number, title }) => ({ number, title })), [
     { number: 1, title: "first issue" },
   ]);
+});
+
+test("github snapshot: 空仓库第二轮整轮 304，不整仓重建", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-empty-304-"));
+  const github = fakeGithub();
+  await makeTracker(github, stateDir).listIssues({ state: "all" });
+
+  github.requests.length = 0;
+  const listed = await makeTracker(github, stateDir).listIssues({ state: "all" });
+  assert.deepEqual(listed, []);
+  assert.deepEqual(
+    github.requests.map((request) => ({ kind: request.kind, status: request.status })),
+    [{ kind: "rest", status: 304 }],
+  );
+  assert.equal(graphqlRequests(github).length, 0);
 });
 
 test("github snapshot: 全量重建期间的旧改动不会被增量游标越过", async () => {
@@ -318,6 +334,57 @@ test("github snapshot: 只改 PR checks 不 touch 时下一轮重读，fresh 始
   assert.ok(graphqlRequests(github).length > 0);
 });
 
+test("github snapshot: 外部 CI 的提交状态变化不 touch 也能发现", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-commit-status-"));
+  const github = fixture();
+  const tracker = makeTracker(github, stateDir);
+  const before = await tracker.findPullRequest("flow-1");
+  assert.equal(before.statusCheckRollup.length, 1);
+
+  // Statuses API 汇报的结果不推进 PR 的 updated_at，也不出现在 check-runs 里。
+  github.state.pulls[0].statuses.push({ state: "FAILURE", targetUrl: "https://ci.example/status" });
+
+  github.requests.length = 0;
+  const next = await makeTracker(github, stateDir).findPullRequest("flow-1");
+  assert.equal(next.statusCheckRollup.length, 2);
+  assert.equal(next.statusCheckRollup[1].state, "FAILURE");
+  assert.equal(github.requests[0].status, 304);
+  assert.ok(github.requests.some((request) =>
+    request.path === "/repos/o/r/commits/sha-5/status" && request.status === 200));
+  assert.ok(graphqlRequests(github).length > 0);
+});
+
+test("github snapshot: check-runs 超过 30 条时第 31 条的变化也能发现", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-check-runs-page-"));
+  const checks = Array.from({ length: 31 }, (_, index) => ({
+    conclusion: "SUCCESS",
+    state: "COMPLETED",
+    detailsUrl: `https://ci.example/${index}`,
+  }));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "flow", body: "", labels: [] }],
+    pulls: [{
+      number: 5,
+      title: "PR 1",
+      state: "OPEN",
+      headBranch: "flow-1",
+      headSha: "sha-5",
+      mergeable: "MERGEABLE",
+      checks,
+    }],
+  });
+  const tracker = makeTracker(github, stateDir);
+  assert.equal((await tracker.findPullRequest("flow-1")).statusCheckRollup.length, 31);
+
+  github.state.pulls[0].checks[30].conclusion = "FAILURE";
+
+  github.requests.length = 0;
+  const next = await makeTracker(github, stateDir).findPullRequest("flow-1");
+  assert.equal(next.statusCheckRollup[30].conclusion, "FAILURE");
+  assert.ok(github.requests.some((request) =>
+    request.path === "/repos/o/r/commits/sha-5/check-runs?per_page=100"));
+});
+
 test("github snapshot: 缓存损坏、版本不符、超过 6 小时未对账时全量重建", async () => {
   for (const [label, mutate] of [
     ["corrupt", async (file) => fs.writeFile(file, "{not json")],
@@ -445,6 +512,35 @@ test("github snapshot: findPullRequest 返回开/关两种形状，找不到时�
   assert.equal(await tracker.findPullRequest("flow-404"), null);
 });
 
+test("github snapshot: 已合并的 PR 经 REST 读成 MERGED，缓存不降级", async () => {
+  const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-merged-rest-"));
+  const github = fakeGithub({
+    issues: [{ number: 1, title: "flow", body: "", labels: [] }],
+    pulls: [{
+      number: 5,
+      title: "merged PR",
+      state: "MERGED",
+      headBranch: "flow-1",
+      headSha: "sha-5",
+      mergeable: "MERGEABLE",
+      checks: [],
+    }],
+  });
+  const tracker = makeTracker(github, stateDir);
+  const expected = { number: 5, url: "https://github.com/o/r/pull/5", state: "MERGED" };
+
+  // /flow merge 的前置检查走 fresh：REST 只有 open/closed，合并要看 merged_at。
+  assert.deepEqual(await tracker.findPullRequest("flow-1", { fresh: true }), expected);
+
+  // 无缓存读取（重建只拉开着的 PR）也走 REST head 直读，并写回快照。
+  assert.deepEqual(await tracker.findPullRequest("flow-1"), expected);
+  const snapshot = JSON.parse(await fs.readFile(snapshotFile(stateDir), "utf8"));
+  assert.equal(snapshot.pulls[5].state, "MERGED");
+
+  // 下一个进程从缓存读，不再把已合并的 PR 当成已关闭。
+  assert.deepEqual(await makeTracker(github, stateDir).findPullRequest("flow-1"), expected);
+});
+
 test("github snapshot: 没有 PR 的 Flow 分支缓存缺席结果，第二轮只发条件请求", async () => {
   const stateDir = await trackedMkdtemp(join(os.tmpdir(), "github-snapshot-pr-absent-"));
   const github = fakeGithub({ issues: [{ number: 1, title: "flow", body: "", labels: [] }] });
@@ -472,9 +568,14 @@ test("github snapshot: 只对 Flow PR 做条件请求，依赖机器人的 PR �
   github.requests.length = 0;
   await makeTracker(github, stateDir).getIssue(1);
   const conditional = github.requests
-    .filter((request) => request.kind === "rest" && /\/(pulls\/\d+|commits\/[^/]+\/check-runs)$/.test(request.path))
+    .filter((request) => request.kind === "rest"
+      && /\/(pulls\/\d+|commits\/[^/]+\/check-runs\?per_page=100|commits\/[^/]+\/status)$/.test(request.path))
     .map((request) => request.path);
-  assert.deepEqual(conditional, ["/repos/o/r/pulls/2", "/repos/o/r/commits/sha-2/check-runs"]);
+  assert.deepEqual(conditional, [
+    "/repos/o/r/pulls/2",
+    "/repos/o/r/commits/sha-2/check-runs?per_page=100",
+    "/repos/o/r/commits/sha-2/status",
+  ]);
 });
 
 test("github snapshot: 新建的 PR 标脏进缓存，网页新建的 PR 由变化检测发现", async () => {

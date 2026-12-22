@@ -19,6 +19,7 @@ function normalizeEntry(entry, fallbackNumber, owner, name, isPull = false) {
       isDraft: entry?.isDraft ?? false,
       mergeable: entry?.mergeable ?? null,
       checks: [...(entry?.checks ?? [])],
+      statuses: [...(entry?.statuses ?? [])],
     } : {}),
   };
 }
@@ -85,6 +86,7 @@ function issueNode(state, issue) {
 }
 
 function pullNode(pull) {
+  const contexts = [...(pull.checks ?? []), ...(pull.statuses ?? [])];
   return {
     number: pull.number,
     title: pull.title,
@@ -97,8 +99,8 @@ function pullNode(pull) {
     isDraft: pull.isDraft,
     mergeable: pull.mergeable ?? "UNKNOWN",
     statusCheckRollup: {
-      state: (pull.checks ?? []).length === 0 ? "SUCCESS" : "PENDING",
-      contexts: { nodes: pull.checks ?? [] },
+      state: contexts.length === 0 ? "SUCCESS" : "PENDING",
+      contexts: { nodes: contexts },
     },
   };
 }
@@ -163,7 +165,34 @@ function pullListing(state, url) {
     const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
     pulls = pulls.filter((pull) => pull.headBranch === branch);
   }
-  return pulls;
+  return pulls.map(restPullItem);
+}
+
+function restPullItem(pull) {
+  const merged = pull.state === "MERGED";
+  return {
+    number: pull.number,
+    title: pull.title,
+    state: pull.state === "OPEN" ? "open" : "closed",
+    draft: pull.isDraft === true,
+    merged,
+    merged_at: merged ? pull.updatedAt : null,
+    mergeable: pull.mergeable ?? null,
+    updated_at: pull.updatedAt,
+    html_url: pull.url,
+    labels: (pull.labels ?? []).map((name) => ({ name })),
+    head: { ref: pull.headBranch, sha: pull.headSha },
+    base: { ref: "main" },
+  };
+}
+
+function combinedStatus(pull) {
+  const statuses = pull?.statuses ?? [];
+  const states = statuses.map((status) => String(status?.state ?? "").toUpperCase());
+  const state = states.some((value) => value === "FAILURE" || value === "ERROR")
+    ? "failure"
+    : states.length > 0 && states.every((value) => value === "SUCCESS") ? "success" : "pending";
+  return { state, statuses, total_count: statuses.length, sha: pull?.headSha ?? "" };
 }
 
 function graphqlResponse(state, query, variables) {
@@ -253,11 +282,17 @@ function restBody(state, url) {
     }
     if (parts[3] === "pulls" && parts.length === 4) return pullListing(state, url);
     if (parts[3] === "pulls" && Number.isInteger(number)) {
-      return state.pulls.find((pull) => pull.number === number) ?? {};
+      const pull = state.pulls.find((entry) => entry.number === number);
+      return pull === undefined ? {} : restPullItem(pull);
     }
     if (parts[3] === "commits") {
       const pull = state.pulls.find((entry) => entry.headSha === parts[4]);
-      return { total_count: pull?.checks.length ?? 0, check_runs: pull?.checks ?? [] };
+      if (parts[5] === "status") return combinedStatus(pull);
+      const perPage = pageNumber(url, "per_page", 30);
+      return {
+        total_count: pull?.checks.length ?? 0,
+        check_runs: (pull?.checks ?? []).slice(0, perPage),
+      };
     }
   }
   return {};

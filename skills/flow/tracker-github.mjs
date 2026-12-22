@@ -296,11 +296,13 @@ function restPullRecord(body, previous = undefined) {
   const number = Number(body?.number ?? previous?.number);
   const labels = Array.isArray(body?.labels) ? body.labels : (previous?.labels ?? []);
   const restMergeable = body?.mergeable;
+  // REST 的 state 只有 open/closed；是否合并要看 merged_at（或 merged）。
+  const merged = body?.merged === true || body?.merged_at != null;
   return {
     number,
     title: body?.title ?? previous?.title ?? null,
     url: body?.html_url ?? body?.url ?? previous?.url ?? null,
-    state: String(body?.state ?? previous?.state ?? "OPEN").toUpperCase(),
+    state: merged ? "MERGED" : String(body?.state ?? previous?.state ?? "OPEN").toUpperCase(),
     updatedAt: body?.updated_at ?? body?.updatedAt ?? previous?.updatedAt ?? null,
     labels: labels.map((label) => (typeof label === "string" ? label : label?.name)).filter(Boolean),
     headBranch: body?.head?.ref ?? body?.headBranch ?? previous?.headBranch ?? null,
@@ -312,6 +314,7 @@ function restPullRecord(body, previous = undefined) {
     statusCheckRollup: previous?.statusCheckRollup ?? [],
     pullEtag: previous?.pullEtag ?? null,
     checkEtag: previous?.checkEtag ?? null,
+    statusEtag: previous?.statusEtag ?? null,
   };
 }
 
@@ -332,6 +335,7 @@ function normalizePullRecord(node, previous = undefined) {
       : (previous?.statusCheckRollup ?? []),
     pullEtag: previous?.pullEtag ?? null,
     checkEtag: previous?.checkEtag ?? null,
+    statusEtag: previous?.statusEtag ?? null,
   };
 }
 
@@ -478,11 +482,32 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
     record.pullEtag = pull.etag ?? record.pullEtag;
     if (pull.status === 200 && hadPullEtag) changed.set(record.number, "pull");
     const hadCheckEtag = record.checkEtag != null;
-    const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs`), {
+    const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs?per_page=100`), {
       etag: record.checkEtag ?? null,
     });
     record.checkEtag = checks.etag ?? record.checkEtag;
     if (checks.status === 200 && hadCheckEtag) changed.set(record.number, "pull");
+    // 外部 CI（Jenkins、Vercel 等）走 Statuses API：结果不进 check-runs，也不推进 updated_at。
+    const hadStatusEtag = record.statusEtag != null;
+    const status = await trackedRest(restPath(repo, `/commits/${record.headSha}/status`), {
+      etag: record.statusEtag ?? null,
+    });
+    record.statusEtag = status.etag ?? record.statusEtag;
+    if (status.status === 200 && hadStatusEtag) changed.set(record.number, "pull");
+  }
+
+  // 种条件请求的 ETag：先 pull，再 check-runs 和提交状态；种子对应的状态不晚于记录本身，
+  // 之后的变化才会在下一轮条件请求中现形。非 Flow 分支不需要 CI 状态，不花额度。
+  async function seedPullRecord(repo, number, previous) {
+    const response = await trackedRest(restPath(repo, `/pulls/${number}`));
+    const record = restPullRecord(response.body, previous);
+    record.pullEtag = response.etag ?? null;
+    if (!isFlowPullBranch(record.headBranch)) return record;
+    const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs?per_page=100`));
+    record.checkEtag = checks.etag ?? null;
+    const status = await trackedRest(restPath(repo, `/commits/${record.headSha}/status`));
+    record.statusEtag = status.etag ?? null;
+    return record;
   }
 
   async function seedPullEtags(repo, entries) {
@@ -492,16 +517,7 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
       if (previous?.pullEtag != null) continue;
       // 条件请求只覆盖 Flow PR；其他机器人的 PR 不需要 check 状态，不花二级限流额度。
       if (previous?.headBranch != null && !isFlowPullBranch(previous.headBranch)) continue;
-      const response = await trackedRest(restPath(repo, `/pulls/${number}`));
-      const provisional = restPullRecord(response.body, previous);
-      provisional.pullEtag = response.etag ?? null;
-      if (!isFlowPullBranch(provisional.headBranch)) {
-        snapshot.pulls[number] = provisional;
-        continue;
-      }
-      const checks = await trackedRest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
-      provisional.checkEtag = checks.etag ?? null;
-      snapshot.pulls[number] = provisional;
+      snapshot.pulls[number] = await seedPullRecord(repo, number, previous);
     }
   }
 
@@ -622,6 +638,7 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
   }
 
   async function rebuild(repo, probe) {
+    const startedAt = new Date(now()).toISOString();
     const previousIssues = { ...snapshot.issues };
     const previousPulls = { ...snapshot.pulls };
     const fetchedIssues = new Set();
@@ -635,12 +652,7 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
       const number = Number(restPull.number);
       if (!Number.isInteger(number)) continue;
       if (!isFlowPullBranch(restPull.head?.ref ?? restPull.headBranch)) continue;
-      const response = await trackedRest(restPath(repo, `/pulls/${number}`));
-      const record = restPullRecord(response.body, snapshot.pulls[number]);
-      record.pullEtag = response.etag ?? null;
-      const checks = await trackedRest(restPath(repo, `/commits/${record.headSha}/check-runs`));
-      record.checkEtag = checks.etag ?? null;
-      snapshot.pulls[number] = record;
+      snapshot.pulls[number] = await seedPullRecord(repo, number, snapshot.pulls[number]);
       fetchedPulls.add(number);
     }
 
@@ -696,7 +708,8 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
 
     // 重建分页期间 GitHub 仍可能改动旧记录；游标停在重建前的探测值，才能在下一轮列出它们。
     const cursor = Array.isArray(probe.body) ? probe.body[0]?.updated_at ?? null : null;
-    snapshot.cursor = cursor ?? "";
+    // 空仓库拿不到 updated_at：退回重建开始前的时间（since 含该时刻），下一轮没变就只发 304。
+    snapshot.cursor = cursor ?? startedAt;
     snapshot.reconciledAt = now();
     snapshot.etag = probe.etag ?? snapshot.etag;
     snapshot.coverage.open = true;
@@ -715,7 +728,6 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
         const repo = await api.repo();
         const needsFull = stored === null
           || snapshot.cursor === null
-          || snapshot.cursor === ""
           || !Number.isFinite(snapshot.reconciledAt)
           || snapshot.reconciledAt <= 0
           || now() - snapshot.reconciledAt > SNAPSHOT_RECONCILE_MS;
@@ -857,7 +869,9 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
       return null;
     }
     const number = Number(listed.number);
-    const state = String(listed.state ?? "").toUpperCase();
+    // REST 的 state 只有 open/closed；合并要看 merged_at（或 merged）。
+    const merged = listed.merged === true || listed.merged_at != null;
+    const state = merged ? "MERGED" : String(listed.state ?? "").toUpperCase();
     const url = listed.html_url ?? listed.url ?? null;
     if (state !== "OPEN") {
       if (persist) {
@@ -870,12 +884,7 @@ function createSnapshotReader({ gh, git, fetch, stateDir, now, learn, offline = 
       // 先给 Flow PR 喂好条件请求的 ETag 再拉 GraphQL 记录：种子 ETag 不晚于记录本身，
       // 之后的变化会在下一轮条件请求中现形；其他分支按需读一次，不每轮探测。
       if (isFlowPullBranch(branch)) {
-        const pullResponse = await trackedRest(restPath(repo, `/pulls/${number}`));
-        const provisional = restPullRecord(pullResponse.body, snapshot.pulls[number]);
-        provisional.pullEtag = pullResponse.etag ?? null;
-        const checks = await trackedRest(restPath(repo, `/commits/${provisional.headSha}/check-runs`));
-        provisional.checkEtag = checks.etag ?? null;
-        snapshot.pulls[number] = provisional;
+        snapshot.pulls[number] = await seedPullRecord(repo, number, snapshot.pulls[number]);
       }
     }
     const fetched = await fetchRecords(repo, new Map([[number, "pull"]]), { persist });

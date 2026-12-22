@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { mergeFlow } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-merge-state-"));
@@ -21,6 +22,17 @@ function flowIssue(overrides = {}) {
   };
 }
 
+function flowTickets(parent, total, completed, first = 1000) {
+  return Array.from({ length: total }, (_, index) => ({
+    number: first + index,
+    title: `Ticket ${first + index}`,
+    parent,
+    state: index < completed ? "CLOSED" : "OPEN",
+  }));
+}
+
+let fakeRepoSequence = 0;
+
 function makeIo({ issue = flowIssue(), prView = {}, mergeError = null } = {}) {
   const calls = [];
   const record = (tool, command, args) => calls.push({ tool, command, args });
@@ -33,24 +45,34 @@ function makeIo({ issue = flowIssue(), prView = {}, mergeError = null } = {}) {
     statusCheckRollup: [],
     ...prView,
   };
+  const github = fakeGithub({
+    owner: "example",
+    name: `test${++fakeRepoSequence}`,
+    issues: [
+      { ...issue, labels: issue.labels.map((label) => label.name) },
+      ...flowTickets(7, 14, 4),
+    ],
+    pulls: [{
+      ...pullRequest,
+      labels: [],
+      headBranch: "flow-7",
+      checks: pullRequest.statusCheckRollup ?? [],
+    }],
+  });
+  const gh = async (args, options = {}) => {
+    if (args[0] !== "auth" && args[0] !== "repo") record("gh", args[0], args);
+    if (args[0] === "pr" && args[1] === "merge" && mergeError !== null) throw mergeError;
+    return github.gh(args, options);
+  };
+  gh.fetch = github.fetch;
   return {
     calls,
+    github,
     orca: async (command, args) => {
       record("orca", command, args);
       return {};
     },
-    gh: async (args) => {
-      record("gh", args[0], args);
-      if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
-      if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: pullRequest.url, state: "OPEN" }]);
-      if (args[0] === "pr" && args[1] === "view") return JSON.stringify(pullRequest);
-      if (args[0] === "pr" && args[1] === "merge") {
-        if (mergeError !== null) throw mergeError;
-        return "";
-      }
-      if (args[0] === "api") return JSON.stringify({ completed: 4, total: 14 });
-      return "";
-    },
+    gh,
     git: async (args) => {
       record("git", args[0], args);
       if (args[0] === "worktree" && args[1] === "list") return "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n";
@@ -72,11 +94,7 @@ test("merge squash-merges a no-CI PR and runs cleanup in order", async () => {
     "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
   ]);
   assert.deepEqual(io.calls.map(commandText), [
-    "gh issue view 7 --json labels,state,body,title,url,comments",
-    "gh pr list --head flow-7 --state all --json number,url,state --limit 1",
-    "gh pr view 9 --json number,url,state,isDraft,mergeable,statusCheckRollup",
     "gh pr merge 9 --squash",
-    "gh api repos/{owner}/{repo}/issues/7 --jq .sub_issues_summary",
     "git worktree list --porcelain",
     "orca worktree rm --worktree path:/worktrees/flow-7 --json",
     "git branch --list flow-7 --format=%(refname:short)",
@@ -85,6 +103,9 @@ test("merge squash-merges a no-CI PR and runs cleanup in order", async () => {
     "gh issue edit 7 --add-label flow:done --remove-label flow:ready",
     "gh issue close 7",
   ]);
+  assert.equal(io.github.requests.some((request) => request.kind === "rest" && request.path.includes("/issues?")), true);
+  assert.equal(io.github.requests.some((request) => request.kind === "graphql"), true);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && call.command === "pr" && ["view", "list"].includes(call.args[1])), false);
   assert.equal(io.calls.some((call) => call.args.includes("--delete-branch")), false);
 });
 

@@ -13,35 +13,38 @@ import {
   runPrCommand,
 } from "../skills/flow/flowctl.mjs";
 import { stripGhCiExceptions } from "./helpers/gh-ci-exceptions.mjs";
+import { githubTracker } from "../skills/flow/tracker-github.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "tracker-cli-state-"));
 process.env.XDG_STATE_HOME = testState;
+let fakeRepoSequence = 0;
 
-function ghRecording(responses = []) {
+function makeGithubTracker({ issues = [], pulls = [] } = {}) {
+  const github = fakeGithub({ owner: "o", name: "r", issues, pulls });
   const calls = [];
-  const queue = [...responses];
   const gh = async (args, options = {}) => {
-    calls.push({ args, options });
-    const response = queue.shift();
-    if (response instanceof Error) throw response;
-    return response ?? "";
+    if (args[0] !== "auth" && args[0] !== "repo") calls.push({ args, options });
+    return github.gh(args, options);
   };
-  return { calls, gh };
+  gh.fetch = github.fetch;
+  return {
+    calls,
+    github,
+    tracker: githubTracker({ gh, fetch: github.fetch, stateDir: path.join(testState, `repo-${++fakeRepoSequence}`) }),
+  };
 }
 
-function issueViewJson(overrides = {}) {
-  return JSON.stringify({
+const issueView = {
     number: 7,
     title: "Flow #7",
     body: "正文",
     state: "OPEN",
     url: "https://github.com/o/r/issues/7",
-    labels: [{ name: "flow:active" }],
+    labels: ["flow:active"],
     comments: [{ id: 101, body: "讨论", createdAt: "2026-12-21T00:00:00Z", url: "https://github.com/o/r/issues/7#issuecomment-101" }],
-    ...overrides,
-  });
-}
+  };
 
 test("issue 子命令参数解析：支持共享约定里的全部形状", () => {
   assert.deepEqual(parseIssueCommand(["new", "--title", "标题", "--body-file", "-", "--parent", "7", "--blocked-by", "8,9", "--label", "a", "--label", "b"]), {
@@ -95,10 +98,12 @@ test("issue 和 pr 子命令拒绝未知选项、重复选项和坏取值", () =
 });
 
 test("issue new：走 Tracker，输出一行编号和引用", async () => {
-  const { calls, gh } = ghRecording(["https://github.com/o/r/issues/12\n"]);
+  const { calls, tracker } = makeGithubTracker({
+    issues: Array.from({ length: 11 }, (_, index) => ({ number: index + 1, title: `Issue ${index + 1}` })),
+  });
   const lines = await runIssueCommand(
     ["new", "--title", "标题", "--body-file", "-", "--parent", "7", "--blocked-by", "8,9", "--label", "a", "--label", "b"],
-    { gh, readBodyFile: async () => "正文" },
+    { tracker, readBodyFile: async () => "正文" },
   );
   assert.deepEqual(calls, [{
     args: ["issue", "create", "--title", "标题", "--body", "正文", "--label", "a,b", "--parent", "7", "--blocked-by", "8,9"],
@@ -108,50 +113,51 @@ test("issue new：走 Tracker，输出一行编号和引用", async () => {
 });
 
 test("issue show/list/tickets：读操作走 Tracker 并输出可读行", async () => {
-  const listJson = JSON.stringify([
-    { number: 7, title: "待办", state: "OPEN", labels: [{ name: "flow:active" }], url: "https://github.com/o/r/issues/7", parent: null },
-  ]);
-  const ticketsJson = JSON.stringify({
-    data: { repository: { issue: { subIssues: { nodes: [
-      { number: 1, state: "OPEN", url: "https://github.com/o/r/issues/1", title: "票一", labels: { nodes: [{ name: "flow:skipped" }] }, blockedBy: { nodes: [{ number: 2 }] } },
-    ] } } } },
+  const { calls, github, tracker } = makeGithubTracker({
+    issues: [
+      issueView,
+      {
+        number: 1,
+        parent: 7,
+        state: "OPEN",
+        title: "票一",
+        labels: ["flow:skipped"],
+        blockedBy: [2],
+      },
+    ],
   });
-  const { calls, gh } = ghRecording([issueViewJson(), issueViewJson(), listJson, ticketsJson]);
 
-  const show = await runIssueCommand(["show", "7", "--json"], { gh });
+  const show = await runIssueCommand(["show", "7", "--json"], { tracker });
   assert.equal(JSON.parse(show[0]).number, 7);
   assert.deepEqual(JSON.parse(show[0]).comments, [{ id: 101, body: "讨论", createdAt: "2026-12-21T00:00:00Z", url: "https://github.com/o/r/issues/7#issuecomment-101" }]);
 
-  const human = await runIssueCommand(["show", "7"], { gh });
+  const human = await runIssueCommand(["show", "7"], { tracker });
   assert.match(human[0], /^#7 https:\/\/github\.com\/o\/r\/issues\/7$/);
   assert.match(human.join("\n"), /标题：Flow #7/);
   assert.match(human.join("\n"), /评论 101：/);
 
-  const list = await runIssueCommand(["list", "--state", "open", "--label", "flow:active"], { gh });
-  assert.deepEqual(list, ["#7 OPEN 待办 [flow:active] https://github.com/o/r/issues/7"]);
+  const list = await runIssueCommand(["list", "--state", "open", "--label", "flow:active"], { tracker });
+  assert.deepEqual(list, ["#7 OPEN Flow #7 [flow:active] https://github.com/o/r/issues/7"]);
 
-  const tickets = await runIssueCommand(["tickets", "7"], { gh });
+  const tickets = await runIssueCommand(["tickets", "7"], { tracker });
   assert.deepEqual(tickets, ["#1 OPEN 票一 [flow:skipped] blockedBy=2 https://github.com/o/r/issues/1"]);
-  assert.equal(calls.length, 4);
-  assert.deepEqual(calls.slice(0, 3).map(({ args }) => args), [
-    ["issue", "view", "7", "--json", "labels,state,body,title,url,comments"],
-    ["issue", "view", "7", "--json", "labels,state,body,title,url,comments"],
-    ["issue", "list", "--state", "open", "--label", "flow:active", "--json", "number,title,labels,url,state,parent"],
-  ]);
-  const ticketCall = calls[3].args;
-  assert.deepEqual(ticketCall.slice(0, 6), ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}"]);
-  assert.equal(ticketCall.at(-2), "-F");
-  assert.equal(ticketCall.at(-1), "number=7");
-  assert.match(String(ticketCall.find((value) => String(value).startsWith("query="))), /subIssues\(first:100\)/);
+  assert.equal(calls.length, 0);
+  assert.equal(github.requests.some((request) => request.kind === "rest" && request.path.includes("/issues?")), true);
+  assert.equal(github.requests.some((request) => request.kind === "graphql"), true);
 });
 
 test("issue comment/edit/close：写操作走 Tracker 并映射 not-planned", async () => {
-  const { calls, gh } = ghRecording(["", "", ""]);
+  const { calls, tracker } = makeGithubTracker({
+    issues: [
+      { number: 7, title: "Issue 7", labels: [] },
+      { number: 8, title: "Issue 8", labels: [] },
+    ],
+  });
   const readBodyFile = async (file) => `正文 ${file}`;
 
-  await runIssueCommand(["comment", "7", "--body-file", "-"], { gh, readBodyFile });
-  await runIssueCommand(["edit", "7", "--body-file", "body.md"], { gh, readBodyFile });
-  await runIssueCommand(["close", "8", "--reason", "not-planned", "--comment", "原因"], { gh });
+  await runIssueCommand(["comment", "7", "--body-file", "-"], { tracker, readBodyFile });
+  await runIssueCommand(["edit", "7", "--body-file", "body.md"], { tracker, readBodyFile });
+  await runIssueCommand(["close", "8", "--reason", "not-planned", "--comment", "原因"], { tracker });
   assert.deepEqual(calls, [
     { args: ["issue", "comment", "7", "--body", "正文 -"], options: {} },
     { args: ["issue", "edit", "7", "--body-file", "-"], options: { input: "正文 body.md" } },
@@ -160,10 +166,12 @@ test("issue comment/edit/close：写操作走 Tracker 并映射 not-planned", as
 });
 
 test("pr create：GitHub 沿用 gh 命令，文件模式报错", async () => {
-  const { calls, gh } = ghRecording(["https://github.com/o/r/pull/9\n"]);
+  const { calls, tracker } = makeGithubTracker({
+    issues: Array.from({ length: 8 }, (_, index) => ({ number: index + 1, title: `Issue ${index + 1}` })),
+  });
   const lines = await runPrCommand(
     ["create", "--base", "main", "--head", "flow-7", "--title", "标题", "--body-file", "-"],
-    { gh, readBodyFile: async () => "正文" },
+    { tracker, readBodyFile: async () => "正文" },
   );
   assert.deepEqual(calls, [{
     args: ["pr", "create", "--base", "main", "--head", "flow-7", "--title", "标题", "--body", "正文"],

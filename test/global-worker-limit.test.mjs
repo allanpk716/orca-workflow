@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { filesTracker } from "../skills/flow/tracker-files.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import {
   acquireDispatchLock,
   clearQueued,
@@ -31,6 +32,7 @@ import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "global-worker-state-"));
 process.env.XDG_STATE_HOME = testState;
+let fakeRepoSequence = 0;
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
 function ticket(number) {
@@ -426,38 +428,33 @@ test("GitHub tracker snapshots use the same local worker limit decision", async 
   const previousState = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = state;
   try {
-    const gh = async (args) => {
-      if (args[0] === "issue" && args[1] === "view")
-        return JSON.stringify({
+    const github = fakeGithub({
+      owner: "example",
+      name: "invalid",
+      issues: [
+        {
           number: 1,
           title: "全局排队",
           state: "OPEN",
-          labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }],
+          labels: ["flow:feature", "flow:active", "stage:implement"],
           body: "<!-- flow:base-branch=main -->",
           url: "https://example.invalid/repo/issues/1",
-          comments: [],
-        });
-      if (args[0] === "api" && args[1] === "graphql" && args.includes("number=1"))
-        return JSON.stringify({
-          data: {
-            repository: {
-              issue: {
-                subIssues: {
-                  nodes: [{
-                    number: 2,
-                    state: "OPEN",
-                    url: "https://example.invalid/repo/issues/2",
-                    labels: [{ name: "ready-for-agent" }],
-                    blockedBy: { nodes: [] },
-                  }],
-                },
-              },
-            },
-          },
-        });
-      if (args[0] === "pr" && args[1] === "list") return "[]";
-      throw new Error(`unexpected gh call: ${args.join(" ")}`);
-    };
+        },
+        {
+          number: 2,
+          parent: 1,
+          state: "OPEN",
+          title: "Ticket 2",
+          url: "https://example.invalid/repo/issues/2",
+          labels: ["ready-for-agent"],
+        },
+      ],
+    });
+    const tracker = githubTracker({
+      gh: github.gh,
+      fetch: github.fetch,
+      stateDir: path.join(testState, `repo-${++fakeRepoSequence}`),
+    });
     const orca = async (command, args, options = {}) => {
       assert.equal(Object.hasOwn(options.env ?? {}, "ORCA_TERMINAL_HANDLE"), false);
       if (command === "orchestration" && args[0] === "run-current") return { runId: "run_1" };
@@ -473,8 +470,8 @@ test("GitHub tracker snapshots use the same local worker limit decision", async 
     const gitIo = async (args, options = {}) =>
       git(args, options.cwd ?? root);
     const snapshot = await collectSnapshot(1, {
-      tracker: githubTracker({ gh }),
-      gh,
+      tracker,
+      gh: github.gh,
       git: gitIo,
       orca,
       readRoutes,
@@ -1401,7 +1398,7 @@ test("runWait resumes counting after a stale dispatch lock expires", async () =>
 
 test("GitHub tracker wait polls only local Orca while globally queued", async () => {
   const { worktree } = await queuedFlowRepository();
-  const ghCalls = [];
+  const viewCalls = [];
   const usageValues = [
     { running: 1, limit: 1, full: true },
     { running: 0, limit: 1, full: false },
@@ -1409,22 +1406,30 @@ test("GitHub tracker wait polls only local Orca while globally queued", async ()
   const usageCalls = [];
   const checks = [];
   const printed = [];
-  const gh = async (args) => {
-    ghCalls.push(args);
-    if (args[0] !== "issue" || args[1] !== "view") throw new Error(`unexpected gh call: ${args.join(" ")}`);
-    return JSON.stringify({
+  const github = fakeGithub({
+    owner: "example",
+    name: "invalid",
+    issues: [{
       number: 1,
       title: "全局排队",
       state: "OPEN",
-      labels: [{ name: "flow:feature" }, { name: "flow:active" }, { name: "stage:implement" }],
+      labels: ["flow:feature", "flow:active", "stage:implement"],
       body: "<!-- flow:base-branch=main -->",
       url: "https://example.invalid/repo/issues/1",
       comments: [{ body: "<!-- flow:progress reported=0 stages= -->" }],
-    });
-  };
+    }],
+  });
+  const tracker = githubTracker({
+    gh: github.gh,
+    fetch: github.fetch,
+    stateDir: path.join(testState, `repo-${++fakeRepoSequence}`),
+  });
 
   await runWait(1, {
-    view: async (flowId) => githubTracker({ gh }).getIssue(flowId),
+    view: async (flowId) => {
+      viewCalls.push(flowId);
+      return tracker.getIssue(flowId);
+    },
     readRoutes: async () => ({ routes: parseRoutes(`${ROUTE_TABLE_TEXT}max_workers = 1\n`) }),
     progress: async () => "progress report",
     worktree,
@@ -1444,7 +1449,7 @@ test("GitHub tracker wait polls only local Orca while globally queued", async ()
     print: (line) => printed.push(line),
   });
 
-  assert.equal(ghCalls.length, 1);
+  assert.equal(viewCalls.length, 1);
   assert.equal(usageCalls.length, 2);
   assert.deepEqual(checks, [15_000]);
   assert.deepEqual(printed, [JSON.stringify({ type: "timeout" })]);

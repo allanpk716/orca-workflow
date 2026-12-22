@@ -108,7 +108,7 @@ export function parseRoutes(text, { complete = true } = {}) {
     if (missing.length > 0) throw new Error(`missing route: ${missing.join(", ")}`);
     if (parsed.reportInterval === null) throw new Error("missing route: report_interval");
   }
-  parsed.watchInterval ??= "30s";
+  parsed.watchInterval ??= "60s";
   return parsed;
 }
 export function isReportInterval(value) {
@@ -134,7 +134,7 @@ function formatRoutesText(preset, routes) {
     `# Route preset: ${preset}`,
     ...ROUTE_STAGES.map((stage) => `${stage} = ${formatRoute(routes[stage])}`),
     "report_interval = 30m",
-    "watch_interval = 30s",
+    "watch_interval = 60s",
     "",
   ].join("\n");
 }
@@ -3660,7 +3660,7 @@ function runningLines(flow, now, width, color, showCoordinator = true) {
   return lines;
 }
 
-export function renderWatch(model, { now = Date.now(), interval = "30s", color = false, columns } = {}) {
+export function renderWatch(model, { now = Date.now(), interval = "60s", color = false, columns } = {}) {
   const width = Number.isFinite(columns) && columns > 0 ? Math.min(columns, WATCH_WIDTH_LIMIT) : WATCH_WIDTH_LIMIT;
   const lines = [paint(truncateDisplay(`Watch ${watchClock(now)} · 每 ${interval} 刷新`, width), ANSI_COLORS.grey, color)];
   const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);

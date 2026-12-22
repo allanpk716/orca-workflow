@@ -540,7 +540,7 @@ test("renderWatch keeps a human-ticket order hint visible on narrow screens", ()
   });
   const lines = renderWatch(model, { now: sampleNow, color: false, columns: 40 });
   assert.deepEqual(lines, [
-    "Watch 13:40:05 · 每 30s 刷新",
+    "Watch 13:40:05 · 每 60s 刷新",
     "",
     "【需要你处理 1】",
     truncateDisplay(`1. ${label}`, 40),
@@ -561,7 +561,7 @@ test("renderWatch does not repeat a short human-ticket order hint in the label",
     }],
   }), { now: sampleNow, color: false, columns: 40 });
   assert.deepEqual(lines, [
-    "Watch 13:40:05 · 每 30s 刷新",
+    "Watch 13:40:05 · 每 60s 刷新",
     "",
     "【需要你处理 1】",
     `1. ${label}`,
@@ -580,7 +580,7 @@ test("renderWatch keeps a ready Flow's completion wording whole at 40 columns", 
     }],
   }), { now: sampleNow, color: false, columns: 40 });
   assert.deepEqual(lines, [
-    "Watch 13:40:05 · 每 30s 刷新",
+    "Watch 13:40:05 · 每 60s 刷新",
     "",
     "【需要你处理 1】",
     "1. #60 已完成 · 只差合并",

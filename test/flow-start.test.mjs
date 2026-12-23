@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
+import { chmodSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { adoptPlan, runStart } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-start-state-"));
 process.env.XDG_STATE_HOME = testState;
+let fakeRepoSequence = 0;
+
+function makeGithub({ issues = [] } = {}) {
+  const github = fakeGithub({ owner: "example", name: `repo${++fakeRepoSequence}`, issues });
+  const ghCalls = [];
+  const gh = async (args, options = {}) => {
+    ghCalls.push(args);
+    return github.gh(args, options);
+  };
+  gh.fetch = github.fetch;
+  return { github, gh, ghCalls };
+}
 
 function issue(labels, state = "OPEN") {
   return { number: 12, state, labels, title: "Existing issue", url: "https://example.test/issues/12" };
@@ -59,12 +73,12 @@ test("start feature/fix/adopt 未选 Tracker 时拒绝且不产生 Tracker 副�
     assert.deepEqual(lines, [
       "本仓库还没选 Tracker（GitHub 还是文件 Tracker），请先选：",
       "当前 Tracker：未设置",
-      "1. 本仓库用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files",
-      "2. 本仓库用 GitHub → /flow tracker github",
-      "3. 所有仓库默认用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files --global",
-      "4. 所有仓库默认用 GitHub → /flow tracker github --global",
+      "1. 本仓库用文件 Tracker（不用 GitHub） → /flow tracker files",
+      "2. 本仓库用 GitHub（推荐） → /flow tracker github",
+      "3. 所有仓库默认用文件 Tracker（不用 GitHub） → /flow tracker files --global",
+      "4. 所有仓库默认用 GitHub（推荐） → /flow tracker github --global",
     ]);
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, [{ tool: "git", args: ["remote", "get-url", "origin"] }]);
   }
 });
 
@@ -117,18 +131,13 @@ test("adoptPlan：非法 kind → refuse", () => {
 });
 
 test("GitHub adopt labels one issue with comma-separated labels", async () => {
-  const ghCalls = [];
   const launches = [];
   const existingIssue = {
     ...issue(["bug"]),
     body: "正文",
     comments: [],
   };
-  const gh = async (args) => {
-    ghCalls.push(args);
-    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(existingIssue);
-    return "";
-  };
+  const { gh, ghCalls } = makeGithub({ issues: [existingIssue] });
   const git = async (args) => {
     if (args[0] === "remote" && args[1] === "get-url") return "https://github.com/example/repo.git\n";
     if (args[0] === "symbolic-ref") return "refs/remotes/origin/HEAD\n";
@@ -137,13 +146,8 @@ test("GitHub adopt labels one issue with comma-separated labels", async () => {
     return "";
   };
   const originalLog = console.log;
-  const originalWrite = process.stdout.write.bind(process.stdout);
   const lines = [];
   console.log = (...values) => lines.push(values.map(String).join(" "));
-  process.stdout.write = (value) => {
-    lines.push(String(value));
-    return true;
-  };
   try {
     await runStart("adopt", ["12"], {
       trackerSetting: { kind: "github", scope: "local" },
@@ -156,7 +160,6 @@ test("GitHub adopt labels one issue with comma-separated labels", async () => {
     });
   } finally {
     console.log = originalLog;
-    process.stdout.write = originalWrite;
   }
 
   assert.deepEqual(
@@ -167,33 +170,29 @@ test("GitHub adopt labels one issue with comma-separated labels", async () => {
   assert.equal(lines.includes("Issue: https://example.test/issues/12"), true);
 });
 
-test("GitHub 写成功后缓存作废失败不把写当失败", async () => {
-  const ghCalls = [];
+test("GitHub 写成功后快照标脏失败不把写当失败", async () => {
   const launches = [];
   const existingIssue = {
     ...issue(["bug"]),
     body: "正文",
     comments: [],
   };
-  const gh = async (args) => {
-    ghCalls.push(args);
-    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(existingIssue);
-    return "";
+  const { gh: githubGh, github, ghCalls } = makeGithub({ issues: [existingIssue] });
+  const cacheDirectory = path.join(testState, "orca-workflow", "status-cache");
+  const gh = async (args, options = {}) => {
+    if (args[0] === "issue" && args[1] === "edit") chmodSync(cacheDirectory, 0o500);
+    return githubGh(args, options);
   };
+  gh.fetch = githubGh.fetch;
   const git = async (args) => {
-    if (args[0] === "rev-parse" && args[1] === "--git-common-dir") throw new Error("cache key failed");
+    if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
     if (args[0] === "worktree" && args[1] === "list")
       return "worktree /worktrees/flow-12\nbranch refs/heads/flow-12\n";
     return "";
   };
   const originalLog = console.log;
-  const originalWrite = process.stdout.write.bind(process.stdout);
   const lines = [];
   console.log = (...values) => lines.push(values.map(String).join(" "));
-  process.stdout.write = (value) => {
-    lines.push(String(value));
-    return true;
-  };
   try {
     await runStart("adopt", ["12"], {
       trackerSetting: { kind: "github", scope: "local" },
@@ -204,8 +203,8 @@ test("GitHub 写成功后缓存作废失败不把写当失败", async () => {
       preflight: async () => ({ routes: { routes: {} }, root: "/repo", text: "Routes\n" }),
     });
   } finally {
+    chmodSync(cacheDirectory, 0o700);
     console.log = originalLog;
-    process.stdout.write = originalWrite;
   }
 
   assert.deepEqual(

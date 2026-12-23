@@ -585,7 +585,7 @@ test("补建人工票时写回票链接；已有同名票不重复建票", async
     collect: async () => snapshot({ tickets: [] }),
   });
   assert.deepEqual(created, { ticket: 61, say: "已建人工票 #61，Flow 会等它完成后再审查一轮" });
-  assert.deepEqual(ghCalls.at(-1), [
+  assert.deepEqual(ghCalls.filter((args) => !["auth", "repo"].includes(args[0])).at(-1), [
     "issue", "comment", "7", "--body",
     "<!-- flow:gate round=3 choice=t1 -->\n人工票：https://example.test/issues/61",
   ]);
@@ -597,7 +597,7 @@ test("补建人工票时写回票链接；已有同名票不重复建票", async
   });
   assert.deepEqual(reused, { ticket: 60, say: "人工票已存在：#60，Flow 继续等它完成" });
   assert.equal(ghCalls.some((args) => args[1] === "create"), false);
-  assert.deepEqual(ghCalls.at(-1), [
+  assert.deepEqual(ghCalls.filter((args) => !["auth", "repo"].includes(args[0])).at(-1), [
     "issue", "comment", "7", "--body",
     "<!-- flow:gate round=3 choice=t1 -->\n人工票：https://example.test/issues/60",
   ]);
@@ -639,7 +639,7 @@ test("Gate 选人工选项时已有同名票不重复建票，并把已有票链
     "t1",
     "--json",
   ]]);
-  assert.deepEqual(ghCalls, [
+  assert.deepEqual(ghCalls.filter((args) => !["auth", "repo"].includes(args[0])), [
     [
       "issue", "comment", "7", "--body",
       "<!-- flow:gate round=3 choice=t1 -->\n" +

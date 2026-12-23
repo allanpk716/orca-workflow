@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { statusFlows } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
@@ -17,6 +18,7 @@ const runShow = json("orca-run-show-flow.json");
 const terminals = json("orca-terminal-list-flow.json");
 const testState = trackedMkdtempSync(join(tmpdir(), "flow-rebase-state-"));
 process.env.XDG_STATE_HOME = testState;
+let fakeRepoSequence = 0;
 
 test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断", async () => {
   const root = realpathSync(trackedMkdtempSync(join(tmpdir(), "flow-rebase-")));
@@ -26,6 +28,7 @@ test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断",
     execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe", env }).toString();
   try {
     execFileSync("git", ["init", "-q", "-b", "main", main], { stdio: "pipe", env });
+    sh(main, "remote", "add", "origin", "https://github.com/example/rebase.git");
     sh(main, "config", "user.email", "t@t");
     sh(main, "config", "user.name", "t");
     writeFileSync(join(main, "f"), "base\n");
@@ -49,8 +52,15 @@ test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断",
 
     const issue = {
       number: 7, title: "T", url: "u",
-      labels: [{ name: "flow:fix" }, { name: "flow:active" }, { name: "stage:implement" }],
+      labels: ["flow:fix", "flow:active", "stage:implement"],
     };
+    const github = fakeGithub({
+      owner: "example",
+      name: `test${++fakeRepoSequence}`,
+      issues: [issue],
+    });
+    const gh = async (args, options = {}) => github.gh(args, options);
+    gh.fetch = github.fetch;
     const io = {
       git: async (args) => sh(main, ...args),
       orca: async (command, args) => {
@@ -59,11 +69,7 @@ test("真实 git rebase 冲突中的 Flow worktree 不会被误报为已中断",
         if (command === "terminal" && args[0] === "list") return args[2] === `path:${worktree}` ? terminals : { terminals: [] };
         return {};
       },
-      gh: async (args) => {
-        if (args[0] === "issue" && args[1] === "view") return JSON.stringify(json("gh-issue-view-flow-stop.json"));
-        if (args[0] === "api") return JSON.stringify({ completed: 0, total: 0 });
-        return "[]";
-      },
+      gh,
     };
     const [line] = await statusFlows([issue], io);
     assert.equal(line.includes("Coordinator 在线"), true);

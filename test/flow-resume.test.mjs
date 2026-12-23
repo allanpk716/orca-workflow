@@ -11,6 +11,7 @@ import {
   resumeFlow,
   resumePlan,
 } from "../skills/flow/flowctl.mjs";
+import { fakeGithub } from "./helpers/fake-github.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 function json(name) {
@@ -24,6 +25,7 @@ const runShow = json("orca-run-show-flow.json");
 const workerList = json("orca-worker-list-flow.json");
 const testState = trackedMkdtempSync(join(tmpdir(), "flow-resume-state-"));
 process.env.XDG_STATE_HOME = testState;
+let fakeRepoSequence = 0;
 
 function flow(overrides = {}) {
   return {
@@ -258,12 +260,24 @@ function makeIo({
     writeFileSync(headNameFile, "refs/heads/flow-7\n");
   }
   const offlineTerminals = { terminals: [{ ...json("orca-terminal-list-flow.json").terminals[0], verdict: "exited" }] };
+  const github = fakeGithub({
+    owner: "example",
+    name: `test${++fakeRepoSequence}`,
+    issues: [{ ...issue, labels: issue.labels.map((label) => label.name) }],
+    pulls: pr === null ? [] : [{ ...pr, labels: [], headBranch: "flow-7" }],
+  });
+  const gh = async (args, options = {}) => {
+    if (args[0] !== "auth" && args[0] !== "repo") record("gh", args[0], args);
+    return github.gh(args, options);
+  };
+  gh.fetch = github.fetch;
   return {
     rebasePath,
     cleanup: () => {
       if (rebasePath !== null) rmSync(rebasePath, { recursive: true, force: true });
     },
     calls,
+    github,
     trackerSetting: { kind: "github", scope: "global" },
     preflight: async () => {
       record("preflight", "preflight", []);
@@ -283,15 +297,10 @@ function makeIo({
       if (command === "worktree" && args[0] === "create") created = true;
       return {};
     },
-    gh: async (args) => {
-      record("gh", args[0], args);
-      if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
-      if (args[0] === "pr" && args[1] === "list") return JSON.stringify(pr === null ? [] : [pr]);
-      if (args[0] === "pr" && args[1] === "view") return JSON.stringify(pr);
-      return "";
-    },
+    gh,
     git: async (args) => {
       record("git", args[0], args);
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "origin") return `${github.state.origin}\n`;
       if (args[0] === "worktree" && args[1] === "list") {
         if (rebase) return `worktree ${WORKTREE}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`;
         return worktree !== null || created ? `worktree ${WORKTREE}\nbranch refs/heads/flow-7\n` : "";
@@ -353,6 +362,8 @@ test("resumeFlow：preflight 未带文本时读取实际 Route table", async () 
 
 test("resumeFlow 未选 Tracker 时拒绝且不产生 Tracker 副作用", async () => {
   const io = makeIo();
+  const githubOrigin = io.git;
+  io.git = async (args) => (args[0] === "remote" ? "" : githubOrigin(args));
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
   const lines = [];
@@ -386,10 +397,9 @@ test("resumeFlow：ready 且 PR 冲突时补查 mergeable 并去掉 flow:ready",
     issue, pr: { number: 9, url: "https://example.test/pull/9", state: "OPEN", mergeable: "CONFLICTING" },
   });
   const lines = await resumeFlow(7, io);
-  assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.args[1] === "view").map(commandText), [
-    "gh issue view 7 --json labels,state,body,title,url,comments",
-    "gh pr view 9 --json number,url,state,isDraft,mergeable,statusCheckRollup",
-  ]);
+  assert.equal(io.calls.some((call) => call.tool === "gh" && ["view", "list"].includes(call.args[1])), false);
+  assert.equal(io.github.requests.some((request) =>
+    request.kind === "graphql" && String(request.query ?? "").includes("pullRequest(number:")), true);
   assert.deepEqual(io.calls.filter((call) => call.tool === "gh" && call.args[1] === "edit").map(commandText), [
     "gh issue edit 7 --add-label flow:active --remove-label flow:ready",
   ]);

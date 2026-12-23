@@ -33,7 +33,7 @@ export function trackerSettingLabel(setting) {
   return `当前 Tracker：${trackerDisplayName(setting.kind)}（${setting.scope === "local" ? "本仓库" : "全局"}）`;
 }
 
-export function trackerMenu(setting) {
+export function trackerMenu(setting, { recommendGithub = false } = {}) {
   const options = [
     { number: 1, text: "本仓库用文件 Tracker（不用 GitHub）", command: "/flow tracker files", recommendsFiles: true },
     { number: 2, text: "本仓库用 GitHub", command: "/flow tracker github", recommendsFiles: false },
@@ -49,7 +49,7 @@ export function trackerMenu(setting) {
     title: trackerSettingLabel(setting),
     items: options.map(({ recommendsFiles, ...item }) => ({
       ...item,
-      recommended: recommendsFiles === true,
+      recommended: recommendGithub ? recommendsFiles === false : recommendsFiles === true,
     })),
   };
 }
@@ -75,8 +75,18 @@ export async function firstFileTrackerNumber({ cwd, git }) {
   return numbers.length === 0 ? 1 : Math.max(...numbers) + 1;
 }
 
-export function createTracker(kind, { cwd, gh, git } = {}) {
-  if (kind === "github") return githubTracker({ gh });
+export async function hasGithubRemote({ cwd, git }) {
+  const origin = await git(["remote", "get-url", "origin"], { cwd }).catch(() => "");
+  return /(?:^|@|\/\/)github\.com(?:$|[/:])/i.test(String(origin).trim());
+}
+
+export function createTracker(kind, { cwd, gh, git, fetch, offline = false, now } = {}) {
+  if (kind === "github") {
+    const resolveGit = typeof git === "function" && cwd !== undefined && cwd !== null
+      ? (args, options = {}) => git(args, { cwd, ...options })
+      : git;
+    return githubTracker({ gh, git: resolveGit, fetch, offline, ...(now === undefined ? {} : { now }) });
+  }
   if (kind === "files") {
     if (typeof git !== "function") throw new TypeError("files tracker needs a git function");
     return filesTracker({

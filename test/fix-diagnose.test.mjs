@@ -345,8 +345,8 @@ test("malformed review markers are ignored", () => {
   assert.deepEqual(parseReviewMarkers(bodies.map((body) => ({ body }))), []);
 });
 
-test("gh issue view JSON → Flow snapshot fields", () => {
-  const flow = flowFromIssue(7, json("gh-issue-view-flow.json"));
+test("GitHub issue JSON → Flow snapshot fields", () => {
+  const flow = flowFromIssue(7, json("github-issue-flow.json"));
   assert.deepEqual(flow, {
     id: 7, kind: "fix", status: "active", stage: "diagnose", diagnosis: false,
     title: "greet.mjs --times 3 只打印 2 行，不带 --times 时什么都不打印",

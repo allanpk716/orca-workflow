@@ -103,8 +103,16 @@ Worker 上限已满时，Flow 等名额空出来再派下一个 Worker 的状态
 _Avoid_: 并发池, slot, 配额, 限流失败
 
 **状态缓存**（Status cache）:
-同一台机器上 Watch、`/flow` 和面板共用的一份 GitHub 读取结果，带生成时间，过期后由一个进程刷新。只在 GitHub tracker 下存在；Coordinator 推进 Flow 时不读它。它不是 Flow 进度，丢了不损失任何信息。
-_Avoid_: 快照, snapshot（已指 Progress report 的快照）
+同一台机器上所有 GitHub 读取方（Watch、`/flow`、面板、Coordinator）共用的一份按 issue 记录的 GitHub 读取结果。每次使用前先做一次变化检测，只重读 GitHub 上变了的部分；它从不代替 GitHub 回答"现在是什么状态"。只在 GitHub tracker 下存在。它不是 Flow 进度，丢了不损失任何信息，下次读取时从 GitHub 重建。
+_Avoid_: 快照, snapshot（已指 Progress report 的快照）, 本地记录, 本地模式（那是 Local tracker）
+
+**变化检测**（Change probe）:
+读取 GitHub 之前先问一次"这个仓库的 issue/PR 自上次以来有没有变"；没变时不花 GitHub 额度，直接用状态缓存。
+_Avoid_: 轮询, poll, 心跳
+
+**自适应节流**（Adaptive throttling）:
+本机根据 GitHub 回报的整个账号剩余额度，自动拉长 Watch 等刷新的间隔；各机器不互相协调，各自按账号真实余量收敛。剩余为零时进入限流冷却。
+_Avoid_: 限速, 退避, backoff
 
 **限流冷却**（Rate-limit cooldown）:
 本机发现 GitHub 限流后，到恢复时间之前不再向 GitHub 发任何读写请求的状态；整台机器共用，各主机各自发现。它不是 Gate，也不算失败，到点自动恢复。

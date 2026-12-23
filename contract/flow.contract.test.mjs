@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { callGh, callOrca } from "../skills/flow/flowctl.mjs";
+import { callGh, callGit, callOrca } from "../skills/flow/flowctl.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
 
-const tracker = githubTracker({ gh: callGh });
+const tracker = githubTracker({ gh: callGh, git: callGit });
 const FLOW_ISSUE = 89; // 有评论、子 issue 和依赖的活跃 Flow，字段覆盖最全。
 
 test("github tracker getIssue keeps the Flow snapshot fields", async () => {

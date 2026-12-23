@@ -372,11 +372,12 @@ processes.
 |---|---|
 | Orca for Windows upgrades, but WSL still has old `orcad`/CLI versions | Orca does not automatically update the WSL-side deployment; manually deploy the Orca CLI/runtime into WSL and restart the WSL runtime |
 | Orca for Windows `/S` silent install does not take effect the first time | end the `Orca.exe` and `orca-sidecar.exe` processes, then rerun the installer with `/S` |
+| doctor warns `wsl-path-codex` (or `node`/`gh`/`git`), or codex fails with `Missing optional dependency @openai/codex-linux-x64` | WSL appends the Windows PATH, so a non-interactive shell can pick the Windows binary under `/mnt/c`; put the WSL install directory (for codex, `~/.npm-global/bin`) first on PATH, or set `[interop] appendWindowsPath=false` in `/etc/wsl.conf` |
 | non-interactive shell cannot find `orca` (`~/.orca/cli/bin` is not on PATH) | run through the Orca WSL terminal where Orca adds `~/.orca/cli/bin`, or add it to the login-shell startup file |
 | doctor or preflight reports a Route model or effort unavailable | choose a different preset/model or run `routes set` from `routes menu --json` |
 | `check_for_update_on_startup` does not take effect | it is a top-level TOML key and must stay before the first `[table]` |
 
-Last verified: 2026-12-21, Ubuntu 24.04 (fresh distro Ubuntu-24.04-3 on train3060), Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 7407e86 (Flow #84 branch; recheck after review fixes — Bootstrap to preflight ok, README Step 12 example verified verbatim, minimal toy Flow; findings in ADR 0006).
+Last verified: 2026-12-23, Ubuntu 24.04 on NUC10 and train3060, Orca for Windows 1.4.316, codex 0.164.0, orca-workflow 71c95cb (L0 740/740, doctor, preflight, file Tracker smoke `npm run file-smoke` passed on both; Flow panel plugin v0.4.0 read WSL Flows; findings in ADR 0006).
 
 ### Uninstall
 
@@ -495,6 +496,14 @@ tagged:
 ```sh
 orca plugin install allanpk716/flow-orca-plugin   # first install asks for --approve <fingerprint>
 ```
+
+On Windows, install the plugin in Orca for Windows (from cmd or PowerShell,
+not inside WSL). From plugin v0.4.0 it also lists the projects of every
+connected WSL2 host and reads their status by running
+`flowctl status --json` inside that distribution through `wsl.exe`, so the
+Step 3 install in WSL is all it needs; no Windows-side copy of
+orca-workflow is required. A WSL host that Orca has not connected shows a
+"未连接" notice until Orca reconnects it.
 
 The terminal Watch tab is not replaced by the panel. Mobile Orca cannot show
 plugin panels, so on a phone keep watching progress with `/flow watch` in the

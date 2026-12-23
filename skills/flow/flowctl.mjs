@@ -3512,6 +3512,33 @@ export async function collectStatus({
   return renderStatusText(await statusModel(io), { numbered: renderNumbered });
 }
 
+export async function runStatusCommand(args = [], {
+  status = statusModel,
+  version = versionLabel,
+  text = collectStatus,
+  print = console.log,
+  printError = console.error,
+  setExitCode = (code) => {
+    process.exitCode = code;
+  },
+  ...io
+} = {}) {
+  if (args.length === 1 && args[0] === "--json") {
+    try {
+      const model = await status({ ...io, cleanup: false, cwd: process.cwd() });
+      const flowctlVersion = await version();
+      print(JSON.stringify({ ...model, flowctlVersion }, null, 2));
+    } catch (error) {
+      printError(error.message);
+      setExitCode(error?.code === "github_cooldown" ? 75 : 1);
+    }
+    return;
+  }
+  if (args[0] === "--json") throw new Error("usage: flowctl status [--json]");
+  const lines = await text(io);
+  for (const line of lines) print(line);
+}
+
 function emptyStatusModel(cooldown = null) {
   return {
     actions: [],
@@ -5297,7 +5324,7 @@ async function runCli() {
       }
       console.log(JSON.stringify(action));
     },
-    status: () => printLines(collectStatus()),
+    status: () => runStatusCommand(process.argv.slice(3)),
     stop: () =>
       printLines(first === "watch" ? stopWatch() : stopFlows(first === undefined ? null : flowIdArgument(first))),
     watch: () => (first === "start" ? printLines(startWatch()) : runWatchLoop()),

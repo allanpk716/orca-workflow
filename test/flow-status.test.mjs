@@ -17,6 +17,7 @@ import {
   parseRoutes,
   renderStatusText,
   runIssueCommand,
+  runStatusCommand,
   statusFlows,
   statusModel,
   stopFlows,
@@ -344,6 +345,64 @@ test("statusModel：冷却中没有快照时返回冷却信息并渲染顶部横
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;
   }
+});
+
+test("status --json 输出 statusModel 加版本号", async () => {
+  const io = makeIo();
+  const model = await statusModel({ ...io, cleanup: false, cwd: process.cwd() });
+  const statusOptions = [];
+  const stdout = [];
+  const stderr = [];
+  const exitCodes = [];
+
+  await runStatusCommand(["--json"], {
+    ...io,
+    status: async (options) => {
+      statusOptions.push(options);
+      return model;
+    },
+    version: async () => "orca-workflow test",
+    print: (line) => stdout.push(line),
+    printError: (line) => stderr.push(line),
+    setExitCode: (code) => exitCodes.push(code),
+  });
+
+  assert.deepEqual(statusOptions, [{ ...io, cleanup: false, cwd: process.cwd() }]);
+  assert.deepEqual(stdout, [JSON.stringify({ ...model, flowctlVersion: "orca-workflow test" }, null, 2)]);
+  assert.deepEqual(stderr, []);
+  assert.deepEqual(exitCodes, []);
+  const payload = JSON.parse(stdout[0]);
+  assert.equal(typeof payload.flowctlVersion, "string");
+  assert.deepEqual(payload, { ...model, flowctlVersion: "orca-workflow test" });
+});
+
+test("status --json 出错时只写 stderr 且退出码非 0", async () => {
+  const error = new Error("GitHub 限流冷却中，至 19:08 恢复");
+  error.code = "github_cooldown";
+  const stdout = [];
+  const stderr = [];
+  const exitCodes = [];
+
+  await runStatusCommand(["--json"], {
+    status: async () => {
+      throw error;
+    },
+    version: async () => "orca-workflow test",
+    print: (line) => stdout.push(line),
+    printError: (line) => stderr.push(line),
+    setExitCode: (code) => exitCodes.push(code),
+  });
+
+  assert.deepEqual(stdout, []);
+  assert.deepEqual(stderr, [error.message]);
+  assert.deepEqual(exitCodes, [75]);
+});
+
+test("status 不带 --json 时保持文本输出", async () => {
+  const io = makeIo();
+  const stdout = [];
+  await runStatusCommand([], { ...io, print: (line) => stdout.push(line) });
+  assert.deepEqual(stdout, await collectStatus(io));
 });
 
 test("renderStatusText 冷却中在横幅下显示 GitHub 数据年龄", () => {

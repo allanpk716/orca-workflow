@@ -8,7 +8,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { filesTracker, withLock } from "../skills/flow/tracker-files.mjs";
+import { filesTracker, isLockRenameContention, withLock } from "../skills/flow/tracker-files.mjs";
 import { fakeGithub } from "./helpers/fake-github.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
@@ -309,6 +309,18 @@ test("file tracker lock: a reclaimer that grabs a replaced lock puts it back and
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("file tracker lock: NTFS rename errors are contention only when the lock exists", () => {
+  assert.equal(isLockRenameContention("EPERM", true), true);
+  assert.equal(isLockRenameContention("EACCES", true), true);
+  assert.equal(isLockRenameContention("EEXIST", true), true);
+  assert.equal(isLockRenameContention("ENOTEMPTY", true), true);
+
+  assert.equal(isLockRenameContention("EPERM", false), false);
+  assert.equal(isLockRenameContention("EPERM", null), false);
+  assert.equal(isLockRenameContention("EEXIST", false), false);
+  assert.equal(isLockRenameContention("EIO", true), false);
 });
 
 test("file tracker lock: release never removes a lock owned by someone else", async () => {

@@ -63,18 +63,36 @@ const sameLock = (held, taken) =>
     ? held.token === taken.token
     : taken.token === null && held.mtimeMs === taken.mtimeMs;
 
+const LOCK_RENAME_CONTENTION_CODES = new Set(["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"]);
+
+export function isLockRenameContention(code, lockExists) {
+  return lockExists === true && LOCK_RENAME_CONTENTION_CODES.has(code);
+}
+
+async function lockDirectoryExists(lock) {
+  try {
+    return (await fs.stat(lock)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function claimLock(root, token) {
   const lock = path.join(root, "lock");
   const claim = path.join(root, `lock.claim-${randomUUID()}`);
   await fs.mkdir(claim);
   await fs.writeFile(path.join(claim, LOCK_TOKEN_FILE), token);
   try {
-    // token 随锁一起原子出现；已存在的空 lock 目录（旧版本残留）会被整体替换。
+    // token 随锁一起原子出现；POSIX 可替换空 lock，Windows/NTFS 会视为竞争并等超时回收。
     await fs.rename(claim, lock);
     return true;
   } catch (error) {
     await fs.rm(claim, { recursive: true, force: true });
-    if (error.code === "EEXIST" || error.code === "ENOTEMPTY") return false;
+    // EEXIST/ENOTEMPTY 本身证明 rename 当时目标已存在；释放竞态下 stat 可能已看不到它。
+    const lockExisted = error.code === "EEXIST" || error.code === "ENOTEMPTY"
+      ? true
+      : await lockDirectoryExists(lock);
+    if (isLockRenameContention(error.code, lockExisted)) return false;
     throw error;
   }
 }

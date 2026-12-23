@@ -9,6 +9,8 @@ import {
   parseVersionTag,
   judgeNodeVersion,
   judgePlatform,
+  isWsl,
+  judgeWslCommandPaths,
   judgeHomeEnv,
   judgeFlowSkill,
   judgeRoutes,
@@ -86,6 +88,34 @@ test("judgePlatform warns only on native Windows", () => {
   const win = judgePlatform("win32", "10.0");
   assert.equal(win.status, "warn");
   assert.match(win.fix, /WSL2/);
+});
+
+test("isWsl only detects Linux Microsoft releases", () => {
+  assert.equal(isWsl("linux", "5.15.167.4-microsoft-standard-WSL2"), true);
+  assert.equal(isWsl("linux", "6.8.0-Microsoft"), true);
+  assert.equal(isWsl("linux", "6.8.0-1017-azure"), false);
+  assert.equal(isWsl("darwin", "24.1.0"), false);
+  assert.equal(isWsl("win32", "10.0-microsoft"), false);
+});
+
+test("judgeWslCommandPaths warns only for WSL commands under /mnt", () => {
+  const paths = {
+    codex: "/mnt/c/Users/example/npm/codex",
+    node: "/usr/bin/node",
+    gh: null,
+    git: "/mnt/c/Program Files/Git/cmd/git",
+  };
+  const warnings = judgeWslCommandPaths("linux", "5.15.167.4-microsoft-standard-WSL2", paths);
+
+  assert.deepEqual(warnings.map((result) => result.id), ["wsl-path-codex", "wsl-path-git"]);
+  assert.equal(warnings[0].status, "warn");
+  assert.match(warnings[0].summary, /codex 解析到 Windows 版 \/mnt\/c\//);
+  assert.match(warnings[0].fix, /appendWindowsPath=false/);
+  assert.deepEqual(judgeWslCommandPaths("darwin", "24.1.0", paths), []);
+  assert.deepEqual(
+    judgeWslCommandPaths("linux", "5.15.167.4-microsoft-standard-WSL2", { codex: "/usr/bin/codex" }),
+    [],
+  );
 });
 
 test("judgeHomeEnv fires on win32 without HOME (USERPROFILE is irrelevant to flowctl)", () => {

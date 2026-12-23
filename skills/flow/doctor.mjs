@@ -5,7 +5,7 @@
 // 刻意独立成文件: 不改 flowctl.mjs，也不计入 test/budget.mjs 的 CODE_FILES（见 docs/adr/0012）。
 
 import fs from "node:fs/promises";
-import { lstatSync, existsSync, realpathSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -45,6 +45,24 @@ export function judgePlatform(platform, release = "") {
       "官方支持路线是 WSL2（README “Windows (WSL2)”）；原生复制安装可用，但 flowctl preflight 会因非软链而失败",
     );
   return ok("platform", `${platform} ${release}`.trim());
+}
+
+export function isWsl(platform, release = "") {
+  return platform === "linux" && /microsoft/i.test(String(release));
+}
+
+export function judgeWslCommandPaths(platform, release, paths = {}) {
+  if (!isWsl(platform, release)) return [];
+  return Object.entries(paths).flatMap(([command, resolvedPath]) => {
+    if (typeof resolvedPath !== "string" || !resolvedPath.startsWith("/mnt/")) return [];
+    return [
+      warn(
+        `wsl-path-${command}`,
+        `WSL 里 ${command} 解析到 Windows 版 ${resolvedPath}`,
+        "请把 WSL 原生安装的目录放到 PATH 前面，或在 /etc/wsl.conf 设 [interop] appendWindowsPath=false",
+      ),
+    ];
+  });
 }
 
 // flowctl 全程只认 HOME（routesFilePath、install、技能目录），Windows 的 USERPROFILE 不被识别；
@@ -196,6 +214,23 @@ function run(command, args, { timeout = 30_000, cwd } = {}) {
   return { code: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
+function commandPath(command, pathValue = process.env.PATH) {
+  for (const directory of String(pathValue ?? "").split(path.delimiter)) {
+    if (directory === "") continue;
+    for (const suffix of ["", ".exe"]) {
+      const candidate = path.join(directory, `${command}${suffix}`);
+      if (!existsSync(candidate)) continue;
+      try {
+        accessSync(candidate, fsConstants.X_OK);
+        return candidate;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
 // 与 flowctl 的 routesFilePath 逐字同口径（FLOW_ROUTES_FILE > XDG_CONFIG_HOME > $HOME/.config）。
 function routesPath() {
   if (process.env.FLOW_ROUTES_FILE) return process.env.FLOW_ROUTES_FILE;
@@ -252,6 +287,11 @@ async function collectResults() {
   results.push(judgeNodeVersion(process.version));
   const homeWarning = judgeHomeEnv(process.platform, Boolean(process.env.HOME));
   if (homeWarning !== null) results.push(homeWarning);
+  if (isWsl(process.platform, os.release())) {
+    const paths = {};
+    for (const command of ["codex", "node", "gh", "git"]) paths[command] = commandPath(command);
+    results.push(...judgeWslCommandPaths(process.platform, os.release(), paths));
+  }
 
   const gitVersion = run("git", ["--version"]);
   if (gitVersion === null || gitVersion.code !== 0)

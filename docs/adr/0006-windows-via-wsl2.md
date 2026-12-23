@@ -116,3 +116,36 @@ Step 12 补测：首轮的 codex 配置是从旧发行版整份复制的，随�
 另记（harness 现象，不计 README 缺陷）：非交互 `bash -lc` 不加载 nvm（Ubuntu
 `.bashrc` 非交互早退）；codex 0.164.0 提示 PATH 上无 bubblewrap，改用内置版本，不影响运行。
 未覆盖：macOS 的 `gh` release zip 回退路径（WSL 上无法验证）。
+
+### 2026-12-23（Windows 适配评估：WSL 路线、文件 Tracker、原生 Windows 摸底、Flow 进度插件）
+
+两台机器先在 main `298a749` 上评估，再在分支 `windows-plugin-bridge`（`71c95cb`）上复测。
+
+| 机器 | Windows | WSL | Orca for Windows | node（WSL） | orca-workflow | L0（WSL） | 文件 Tracker 冒烟（`npm run file-smoke`） | 结论 |
+|---|---|---|---|---|---|---|---|---|
+| NUC10 | Windows 11 | Ubuntu 24.04（WSL2） | 1.4.316 | v22.22.1 | `298a749` → `71c95cb` | 734/734 → 740/740 | 2m22s / 2m09s 通过 | 通过 |
+| train3060 | Windows 10 22H2 | Ubuntu 24.04（WSL2） | 1.4.316 | v22.24.0 | `298a749` → `71c95cb` | 734/734 → 740/740 | 4m01s / 18m30s 通过 | 通过 |
+
+结论：WSL2 路线在最新代码上仍然可用，文件 Tracker 在 WSL 里能跑完整个 Flow（建票、实现、本地合并），
+全程不碰 GitHub。支持范围不变：Flow 只在 WSL 里执行。
+
+原生 Windows 摸底（不改变决定，只记录现状）：`statusModel`、`tracker set files`、`status` 可在原生
+Windows 跑通（Flow 进度插件读本机项目就靠它）；原生 L0 在 `298a749` 上 640–643/734 通过，失败主要来自
+CRLF、路径分隔符、测试里的 POSIX 假二进制，以及文件 Tracker 锁在 NTFS 上 rename 撞已有目录时返回 `EPERM`。
+`71c95cb` 修了其中可以低成本修的部分：`.gitattributes` 统一 LF，锁把 `EPERM`/`EACCES` 当作竞争，
+`npm test` 去掉 cmd 不认的单引号。之后原生 cmd 下 691/790 通过。
+
+同批改动：
+
+- `flowctl status --json`：输出 statusModel 加 `flowctlVersion`。Flow 进度插件 v0.4.0 在 Windows 上经
+  `wsl.exe --exec` 调用它，读取 WSL 里的 Flow（此前插件只看 Windows 本机项目，官方 WSL 用法下插件没有用处）。
+  train3060 实测插件显示了 WSL 里的 GitHub Flow 与文件 Tracker Flow。
+- doctor：在 WSL 里，`codex`/`node`/`gh`/`git` 解析到 `/mnt/` 下的 Windows 版时给出 warn。实测非交互
+  shell 下 `codex` 命中 `/mnt/c/.../npm/codex`，报 `Missing optional dependency @openai/codex-linux-x64`。
+- e2e `cleanupFileMode`：结束时注销临时仓库的 Orca project setup。此前每次 file-smoke 都会在 Orca 项目
+  列表里留下一个 `/tmp/orca-flow-file-*`。
+
+外部问题（不在本仓库修复）：NUC10 上 Orca for Windows 到 WSL 的环境桥断开，Orca 显示「启动失败」：
+`An orcad (pid …) is running in this distro but is not the recorded one`。原因是 12-21 手工部署的
+`orcad-1.4.316` 与 Orca 记录的 `orcad-active.json`（0.1.0）不一致；需要结束该 orcad 后在设置→远程主机里
+重新连接。

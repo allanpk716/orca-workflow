@@ -692,6 +692,16 @@ export async function cleanupFileMode(context) {
     });
   }
   if (context.root) {
+    await step("unregister Orca repo", async () => {
+      const setups = await orca(["project", "setups", "--json"], { timeout: 120_000 });
+      const setup = (setups.setups ?? []).find((entry) => entry.path === context.root);
+      if (setup === undefined) return;
+      await orca([
+        "project", "setup-delete", "--setup", setup.id, "--force", "--json",
+      ], { timeout: 120_000 });
+    });
+  }
+  if (context.root) {
     await step("remove temporary repository", () => fs.rm(context.root, { recursive: true, force: true }));
   }
   await step("remove Route file", () => removeRoutesFile(context.routes));

@@ -57,7 +57,7 @@ Every other command below must answer: "not implemented yet".
   - Run `node <this skill directory>/flowctl.mjs issue close <N> [--reason <reason>] [--comment "<text>"]`.
   - Relay its output verbatim, then end this conversation turn.
 - `/flow`: show the Next steps list.
-  - Run `node <this skill directory>/flowctl.mjs status`.
+  - Run `node <this skill directory>/flowctl.mjs status [--json]`; `--json` outputs the machine-readable status model.
   - Relay its output verbatim.
   - The list follows the 建议顺序: query failures first, then gates/human/design
     work, interrupted or broken PRs, merge, cleanup, and checks; the same tier

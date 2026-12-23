@@ -249,6 +249,7 @@ test("flowctl CLI：冷却错误只输出一行文案并退出 75", () => {
     writeFileSync(gitConfig, "[flow]\n\ttracker = github\n");
     const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
     const result = spawnSync(process.execPath, [flowctl, "issue", "show", "7"], {
+      cwd: state,
       encoding: "utf8",
       env: {
         ...process.env,

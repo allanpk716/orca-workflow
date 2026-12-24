@@ -18,6 +18,7 @@ import {
 } from "./tracker.mjs";
 import { githubCooldownMessage, readGithubCooldown } from "./tracker-github.mjs";
 import { readGithubBudget, throttledInterval } from "./github-api.mjs";
+import { runPluginCommand, runUpgradeCommand, runVersionCommand, versionOverview } from "./upgrade.mjs";
 import { flowStateDir } from "./state.mjs";
 
 export { flowStateDir };
@@ -2033,7 +2034,7 @@ export function verifyRunnerPrompt(repoRoot, commands) {
 
 // Adapter layer. All orca/gh calls are collected here.
 
-function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
+export function runProcess(file, args, { input, env, cwd, timeoutMs = 60_000 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(file, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     const output = { stdout: "", stderr: "", code: null, signal: null, error: null };
@@ -2087,7 +2088,9 @@ async function capture(file, args, options = {}) {
   });
   if (run.error) throw new Error(`${invocation} failed: ${run.error.message}`);
   if (run.code === 0) return run.stdout;
-  throw new Error(processDetail(run) || `${invocation} failed (exit ${run.code})`);
+  const error = new Error(processDetail(run) || `${invocation} failed (exit ${run.code})`);
+  error.exitCode = run.code;
+  throw error;
 }
 
 export async function callOrca(command, args, options = {}) {
@@ -2098,6 +2101,8 @@ export async function callOrca(command, args, options = {}) {
   if (response?.ok === true) return response.result;
   const error = new Error(response?.error?.message || processDetail(run) || `${invocation} failed (exit ${run.code})`);
   error.code = response?.error?.code;
+  error.data = response?.error?.data;
+  error.exitCode = run.code;
   throw error;
 }
 
@@ -2862,7 +2867,7 @@ async function reserveDispatchSlot({ flowId, worktree, workerLimit }) {
   }
 }
 
-function globalOrcaEnv() {
+export function globalOrcaEnv() {
   const env = { ...process.env };
   delete env.ORCA_TERMINAL_HANDLE;
   return env;
@@ -3611,34 +3616,52 @@ export async function statusModel({
   now = Date.now,
   readRoutes = readAndParseRoutes,
   routes,
+  stateDir,
+  platform,
+  release,
 } = {}) {
+  const updates = await statusUpdates({ orca, git, now, stateDir, platform, release });
   const setting = trackerSetting === undefined ? await readTrackerSetting({ cwd, git }) : trackerSetting;
   if (setting === null) {
     const actions = trackerMenuActions(await hasGithubRemote({ cwd, git }));
     actions.forEach((item, index) => {
       item.index = index + 1;
     });
-    return { ...emptyStatusModel(), actions };
+    return { ...emptyStatusModel(), actions, updates };
   }
   const selectedTracker = tracker ?? createTracker(setting.kind, { cwd, gh, git, now });
   const io = { orca, git, cleanup, globalUsage, readQueue };
   if (selectedTracker.kind === "github") {
     const cooldown = readGithubCooldown({ now });
     if (cooldown !== null) {
-      return cooldownStatusModel({ gh, git, cwd, io, cooldown: { until: cooldown.until }, now });
+      return {
+        ...(await cooldownStatusModel({ gh, git, cwd, io, cooldown: { until: cooldown.until }, now })),
+        updates,
+      };
     }
     const baseMs = await watchIntervalMs({ routes, readRoutes });
     try {
       const model = await collectStatusModel(selectedTracker, io);
-      return withGithubThrottle({ ...model, cooldown: null, cache: null }, baseMs, now);
+      return { ...withGithubThrottle({ ...model, cooldown: null, cache: null }, baseMs, now), updates };
     } catch (error) {
       if (error?.code !== "github_cooldown") throw error;
-      return cooldownStatusModel({ gh, git, cwd, io, cooldown: { until: error.until }, now });
+      return {
+        ...(await cooldownStatusModel({ gh, git, cwd, io, cooldown: { until: error.until }, now })),
+        updates,
+      };
     }
   }
 
   const model = await collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue });
-  return { ...model, cooldown: null, cache: null, throttle: null };
+  return { ...model, cooldown: null, cache: null, throttle: null, updates };
+}
+
+async function statusUpdates({ orca, git, now, stateDir, platform, release }) {
+  try {
+    return await versionOverview({ io: { orca, git, now, stateDir, platform, release } });
+  } catch {
+    return null;
+  }
 }
 
 async function collectStatusModel(selectedTracker, { orca, git, cleanup, globalUsage, readQueue }) {
@@ -3798,8 +3821,9 @@ export function renderStatusText(model, { numbered = true, now = Date.now() } = 
       : item.text.replace(/^#(\d+) /, `#$1 ${item.progress} · `);
     return item.index !== null && numbered ? `${item.index}. ${text}` : text;
   };
+  const updates = numberedUpdateItems(model);
   const actions = model.actions.filter((item) => keepsCleanupNumber(item) === false);
-  if (actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) lines.push("无需操作");
+  if (nothingToHandle(actions, model.unclaimed, updates)) lines.push("无需操作");
   if (actions.length > 0) lines.push("需要你处理：", ...actions.map(actionLine));
   const running = model.running.filter((flow) => flow.hasAction === false)
     .map((flow) => `#${flow.flowId} stage:${flow.stage ?? "?"} 票 ${ticketProgress({ tickets: flow.tickets })}` +
@@ -3824,7 +3848,36 @@ export function renderStatusText(model, { numbered = true, now = Date.now() } = 
     if (model.waiting.more > 0) lines.push(`另有 ${model.waiting.more} 个`);
   }
   lines.push(...(model.completed ?? []));
+  for (const item of updates) {
+    lines.push(numbered && item.index !== null ? `${item.index}. ${item.text}` : item.text);
+  }
   return lines;
+}
+
+function updateHintItems(updates) {
+  if (updates === null || updates === undefined) return [];
+  const items = [];
+  const targets = [
+    ["orca-workflow 有新版本", updates.workflow, false],
+    ["面板插件有新版本", updates.plugin, true],
+  ];
+  for (const [title, target, isPlugin] of targets) {
+    if (target?.upgradeCommand == null || target.newer?.length === 0) continue;
+    if (isPlugin && target.location === "windows") continue;
+    const text = `${title} ${target.latest ?? "未知"}（当前 ${target.current ?? "未知"}） → ${target.upgradeCommand}`;
+    items.push({ text, command: target.upgradeCommand, ...splitActionText(text) });
+  }
+  return items;
+}
+
+function numberedUpdateItems(model) {
+  const items = updateHintItems(model.updates);
+  if (items.length === 0) return items;
+  let next = 1;
+  for (const item of [...(model.actions ?? []), ...(model.unclaimed?.items ?? [])]) {
+    if (item?.index != null && Number.isInteger(item.index)) next = Math.max(next, item.index + 1);
+  }
+  return items.map((item, offset) => ({ ...item, index: next + offset }));
 }
 
 const localTime = (value = Date.now()) => new Date(value).toLocaleString("sv-SE", { hour12: false });
@@ -3978,7 +4031,8 @@ export function renderWatch(model, { now = Date.now(), interval = "60s", color =
   const grey = (text) => paint(truncateDisplay(text, width), ANSI_COLORS.grey, color);
   const group = (title, count, code) => [paint(truncateDisplay(`【${title} ${count}】`, width), code, color)];
   const groups = [];
-  if (model.actions.length === 0 && model.unclaimed.items.length === 0 && model.unclaimed.error === null) {
+  const updates = numberedUpdateItems(model);
+  if (nothingToHandle(model.actions, model.unclaimed, updates)) {
     groups.push(["无需操作"]);
   }
   if (model.actions.length > 0) {
@@ -4023,8 +4077,21 @@ export function renderWatch(model, { now = Date.now(), interval = "60s", color =
     if (model.waiting.more > 0) body.push(grey(`另有 ${model.waiting.more} 个`));
     groups.push(body);
   }
+  if (updates.length > 0) {
+    const body = [paint(truncateDisplay("【可升级】", width), ANSI_COLORS.yellow, color)];
+    for (const item of updates) {
+      body.push(paint(truncateDisplay(numberedLabel(item), width), null, color));
+      body.push(paint(truncateDisplay(`   → ${item.command}`, width), null, color));
+    }
+    groups.push(body);
+  }
   for (const body of groups) lines.push("", ...body);
   return lines;
+}
+
+function nothingToHandle(actions, unclaimed, updates) {
+  return actions.length === 0 && unclaimed.items.length === 0
+    && unclaimed.error === null && updates.length === 0;
 }
 
 export async function watchStatus({
@@ -5337,7 +5404,9 @@ async function runCli() {
     exec: () => runExec(flowIdArgument(first), rest[0]),
     wait: () => runWait(first, parseWaitOptions(rest)),
     verify: () => runVerify(first),
-    version: async () => console.log(await versionLabel()),
+    version: () => runVersionCommand(process.argv.slice(3)),
+    upgrade: () => runUpgradeCommand(process.argv.slice(3)),
+    plugin: () => runPluginCommand(process.argv.slice(3)),
   };
   if (!Object.hasOwn(commands, command)) {
     const help = ["--help", "-h", "help"].includes(command),

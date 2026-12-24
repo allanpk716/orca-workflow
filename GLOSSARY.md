@@ -133,3 +133,19 @@ _Avoid_: 退化
 **取舍**（Tradeoff）:
 审查 Worker 提出、必须由人拍板的一个问题：先交代背景，再给出几个选项，每个选项注明类型（改代码 / 不改 / 人工）、要做什么和代价，最后写审查者倾向哪个。它不是 Finding，修复 Worker 不能自己决定。用户选定后，同一件事在本 Flow 的后续轮次里不再提出。
 _Avoid_: tradeoff question, 权衡项, 待决事项
+
+**面板插件**（Panel plugin）:
+flow-orca-plugin：Orca 侧边栏里只读显示多个仓库 Flow 状态的插件。它是独立仓库，有自己的发布版本，和 orca-workflow 分开升级。
+_Avoid_: flow orca 插件, 扩展, extension
+
+**发布版本**（Release tag）:
+仓库远端形如 `vX.Y.Z` 的 tag；"最新版本"指其中按 semver 最大的一个。orca-workflow 和面板插件各有各的发布版本；GitHub Release 不算数。
+_Avoid_: release, 发行版
+
+**开发检出**（Development checkout）:
+HEAD 里有还没进入任何发布版本的提交的 orca-workflow 检出，例如正在开发的 main。升级命令不动它，由人自己管理。
+_Avoid_: dev 环境, 开发版
+
+**升级**（Upgrade）:
+把本机的 orca-workflow 检出或面板插件换到某个发布版本；指定更旧的版本就是回退。只由用户发起：Flow 只提示有新版本，从不自动升级。
+_Avoid_: update, 更新, 同步

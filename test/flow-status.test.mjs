@@ -328,7 +328,9 @@ test("statusModel：冷却中没有快照时返回冷却信息并渲染顶部横
     );
     const io = makeIo();
     const model = await statusModel({ ...io, cleanup: false });
-    assert.deepEqual(model, {
+    const { updates, ...modelWithoutUpdates } = model;
+    assert.deepEqual(Object.keys(updates), ["workflow", "plugin"]);
+    assert.deepEqual(modelWithoutUpdates, {
       actions: [],
       running: [],
       unclaimed: { items: [], more: 0, mergeFirst: [], error: null },

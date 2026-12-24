@@ -4,9 +4,8 @@
 
 1. `/flow <description>` 启动一个功能 Flow；`/flow fix <symptom>` 从症状启动修复 Flow。
 2. 到 Design session 标签页实时讨论，定稿后自动拆票并派发实现。
-3. 输入 `/flow` 查看下一步清单；回复清单里的数字，就执行那一行显示的命令。
-4. Gate 出现在 Coordinator 标签页时，回复选项编号做决定。
-5. 票全部完成后，用 `/flow merge <ID>` 预检、squash-merge 并清理。
+3. 输入 `/flow` 查看下一步清单，回复数字执行对应命令；Gate 出现时回复选项编号做决定。
+4. 票全部完成后，用 `/flow merge <ID>` 预检、squash-merge 并清理。
 
 ## 命令一览
 
@@ -22,7 +21,11 @@
 - `/flow`：显示下一步清单，回复数字执行对应步骤。示例：输入 `/flow` 后回复 `2`。
 - `/flow watch`：打开本仓库唯一的只读 Watch 标签页。示例：`/flow watch`。
 - `/flow stop watch`：关闭 Watch 标签页。示例：`/flow stop watch`。
-- `/flow version`：显示已安装版本。示例：`/flow version`。
+- `/flow version`：显示 orca-workflow 和面板插件的当前、最新与较新发布版本。示例：`/flow version --refresh`。
+- `/flow upgrade`：先升 orca-workflow 再升面板插件，都是最新时提示无需升级。示例：`/flow upgrade`。
+- `/flow upgrade workflow`：把 orca-workflow 切到最新或指定发布版本并重跑 install/doctor。示例：`/flow upgrade workflow v1.4.0`。
+- `/flow upgrade plugin`：把面板插件升到最新发布版本，指定版本即回退。示例：`/flow upgrade plugin v0.5.0`。
+- `/flow plugin install`：首次安装面板插件，需要授权时先确认权限清单。示例：`/flow plugin install`。
 - `/flow routes`：查看和修改各 Stage 的 Route 与汇报间隔。示例：进入 `/flow routes` 后说“review 用 sonnet high”。
 - `/flow resume <ID>`：恢复一个中断或 PR 已关闭的 Flow。示例：`/flow resume 40`。
 - `/flow stop [ID]`：停止一个 Flow。示例：`/flow stop 40`。
@@ -33,8 +36,5 @@
 ## Worker 上限
 
 用 `/flow routes set max_workers <N>` 限制本机同时运行的 supervised Worker 数，`N`
-必须是正整数；不写 `max_workers` 这一行时默认不限。要取消限制，编辑 Route table，
-删掉这一行。上限跨 Flow、跨仓库共用，文件 Tracker 下同样生效。
-
-已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
-也可能来自请求速率或 token 速率限制，并发上限只能削峰。
+是正整数；不写时默认不限，删掉该行即取消。上限跨 Flow、跨仓库共用，文件 Tracker
+下同样生效。手动派出的 Worker 也占名额但拦不住；429 也可能来自速率限制，只能削峰。

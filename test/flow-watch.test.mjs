@@ -475,7 +475,11 @@ test("watchStatus 在未选 Tracker 时只显示最前面的 4 项编号选择",
     "4. 所有仓库默认用 GitHub",
     "   → /flow tracker github --global",
   ]);
-  assert.equal(io.calls.some(({ tool }) => tool === "gh" || tool === "orca"), false);
+  assert.equal(io.calls.some(({ tool }) => tool === "gh"), false);
+  assert.deepEqual(
+    io.calls.filter(({ tool }) => tool === "orca").map(({ command, args }) => `${command} ${args.join(" ")}`),
+    ["plugin list --json"],
+  );
 });
 
 test("watchStatus renders the shared model read-only with the route interval", async () => {
@@ -834,4 +838,73 @@ test("SKILL.md and README document Watch", () => {
   assert.doesNotMatch(readme, /planned in #46|not implemented yet/);
   assert.match(readme, /\/flow watch/);
   assert.match(readme, /\/flow stop watch/);
+});
+
+function updateOverview({ workflow = {}, plugin = {} } = {}) {
+  return {
+    workflow: {
+      current: "v1.3.0", latest: "v1.4.0", newer: ["v1.4.0"], devCheckout: false,
+      upgradeCommand: "/flow upgrade workflow", note: null, checkedAt: 1_000, error: null, ...workflow,
+    },
+    plugin: {
+      installed: true, location: "local", current: "v0.4.0", latest: "v0.5.0", newer: ["v0.5.0"],
+      upgradeCommand: "/flow upgrade plugin", note: null, checkedAt: 1_000, error: null, ...plugin,
+    },
+  };
+}
+
+test("renderWatch appends an upgrade group as the last numbered items", () => {
+  const model = renderModel({
+    actions: [{
+      flowId: 41, tier: 3, status: "pr_open", text: "#41 PR 待合并，CI 绿 → /flow merge 41",
+      label: "#41 PR 待合并，CI 绿", action: "/flow merge 41", command: "/flow merge 41", link: null, index: 1,
+    }],
+    updates: updateOverview(),
+  });
+  const lines = renderWatch(model, { now: sampleNow, interval: "30s", color: false, columns: 40 });
+  assert.deepEqual(lines, [
+    "Watch 13:40:05 · 每 30s 刷新",
+    "",
+    "【需要你处理 1】",
+    "1. #41 PR 待合并，CI 绿",
+    "   → /flow merge 41",
+    "",
+    "【可升级】",
+    "2. orca-workflow 有新版本 v1.4.0（当前 …",
+    "   → /flow upgrade workflow",
+    "3. 面板插件有新版本 v0.5.0（当前 v0.4.0…",
+    "   → /flow upgrade plugin",
+  ]);
+  assertWithinWidth(lines, 40);
+  assert.equal(lines.includes("无需操作"), false);
+});
+
+test("renderWatch omits the upgrade group for silent update states", () => {
+  const options = { now: sampleNow, interval: "30s", color: false, columns: 40 };
+  const noUpgrade = { newer: [], upgradeCommand: null };
+  const cases = [
+    updateOverview({ workflow: noUpgrade, plugin: noUpgrade }),
+    updateOverview({
+      workflow: { newer: ["v1.4.0"], devCheckout: true, upgradeCommand: null },
+      plugin: noUpgrade,
+    }),
+    updateOverview({
+      workflow: noUpgrade,
+      plugin: {
+        installed: false, location: "windows", current: null, newer: [],
+        upgradeCommand: "/flow plugin install", note: "面板插件在 Windows 侧，无法读取",
+      },
+    }),
+    updateOverview({
+      workflow: { latest: null, newer: [], upgradeCommand: null, error: "git ls-remote 失败" },
+      plugin: { latest: null, newer: [], upgradeCommand: null, error: "git ls-remote 失败" },
+    }),
+    null,
+  ];
+  for (const updates of cases) {
+    const lines = renderWatch(renderModel({ updates }), options);
+    assert.equal(lines.some((line) => line.includes("可升级")), false, JSON.stringify(lines));
+    assert.equal(lines.some((line) => line.includes("ls-remote")), false, JSON.stringify(lines));
+    assert.deepEqual(lines, ["Watch 13:40:05 · 每 30s 刷新", "", "无需操作"]);
+  }
 });

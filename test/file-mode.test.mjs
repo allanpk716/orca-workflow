@@ -34,7 +34,12 @@ import {
 const exec = promisify(execFile);
 const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
+const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-state-"));
+process.env.XDG_STATE_HOME = testState;
+
 async function git(args, cwd) {
+  // statusModel 的版本检查不走网络（#161）：ls-remote 一律返回空 tag 列表。
+  if (args[0] === "ls-remote") return "";
   const { stdout } = await exec("git", args, { cwd });
   return stdout;
 }

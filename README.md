@@ -491,19 +491,21 @@ repositories** in one place — grouped by project, with stage progress, ticket
 progress and waiting items, and a click that jumps to that project's
 workspace. It is read-only: it renders the same state as `/flow` and never
 runs a Flow command. Install it on the Orca host once its first version is
-tagged:
+tagged: run `/flow plugin install` (first install asks you to approve Orca's
+permission list). Upgrade it with `/flow upgrade plugin` — a version argument
+rolls back — or run `/flow upgrade` to upgrade orca-workflow and the plugin
+together, with each result reported independently. When an install or upgrade
+needs new permissions, flowctl prints Orca's permission list and the exact
+`--approve <fingerprint>` rerun command; confirm the list with your user
+before rerunning it.
 
-```sh
-orca plugin install allanpk716/flow-orca-plugin   # first install asks for --approve <fingerprint>
-```
-
-On Windows, install the plugin in Orca for Windows (from cmd or PowerShell,
-not inside WSL). From plugin v0.4.0 it also lists the projects of every
-connected WSL2 host and reads their status by running
-`flowctl status --json` inside that distribution through `wsl.exe`, so the
-Step 3 install in WSL is all it needs; no Windows-side copy of
-orca-workflow is required. A WSL host that Orca has not connected shows a
-"未连接" notice until Orca reconnects it.
+On Windows + WSL, the plugin commands never run orca inside WSL; they print
+the PowerShell command to run on the Windows side. From plugin v0.4.0 it
+also lists the projects of every connected WSL2 host and reads their status
+by running `flowctl status --json` inside that distribution through
+`wsl.exe`, so the Step 3 install in WSL is all it needs; no Windows-side
+copy of orca-workflow is required. A WSL host that Orca has not connected
+shows a "未连接" notice until Orca reconnects it.
 
 The terminal Watch tab is not replaced by the panel. Mobile Orca cannot show
 plugin panels, so on a phone keep watching progress with `/flow watch` in the

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,6 +15,7 @@ import {
   flowState,
   parseDependencies,
   renderStatusText,
+  runStatusCommand,
   statusModel,
   switchTerminal,
   unclaimedIssues,
@@ -136,7 +138,11 @@ test("status 在未选 Tracker 时把 4 项编号菜单排在最前且跳过 Tra
     "3. 所有仓库默认用文件 Tracker（不用 GitHub）（推荐） → /flow tracker files --global",
     "4. 所有仓库默认用 GitHub → /flow tracker github --global",
   ]);
-  assert.equal(io.calls.some(({ tool }) => tool === "gh" || tool === "orca"), false);
+  assert.equal(io.calls.some(({ tool }) => tool === "gh"), false);
+  assert.deepEqual(
+    io.calls.filter(({ tool }) => tool === "orca").map(({ command, args }) => `${command} ${args.join(" ")}`),
+    ["plugin list --json"],
+  );
 });
 
 test("flowState covers every user-visible next-step state", () => {
@@ -351,8 +357,9 @@ test("statusModel exposes running Flow metadata and stage start time", async () 
     issues: [activeFlow, secondFlow, ...flowTickets(7, 14, 4), ...flowTickets(8, 14, 4, 1100)],
   });
   const model = await statusModel(io);
-  const { cache, ...modelWithoutCache } = model;
+  const { cache, updates, ...modelWithoutCache } = model;
   assert.deepEqual(cache, null);
+  assert.deepEqual(Object.keys(updates), ["workflow", "plugin"]);
   assert.deepEqual(modelWithoutCache, {
     actions: [],
     running: [{
@@ -969,4 +976,318 @@ test("skill and README document numbered execution and the recommended workflow"
   assert.match(readme, /依赖[：:] #N/);
   assert.match(readme, /先 \/flow merge/);
   assert.match(readme, /最新 main/);
+});
+
+function updateOverview({ workflow = {}, plugin = {} } = {}) {
+  return {
+    workflow: {
+      current: "v1.3.0", latest: "v1.4.0", newer: ["v1.4.0"], devCheckout: false,
+      upgradeCommand: "/flow upgrade workflow", note: null, checkedAt: 1_000, error: null, ...workflow,
+    },
+    plugin: {
+      installed: true, location: "local", current: "v0.4.0", latest: "v0.5.0", newer: ["v0.5.0"],
+      upgradeCommand: "/flow upgrade plugin", note: null, checkedAt: 1_000, error: null, ...plugin,
+    },
+  };
+}
+
+test("renderStatusText appends upgrade hints as the last numbered items", () => {
+  const model = {
+    actions: [{
+      flowId: 7, tier: 3, status: "pr_open", text: "#7 PR 待合并，CI 绿 → /flow merge 7",
+      label: "#7 PR 待合并，CI 绿", action: "/flow merge 7", command: "/flow merge 7", link: null, index: 1,
+    }],
+    running: [],
+    unclaimed: {
+      items: [{
+        number: 20, title: "Issue 20", triage: false, text: "#20 Issue 20 → /flow #20",
+        label: "#20 Issue 20", action: "/flow #20", command: "/flow #20", index: 2,
+      }],
+      more: 0, mergeFirst: [], error: null,
+    },
+    waiting: { items: [], more: 0, error: null },
+    completed: ["#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）"],
+    updates: updateOverview(),
+  };
+  assert.deepEqual(renderStatusText(model), [
+    "需要你处理：",
+    "1. #7 PR 待合并，CI 绿 → /flow merge 7",
+    "未接手 issue：",
+    "2. #20 Issue 20 → /flow #20",
+    "#7  fix  Fix greeting output  stage:pr  票 4/14  已合并，已清理（flow:done，issue 已关闭）",
+    "3. orca-workflow 有新版本 v1.4.0（当前 v1.3.0） → /flow upgrade workflow",
+    "4. 面板插件有新版本 v0.5.0（当前 v0.4.0） → /flow upgrade plugin",
+  ]);
+  assert.deepEqual(renderStatusText(model, { numbered: false }).slice(-2), [
+    "orca-workflow 有新版本 v1.4.0（当前 v1.3.0） → /flow upgrade workflow",
+    "面板插件有新版本 v0.5.0（当前 v0.4.0） → /flow upgrade plugin",
+  ]);
+});
+
+test("renderStatusText omits upgrade hints for silent cases without leaking errors", () => {
+  const model = (updates) => ({
+    actions: [], running: [],
+    unclaimed: { items: [], more: 0, mergeFirst: [], error: null },
+    waiting: { items: [], more: 0, error: null },
+    completed: [],
+    updates,
+  });
+  const noUpgrade = { newer: [], upgradeCommand: null };
+  const cases = [
+    ["没有新版本", updateOverview({ workflow: noUpgrade, plugin: noUpgrade })],
+    ["开发检出", updateOverview({
+      workflow: { newer: ["v1.4.0"], devCheckout: true, upgradeCommand: null, note: "开发检出，请手动 git 管理" },
+      plugin: noUpgrade,
+    })],
+    ["WSL 上的插件", updateOverview({
+      workflow: noUpgrade,
+      plugin: {
+        installed: false, location: "windows", current: null, latest: "v0.5.0", newer: [],
+        upgradeCommand: "/flow plugin install", note: "面板插件在 Windows 侧，无法读取",
+      },
+    })],
+    ["查询失败", updateOverview({
+      workflow: { latest: null, newer: [], upgradeCommand: null, error: "git ls-remote 失败" },
+      plugin: { latest: null, newer: [], upgradeCommand: null, error: "git ls-remote 失败" },
+    })],
+    ["本机未装插件", updateOverview({
+      workflow: noUpgrade,
+      plugin: { installed: false, location: "local", current: null, newer: [], upgradeCommand: "/flow plugin install" },
+    })],
+    ["没有 updates", null],
+  ];
+  for (const [name, updates] of cases) {
+    assert.deepEqual(renderStatusText(model(updates)), ["无需操作"], name);
+  }
+});
+
+const VERSION_NOW = 1_800_000_000_000;
+
+function withVersionGit(io, { describe = "v1.3.0", lsRemote = {}, failLsRemote = false } = {}) {
+  const inner = io.git;
+  const workflowUrl = io.github.state.origin;
+  const ancestors = new Set([lsRemote[workflowUrl]?.[0]?.commit].filter(Boolean));
+  const headAncestors = new Set([lsRemote[workflowUrl]?.[0]?.commit].filter(Boolean));
+  io.git = async (args, options) => {
+    if (args[0] === "describe" && args[1] === "--tags") {
+      io.calls.push({ tool: "git", command: args[0], args });
+      return `${describe}\n`;
+    }
+    if (args[0] === "ls-remote" && args[1] === "--tags") {
+      io.calls.push({ tool: "git", command: args[0], args });
+      if (failLsRemote) throw new Error("network unavailable");
+      const tags = lsRemote[args.at(-1)] ?? [];
+      return `${tags.map(({ tag, commit }) => `${commit}\trefs/tags/${tag}`).join("\n")}\n`;
+    }
+    if (args[0] === "merge-base" && args[1] === "--is-ancestor") {
+      io.calls.push({ tool: "git", command: args[0], args });
+      const [left, right] = [args[2], args[3]];
+      if (left !== "HEAD" && right === "HEAD" && ancestors.has(left)) return "";
+      if (left === "HEAD" && right !== "HEAD" && headAncestors.has(right)) return "";
+      throw new Error(`not an ancestor: ${left} ${right}`);
+    }
+    return inner(args, options);
+  };
+  return io;
+}
+
+async function writeVersionCache(stateDir, entries) {
+  await fs.writeFile(path.join(stateDir, "version-check.json"), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+test("statusModel reads updates from a fresh cache without running ls-remote", async () => {
+  const stateDir = await trackedMkdtemp(path.join(os.tmpdir(), "flow-updates-cache-"));
+  const io = makeStatusIo();
+  const origin = io.github.state.origin;
+  withVersionGit(io, {
+    lsRemote: {
+      [origin]: [
+        { tag: "v1.3.0", commit: "2222222222222222222222222222222222222222" },
+        { tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" },
+      ],
+    },
+  });
+  await writeVersionCache(stateDir, {
+    workflow: {
+      url: origin,
+      tags: [
+        { tag: "v1.3.0", commit: "2222222222222222222222222222222222222222" },
+        { tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" },
+      ],
+      checkedAt: VERSION_NOW - 1_000,
+      error: null,
+    },
+    plugin: {
+      url: "https://github.com/allanpk716/flow-orca-plugin",
+      tags: [],
+      checkedAt: VERSION_NOW - 1_000,
+      error: null,
+    },
+  });
+  const model = await statusModel({ ...io, cleanup: false, now: () => VERSION_NOW, stateDir });
+
+  assert.deepEqual(model.updates, {
+    workflow: {
+      current: "v1.3.0",
+      latest: "v1.4.0",
+      newer: ["v1.4.0"],
+      devCheckout: false,
+      upgradeCommand: "/flow upgrade workflow",
+      note: null,
+      checkedAt: VERSION_NOW - 1_000,
+      error: null,
+    },
+    plugin: {
+      installed: false,
+      location: "local",
+      current: null,
+      latest: null,
+      newer: [],
+      upgradeCommand: "/flow plugin install",
+      note: null,
+      checkedAt: VERSION_NOW - 1_000,
+      error: null,
+    },
+  });
+  assert.equal(io.calls.some(({ tool, command }) => tool === "git" && command === "ls-remote"), false);
+  assert.deepEqual(renderStatusText(model), [
+    "1. orca-workflow 有新版本 v1.4.0（当前 v1.3.0） → /flow upgrade workflow",
+  ]);
+});
+
+test("statusModel refreshes an expired cache once per target and renders the hint", async () => {
+  const stateDir = await trackedMkdtemp(path.join(os.tmpdir(), "flow-updates-refresh-"));
+  const io = makeStatusIo();
+  const origin = io.github.state.origin;
+  withVersionGit(io, {
+    lsRemote: {
+      [origin]: [
+        { tag: "v1.3.0", commit: "2222222222222222222222222222222222222222" },
+        { tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" },
+      ],
+    },
+  });
+  const model = await statusModel({ ...io, cleanup: false, now: () => VERSION_NOW, stateDir });
+
+  assert.deepEqual(
+    io.calls.filter(({ tool, command }) => tool === "git" && command === "ls-remote")
+      .map(({ args }) => args.at(-1)),
+    [origin, "https://github.com/allanpk716/flow-orca-plugin"],
+  );
+  assert.equal(model.updates.workflow.checkedAt, VERSION_NOW);
+  assert.deepEqual(renderStatusText(model), [
+    "1. orca-workflow 有新版本 v1.4.0（当前 v1.3.0） → /flow upgrade workflow",
+  ]);
+  const cache = JSON.parse(await fs.readFile(path.join(stateDir, "version-check.json"), "utf8"));
+  assert.deepEqual(cache.workflow, {
+    url: origin,
+    tags: [
+      { tag: "v1.3.0", commit: "2222222222222222222222222222222222222222" },
+      { tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" },
+    ],
+    checkedAt: VERSION_NOW,
+    error: null,
+  });
+});
+
+test("statusModel stays silent when the version query fails", async () => {
+  const stateDir = await trackedMkdtemp(path.join(os.tmpdir(), "flow-updates-failure-"));
+  const io = withVersionGit(makeStatusIo(), { failLsRemote: true });
+
+  const model = await statusModel({ ...io, cleanup: false, now: () => VERSION_NOW, stateDir });
+
+  assert.match(model.updates.workflow.error, /network unavailable/);
+  assert.match(model.updates.plugin.error, /network unavailable/);
+  assert.deepEqual(renderStatusText(model), ["无需操作"]);
+});
+
+test("statusModel marks a WSL plugin as windows and never hints at it", async () => {
+  const stateDir = await trackedMkdtemp(path.join(os.tmpdir(), "flow-updates-wsl-"));
+  const io = makeStatusIo();
+  const origin = io.github.state.origin;
+  withVersionGit(io, {
+    lsRemote: {
+      [origin]: [{ tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" }],
+      "https://github.com/allanpk716/flow-orca-plugin": [{ tag: "v0.5.0", commit: "5555555555555555555555555555555555555555" }],
+    },
+  });
+
+  const model = await statusModel({
+    ...io,
+    cleanup: false,
+    now: () => VERSION_NOW,
+    stateDir,
+    platform: "linux",
+    release: "5.15.167.4-microsoft-standard-WSL2",
+  });
+
+  assert.equal(model.updates.plugin.location, "windows");
+  assert.equal(model.updates.plugin.installed, false);
+  assert.equal(model.updates.plugin.note, "面板插件在 Windows 侧，无法读取");
+  assert.equal(io.calls.some(({ tool, command, args }) =>
+    tool === "orca" && command === "plugin" && args[0] === "list"), false);
+  assert.deepEqual(renderStatusText(model), ["无需操作"]);
+});
+
+test("status --json includes updates with the VersionOverview shape", async () => {
+  const stateDir = await trackedMkdtemp(path.join(os.tmpdir(), "flow-updates-json-"));
+  const io = makeStatusIo();
+  const origin = io.github.state.origin;
+  withVersionGit(io, {
+    lsRemote: {
+      [origin]: [
+        { tag: "v1.3.0", commit: "2222222222222222222222222222222222222222" },
+        { tag: "v1.4.0", commit: "3333333333333333333333333333333333333333" },
+      ],
+      "https://github.com/allanpk716/flow-orca-plugin": [{ tag: "v0.5.0", commit: "5555555555555555555555555555555555555555" }],
+    },
+  });
+  const orca = io.orca;
+  io.orca = async (command, args) => {
+    if (command === "plugin" && args[0] === "list") {
+      return {
+        plugins: [{
+          pluginKey: "allanpk716.flow",
+          version: "0.4.0",
+          source: { url: "https://github.com/allanpk716/flow-orca-plugin" },
+        }],
+      };
+    }
+    return orca(command, args);
+  };
+  const stdout = [];
+
+  await runStatusCommand(["--json"], {
+    ...io,
+    cleanup: false,
+    now: () => VERSION_NOW,
+    stateDir,
+    version: async () => "orca-workflow test",
+    print: (line) => stdout.push(line),
+  });
+
+  const payload = JSON.parse(stdout.join("\n"));
+  assert.deepEqual(payload.updates, {
+    workflow: {
+      current: "v1.3.0",
+      latest: "v1.4.0",
+      newer: ["v1.4.0"],
+      devCheckout: false,
+      upgradeCommand: "/flow upgrade workflow",
+      note: null,
+      checkedAt: VERSION_NOW,
+      error: null,
+    },
+    plugin: {
+      installed: true,
+      location: "local",
+      current: "v0.4.0",
+      latest: "v0.5.0",
+      newer: ["v0.5.0"],
+      upgradeCommand: "/flow upgrade plugin",
+      note: null,
+      checkedAt: VERSION_NOW,
+      error: null,
+    },
+  });
 });

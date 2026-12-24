@@ -6,10 +6,10 @@ description: Start and manage an orca workflow from any agent session.
 # flow
 
 Only `/flow`, `/flow help`, `/flow routes`, `/flow tracker`, `/flow version`,
-`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`,
-`/flow issue list`, `/flow issue show`, `/flow issue comment`,
-`/flow issue close`, `/flow merge`, `/flow resume`, `/flow stop`,
-`/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
+`/flow upgrade`, `/flow upgrade workflow`, `/flow upgrade plugin`, `/flow plugin install`,
+`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`, `/flow issue list`,
+`/flow issue show`, `/flow issue comment`, `/flow issue close`, `/flow merge`, `/flow resume`,
+`/flow stop`, `/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
 Every other command below must answer: "not implemented yet".
 
 ## Commands
@@ -84,9 +84,27 @@ Every other command below must answer: "not implemented yet".
   - Relay its output verbatim. Watch redraws the numbered Next steps list with
     the same numbers as `/flow` every `watch_interval`; it never executes a
     step or calls a model.
-- `/flow version`: show the installed version.
-  - Run `node <this skill directory>/flowctl.mjs version`.
-  - Relay its output verbatim.
+- `/flow version`: show the orca-workflow and panel plugin version overview.
+  - Run `node <this skill directory>/flowctl.mjs version [--json] [--refresh]`.
+  - Relay its output verbatim; do not run any upgrade command.
+- `/flow upgrade`: upgrade orca-workflow and then the panel plugin; report each
+  result independently, and never let one side's failure block the other.
+  - Run `node <this skill directory>/flowctl.mjs upgrade [--json]`; relay its
+    output verbatim, including the both-latest line.
+- `/flow upgrade workflow [vX.Y.Z]`: switch this orca-workflow checkout to a
+  release tag (latest without a tag), then rerun install and doctor.
+  - Run `node <this skill directory>/flowctl.mjs upgrade workflow [vX.Y.Z] [--force] [--json]`.
+  - Relay its output verbatim, including doctor fail/warn items. When it refuses
+    because Flows are running, ask the user whether to rerun with `--force`.
+- `/flow upgrade plugin [vX.Y.Z]`: upgrade the panel plugin to the latest
+  release tag, or to the given tag (a rollback).
+  - Run `node <this skill directory>/flowctl.mjs upgrade plugin [vX.Y.Z] [--approve <fp>] [--json]`.
+- `/flow plugin install [vX.Y.Z]`: install the panel plugin for the first time.
+  - Run `node <this skill directory>/flowctl.mjs plugin install [vX.Y.Z] [--approve <fp>] [--json]`.
+  - Both plugin commands: on approval_required relay the permission list and
+    fingerprint, ask “确认授权？”, and rerun with `--approve <fp>` only after
+    the user agrees — never add `--approve` yourself. On WSL relay the printed
+    Windows PowerShell command instead.
 - `/flow routes`: change Route settings.
   - Run `node <this skill directory>/flowctl.mjs routes menu --json` first.
   - Wherever a step below says Enter, also accept `-` and say so in the

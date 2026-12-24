@@ -796,6 +796,8 @@ export async function switchTerminal(handle, { orca = callOrca } = {}) {
 }
 
 const WATCH_TITLE = "Flow Watch";
+// 当前仓库（进程 cwd 所在仓库）的主克隆，和 userRepositoryMainCheckout 取的是同一份第一项。
+// 区别：取不到时不返回 null，而是回退 flowctl 安装目录 REPO_ROOT，且不识别 bare 主仓。
 async function mainCheckout(git = callGit) {
   return (await worktreeEntries(git))[0]?.[0] ?? REPO_ROOT;
 }
@@ -2599,6 +2601,16 @@ async function fastForwardBaseBranch(git, root, baseBranch) {
   }
   const current = (await git(["branch", "--show-current"], { cwd: root })).trim();
   if (current !== baseBranch) {
+    // base 分支被其他 worktree 检出时 branch -f 会被 git 拒绝，拒绝文案随 locale 变化；
+    // 不解析它，直接到持有该分支的 worktree 里 merge --ff-only。
+    const holder = (await worktreeEntries(git)).find(([, name]) => name === `refs/heads/${baseBranch}`);
+    if (holder !== undefined) {
+      const status = (await git(["status", "--porcelain"], { cwd: holder[0] })).trim();
+      if (status !== "")
+        throw new Error(`${refusal}；${holder[0]} 检出了 ${baseBranch} 且有未提交改动，先处理再重试`);
+      await git(["merge", "--ff-only", remote], { cwd: holder[0] });
+      return;
+    }
     await git(["branch", "-f", baseBranch, remote], { cwd: root });
     return;
   }
@@ -2923,18 +2935,22 @@ async function loadFlow(flowId, tracker = trackerFor()) {
   return { issue, flow: flowFromIssue(flowId, issue) };
 }
 
+// 每个 worktree 折叠成一项：[目录, 当前分支或 null（detached/bare）, 是否 bare]。
+// 主工作树永远是第一项。
 async function worktreeEntries(git = callGit) {
-  let worktree = null;
-  return String(await git(["worktree", "list", "--porcelain"]))
-    .split("\n")
-    .flatMap((line) => {
-      if (line.startsWith("worktree ")) {
-        worktree = line.slice("worktree ".length);
-        return [[worktree, null]];
-      }
-      if (line.startsWith("branch ")) return [[worktree, line.slice("branch ".length)]];
-      return [];
-    });
+  const entries = [];
+  let entry = null;
+  for (const line of String(await git(["worktree", "list", "--porcelain"])).split("\n")) {
+    if (line.startsWith("worktree ")) {
+      entry = [line.slice("worktree ".length), null, false];
+      entries.push(entry);
+    } else if (line === "bare") {
+      if (entry !== null) entry[2] = true;
+    } else if (line.startsWith("branch ")) {
+      if (entry !== null) entry[1] = line.slice("branch ".length);
+    }
+  }
+  return entries;
 }
 async function rebaseHeadName(worktree, git = callGit) {
   for (const state of ["rebase-merge", "rebase-apply"]) {
@@ -3154,6 +3170,35 @@ function pendingGateFrom(result) {
   return gate?.id ? { id: gate.id, question: gate.question ?? null, createdAt: timestamp(gate.created_at) } : null;
 }
 
+// Orca 的 --repo path: 是字符串精确匹配，git 返回的又是物理路径；
+// 仓库经软链登记时先试直接路径，再用 realpath 对齐登记条目。没登记过返回 null。
+async function orcaRepoArgument(root, { orca = callOrca } = {}) {
+  const direct = `path:${root}`;
+  try {
+    await orca("repo", ["show", "--repo", direct, "--json"]);
+    return direct;
+  } catch (error) {
+    if (error.code !== "repo_not_found" && !/repo_not_found/.test(String(error.message))) throw error;
+  }
+  let realRoot;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return null;
+  }
+  const repos = (await orca("repo", ["list", "--json"]))?.repos ?? [];
+  for (const repo of repos) {
+    const registered = repo?.path;
+    if (typeof registered !== "string") continue;
+    try {
+      if (realpathSync(registered) === realRoot) return `path:${registered}`;
+    } catch {
+      /* 已不存在的登记条目跳过 */
+    }
+  }
+  return null;
+}
+
 async function createWorktree(
   flowId,
   root,
@@ -3171,7 +3216,7 @@ async function createWorktree(
     [
       "create",
       "--repo",
-      `path:${root}`,
+      (await orcaRepoArgument(root, { orca })) ?? `path:${root}`,
       "--name",
       `flow-${flowId}`,
       "--branch",
@@ -5096,6 +5141,14 @@ async function runUninstall(args = []) {
   console.log(`Route table kept: ${routesFilePath()}`);
 }
 
+// 用户仓库的主克隆：`git worktree list --porcelain` 的第一项永远是主工作树。
+// 与 mainCheckout 取的是同一份第一项；区别：bare 主仓或取不到时返回 null，
+// 由调用方（preflight）回退到 --show-toplevel，而 mainCheckout 不识别 bare、取不到时回退 REPO_ROOT。
+async function userRepositoryMainCheckout(git = callGit) {
+  const [main] = await worktreeEntries(git);
+  return main !== undefined && !main[2] ? main[0] : null;
+}
+
 async function preflight() {
   const tracker = trackerFor();
   try {
@@ -5155,7 +5208,8 @@ async function preflight() {
       );
     }
   }
-  const root = (await callGit(["rev-parse", "--show-toplevel"])).trim();
+  const root = (await userRepositoryMainCheckout(callGit)) ??
+    (await callGit(["rev-parse", "--show-toplevel"])).trim();
   for (const key of ["user.name", "user.email"])
     if (!(await callGit(["config", key]).catch(() => "")).trim())
       throw preflightFailure(
@@ -5172,10 +5226,7 @@ async function preflight() {
       if (!helper) throw preflightFailure(`git has no credential helper for ${safeOrigin}`, "run: gh auth setup-git");
     }
   }
-  try {
-    await callOrca("repo", ["show", "--repo", `path:${root}`, "--json"]);
-  } catch (error) {
-    if (error.code !== "repo_not_found" && !/repo_not_found/.test(error.message)) throw error;
+  if ((await orcaRepoArgument(root)) === null) {
     await callOrca("repo", ["add", "--path", root, "--json"]);
     console.log(`preflight: registered Orca repo ${root}`);
   }

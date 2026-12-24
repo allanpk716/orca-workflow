@@ -24,6 +24,20 @@ async function git(args, cwd) {
   });
 }
 
+async function gitOutput(args, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, { cwd });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`));
+    });
+  });
+}
+
 async function commandStubs(root, { authStatusFails = false, catalogFails = false } = {}) {
   const bin = path.join(root, "bin");
   const orca = path.join(bin, "orca");
@@ -118,6 +132,67 @@ async function targetRepository(root, origin) {
   return repo;
 }
 
+async function repositoryAt(repo, origin) {
+  await fs.mkdir(repo, { recursive: true });
+  await git(["init", "--initial-branch=main"], repo);
+  await git(["config", "user.name", "Test"], repo);
+  await git(["config", "user.email", "test@example.invalid"], repo);
+  await git(["remote", "add", "origin", origin], repo);
+  await git(["config", "flow.tracker", "github"], repo);
+  await fs.writeFile(path.join(repo, "README.md"), "# fixture\n");
+  await git(["add", "README.md"], repo);
+  await git(["commit", "--message", "initial"], repo);
+  return repo;
+}
+
+async function recordingStubs(root, { repos = [] } = {}) {
+  const bin = path.join(root, "bin");
+  const orca = path.join(bin, "orca");
+  const gh = path.join(bin, "gh");
+  const log = path.join(root, "orca-calls.log");
+  const registry = path.join(root, "orca-repos");
+  await fs.mkdir(bin, { recursive: true });
+  await fs.writeFile(registry, `${repos.map((repo) => `path:${repo}`).join("\n")}\n`);
+  await fs.writeFile(orca, [
+    "#!/bin/sh",
+    `echo "$*" >> ${JSON.stringify(log)}`,
+    'case "$1:$2" in',
+    '  agent:installed) echo \'{"ok":true,"result":{"agents":[{"id":"claude"},{"id":"codex"},{"id":"pi"}]}}\' ;;',
+    '  agent:models)',
+    '    case "$*" in',
+    '      "agent models --agent claude --json") echo \'{"ok":true,"result":{"agent":"claude","models":[{"id":"sonnet","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]},{"id":"opus","efforts":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}\' ;;',
+    '      "agent models --agent codex --json") echo \'{"ok":true,"result":{"agent":"codex","models":[{"id":"glm-5.3","isDefault":true,"efforts":[{"value":"low"},{"value":"high"},{"value":"max"}]}]}}\' ;;',
+    '      "agent models --agent pi --json") echo \'pi catalog unavailable\' >&2; exit 3 ;;',
+    "    esac",
+    "    ;;",
+    "  repo:show)",
+    `    if grep -Fxq -- "$4" ${JSON.stringify(registry)}; then`,
+    "      echo '{\"ok\":true,\"result\":{}}'",
+    "    else",
+    "      echo '{\"ok\":false,\"error\":{\"code\":\"repo_not_found\",\"message\":\"repo_not_found\"}}'",
+    "      exit 1",
+    "    fi",
+    "    ;;",
+    "  repo:list) " + `echo ${JSON.stringify(JSON.stringify({ ok: true, result: { repos: repos.map((repo) => ({ path: repo })) } }))}` + " ;;",
+    "  repo:add) echo '{\"ok\":true,\"result\":{}}' ;;",
+    "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"));
+  await fs.writeFile(gh, [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "auth status") ;;',
+    '  "label list --json name --limit 200") echo "[]" ;;',
+    '  "label create "*) ;;',
+    "  *) echo 'unexpected gh call: '$* >&2; exit 2 ;;",
+    "esac",
+    "",
+  ].join("\n"));
+  await Promise.all([fs.chmod(orca, 0o755), fs.chmod(gh, 0o755)]);
+  return { bin, log };
+}
+
 function isolatedGitConfig(root) {
   return {
     GIT_CONFIG_GLOBAL: path.join(root, "empty-git-config"),
@@ -161,6 +236,23 @@ async function preflightInRepository(env, repo, gitEntries = GIT_IDENTITY, stubs
     },
     repo,
   );
+}
+
+async function preflightWithRegistry(env, cwd, { gitEntries = GIT_IDENTITY, repos = [] } = {}) {
+  const routes = path.join(env.config, "orca-workflow", "routes");
+  await fs.mkdir(path.dirname(routes), { recursive: true });
+  await fs.writeFile(routes, ROUTE_TABLE, "utf8");
+  const { bin, log } = await recordingStubs(env.root, { repos });
+  await fs.writeFile(path.join(env.root, "empty-git-config"), "");
+  const result = await run(["preflight"], {
+    HOME: env.home,
+    XDG_CONFIG_HOME: env.config,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    ...isolatedGitConfig(env.root),
+    ...gitConfigEnv(gitEntries),
+  }, cwd);
+  const calls = await fs.readFile(log, "utf8").catch(() => "");
+  return { result, calls };
 }
 
 test("preflight asks for a Route preset when the Route table is missing", async () => {
@@ -411,6 +503,67 @@ test("preflight fails with a fix when git identity is missing", async () => {
     assert.match(preflight.stderr, /fix: run: git config --global user\.name <name> && git config --global user\.email <email>/);
   } finally {
     await fs.rm(env.root, { recursive: true });
+  }
+});
+
+test("preflight from a linked worktree resolves the main checkout and does not repo add", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await repositoryAt(path.join(env.root, "phys", "repo"), "git@github.com:example/x.git");
+    const worktree = path.join(env.root, "phys", "workspaces", "guillemot");
+    await git(["worktree", "add", worktree, "-b", "feature"], repo);
+    const porcelain = await gitOutput(["worktree", "list", "--porcelain"], repo);
+    const main = String(porcelain).split("\n")[0].slice("worktree ".length);
+    const { result, calls } = await preflightWithRegistry(env, worktree, { repos: [main] });
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /preflight: ok/);
+    assert.equal(calls.includes(`repo show --repo path:${main} --json`), true);
+    assert.equal(calls.includes("repo add"), false);
+  } finally {
+    await fs.rm(env.root, { recursive: true, force: true });
+  }
+});
+
+test("preflight falls back to the current worktree when the main repository is bare", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const seed = path.join(env.root, "seed");
+    await repositoryAt(seed, "git@github.com:example/x.git");
+    const bare = path.join(env.root, "bare.git");
+    await git(["clone", "--bare", seed, bare], env.root);
+    await git(["config", "flow.tracker", "github"], bare);
+    const worktree = path.join(env.root, "wt");
+    await git(["worktree", "add", worktree, "main"], bare);
+    const fallback = (await gitOutput(["rev-parse", "--show-toplevel"], worktree)).trim();
+    const { result, calls } = await preflightWithRegistry(env, worktree, { repos: [fallback] });
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /preflight: ok/);
+    assert.equal(calls.includes(`repo show --repo path:${fallback} --json`), true);
+    assert.equal(calls.includes("repo add"), false);
+  } finally {
+    await fs.rm(env.root, { recursive: true, force: true });
+  }
+});
+
+test("preflight resolves a symlink-registered repo by realpath instead of repo add", async () => {
+  const env = await checkoutEnvironment();
+  try {
+    await run(["install"], { HOME: env.home, XDG_CONFIG_HOME: env.config });
+    const repo = await repositoryAt(path.join(env.root, "phys", "repo"), "git@github.com:example/x.git");
+    await fs.symlink(path.join(env.root, "phys"), path.join(env.root, "link"));
+    const registered = path.join(env.root, "link", "repo");
+    const { result, calls } = await preflightWithRegistry(env, repo, { repos: [registered] });
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /preflight: ok/);
+    assert.equal(calls.includes("repo list --json"), true);
+    assert.equal(calls.includes("repo add"), false);
+  } finally {
+    await fs.rm(env.root, { recursive: true, force: true });
   }
 });
 

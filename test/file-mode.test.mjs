@@ -58,8 +58,7 @@ async function repository(kind = "local") {
   return root;
 }
 
-async function originRepository(kind = "local") {
-  const directory = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-origin-"));
+async function originRepositoryAt(directory, kind = "local") {
   const origin = path.join(directory, "origin.git");
   const root = path.join(directory, "clone");
   await git(["init", "--bare", "--initial-branch=main", origin], directory);
@@ -72,6 +71,10 @@ async function originRepository(kind = "local") {
   await git(["commit", "--message", "initial"], root);
   await git(["push", "-u", "origin", "main"], root);
   return root;
+}
+
+async function originRepository(kind = "local") {
+  return originRepositoryAt(await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-origin-")), kind);
 }
 
 async function preflightEnvironment(root, { oldGit = false } = {}) {
@@ -293,9 +296,21 @@ async function dispatchEnvironment(root, gitLog) {
   };
 }
 
-function fakeOrca(root, calls) {
+function fakeOrca(root, calls, selectors = null) {
   return async (command, args) => {
     calls.push({ command, args });
+    if (command === "repo" && args[0] === "show") {
+      const selector = args[args.indexOf("--repo") + 1];
+      if (selectors === null || selectors.has(selector)) return {};
+      const error = new Error(`repo_not_found: ${selector}`);
+      error.code = "repo_not_found";
+      throw error;
+    }
+    if (command === "repo" && args[0] === "list") {
+      return {
+        repos: [...(selectors ?? [])].map((selector) => ({ path: selector.slice("path:".length) })),
+      };
+    }
     if (command !== "worktree" || args[0] !== "create") return {};
     const value = (flag) => args[args.indexOf(flag) + 1];
     const worktree = path.join(root, value("--name"));
@@ -304,12 +319,15 @@ function fakeOrca(root, calls) {
   };
 }
 
-async function captureStart(root, kind = "files") {
+async function captureStart(root, kind = "files", { cwd = root, orca, git: gitImpl = git } = {}) {
   const calls = { orca: [], launch: [] };
   const gitCalls = [];
+  const gitInvocations = [];
   const gitIo = async (args, options = {}) => {
+    const invocationCwd = options.cwd ?? cwd;
     gitCalls.push(args.join(" "));
-    return git(args, options.cwd ?? root);
+    gitInvocations.push({ args: args.join(" "), cwd: invocationCwd });
+    return gitImpl(args, invocationCwd);
   };
   const launch = async (...args) => {
     calls.launch.push(args);
@@ -329,7 +347,7 @@ async function captureStart(root, kind = "files") {
       gh: async () => {
         throw new Error("unexpected gh call");
       },
-      orca: fakeOrca(root, calls.orca),
+      orca: orca ?? fakeOrca(root, calls.orca),
       launch,
       preflight: async () => ({ routes: parseRoutes(ROUTE_TABLE_TEXT), root, text: ROUTE_TABLE_TEXT }),
     });
@@ -337,7 +355,7 @@ async function captureStart(root, kind = "files") {
     console.log = originalLog;
     process.stdout.write = originalWrite;
   }
-  return { calls, gitCalls, lines };
+  return { calls, gitCalls, gitInvocations, lines };
 }
 
 test("file mode start creates a Flow issue and worktree without GitHub", async () => {
@@ -490,6 +508,124 @@ test("file mode start refuses when the local base cannot fast-forward to origin"
       /本地 base 分支 main 不能快进到 origin\/main；下一步：先处理本地与远程的分叉，再重试/,
     );
     assert.equal((await git(["log", "-1", "--format=%B"], root)).trim(), "local divergence");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("file mode start from a linked worktree uses the main checkout", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    const linked = path.join(path.dirname(root), "workspaces", "guillemot");
+    await git(["worktree", "add", linked, "-b", "feature"], root);
+    const { calls, gitInvocations } = await captureStart(root, "files", { cwd: linked });
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const repo = create.args[create.args.indexOf("--repo") + 1];
+    const merge = gitInvocations.find(
+      ({ args, cwd }) => args === "merge --ff-only origin/main" && cwd === root,
+    );
+
+    assert.equal(repo, `path:${root}`);
+    assert.ok(merge !== undefined);
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("file mode start passes the registered repo path to worktree create", async () => {
+  const outer = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-symlink-"));
+  try {
+    await fs.mkdir(path.join(outer, "phys"), { recursive: true });
+    const root = await originRepositoryAt(path.join(outer, "phys"));
+    await fs.symlink(path.join(outer, "phys"), path.join(outer, "link"));
+    const registered = path.join(outer, "link", "clone");
+    const calls = { orca: [], launch: [] };
+    const orca = fakeOrca(root, calls.orca, new Set([`path:${registered}`]));
+    await captureStart(root, "files", { orca });
+    const create = calls.orca.find((entry) => entry.args[0] === "create");
+    const repo = create.args[create.args.indexOf("--repo") + 1];
+
+    assert.equal(repo, `path:${registered}`);
+    assert.equal(calls.orca.some((entry) => entry.args[0] === "list"), true);
+    await fs.stat(path.join(root, "flow-1"));
+  } finally {
+    await fs.rm(outer, { recursive: true, force: true });
+  }
+});
+
+test("file mode start fast-forwards a base branch held by another worktree in that worktree", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await git(["switch", "-c", "dev"], root);
+    const holder = path.join(path.dirname(root), "mainwt");
+    await git(["worktree", "add", holder, "main"], root);
+    const { gitInvocations } = await captureStart(root);
+    const merge = gitInvocations.find(
+      ({ args, cwd }) => args === "merge --ff-only origin/main" && cwd === realpathSync(holder),
+    );
+
+    assert.ok(merge !== undefined);
+    assert.equal(
+      (await git(["rev-parse", "main"], holder)).trim(),
+      (await git(["rev-parse", "origin/main"], holder)).trim(),
+    );
+    assert.equal(await fs.readFile(path.join(root, "flow-1", "upstream.txt"), "utf8"), "upstream\n");
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("file mode start fast-forwards a held base branch without parsing git's refusal text", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await git(["switch", "-c", "dev"], root);
+    const holder = path.join(path.dirname(root), "mainwt");
+    await git(["worktree", "add", holder, "main"], root);
+    // 中文 locale 的 git 拒绝 branch -f 时没有 "cannot force update" 字样；
+    // 找持有 base 的 worktree 不能依赖解析这条报错文案。
+    const chineseRefusalGit = async (args, cwd) => {
+      if (args[0] === "branch" && args[1] === "-f")
+        throw new Error("致命错误：无法强制更新被工作区 'mainwt' 所使用的分支 'main'");
+      return git(args, cwd);
+    };
+    const { gitCalls, gitInvocations } = await captureStart(root, "files", { git: chineseRefusalGit });
+    const merge = gitInvocations.find(
+      ({ args, cwd }) => args === "merge --ff-only origin/main" && cwd === realpathSync(holder),
+    );
+
+    assert.equal(gitCalls.includes("branch -f main origin/main"), false);
+    assert.ok(merge !== undefined);
+    assert.equal(
+      (await git(["rev-parse", "main"], holder)).trim(),
+      (await git(["rev-parse", "origin/main"], holder)).trim(),
+    );
+  } finally {
+    await fs.rm(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test("file mode start refuses when the worktree holding the base branch is dirty", async () => {
+  const root = await originRepository();
+  try {
+    await advanceOrigin(root);
+    await git(["switch", "-c", "dev"], root);
+    const holder = path.join(path.dirname(root), "mainwt");
+    await git(["worktree", "add", holder, "main"], root);
+    await fs.writeFile(path.join(holder, "dirty.txt"), "dirty\n");
+    const escapedHolder = realpathSync(holder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await assert.rejects(
+      () => captureStart(root),
+      new RegExp(`本地 base 分支 main 不能快进到 origin/main；.*；${escapedHolder} 检出了 main 且有未提交改动，先处理再重试`),
+    );
+    assert.equal(
+      (await git(["rev-parse", "main"], holder)).trim() !==
+        (await git(["rev-parse", "origin/main"], holder)).trim(),
+      true,
+    );
   } finally {
     await fs.rm(path.dirname(root), { recursive: true, force: true });
   }

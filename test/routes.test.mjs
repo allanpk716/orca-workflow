@@ -80,8 +80,10 @@ async function orcaPath({
 }
 
 async function orcaEnv(files, bin) {
+  // 调用方 shell 里的 FLOW_ROUTES_FILE 不能盖过测试自己的临时 Route 文件。
+  const { FLOW_ROUTES_FILE: _ignored, ...inherited } = process.env;
   return {
-    ...process.env,
+    ...inherited,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     FLOW_ORCA_INSTALLED: files.installed,
     FLOW_ORCA_CODEX: files.codex,

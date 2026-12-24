@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
-import { runUpgradeCommand, upgradeWorkflow } from "../skills/flow/upgrade.mjs";
+import { runUpgradeCommand, upgradeWorkflow, versionOverview } from "../skills/flow/upgrade.mjs";
 
 const flowctl = path.resolve("skills/flow/flowctl.mjs");
 
@@ -123,6 +123,57 @@ async function stateIo(overrides = {}) {
   return { ...makeUpgradeIo(overrides), stateDir };
 }
 
+async function writeVersionCache(stateDir, cache) {
+  await fs.writeFile(path.join(stateDir, "version-check.json"), `${JSON.stringify(cache, null, 2)}\n`);
+}
+
+async function versionCacheIo() {
+  const io = await stateIo();
+  const workflowUrl = "https://example.invalid/workflow.git";
+  const pluginUrl = "https://example.invalid/plugin.git";
+  let currentHead = COMMITS.v130;
+  let currentDescribe = "v1.3.0";
+  const workflowRemoteCalls = [];
+  const git = async (args, options = {}) => {
+    if (args[0] === "remote" && args[1] === "get-url") return `${workflowUrl}\n`;
+    if (args[0] === "ls-remote") {
+      if (args.at(-1) === workflowUrl) {
+        workflowRemoteCalls.push(args);
+        return `${COMMITS.v140}\trefs/tags/v1.4.0\n`;
+      }
+      return `${COMMITS.v130}\trefs/tags/v0.4.0\n`;
+    }
+    if (args[0] === "describe") return `${currentDescribe}\n`;
+    if (args[0] === "rev-parse" && args[1] === "HEAD") return `${currentHead}\n`;
+    if (args[0] === "merge-base" && args[1] === "--is-ancestor") {
+      const [left, right] = [args[2], args[3]];
+      if ((left === currentHead && right === "HEAD") || (left === "HEAD" && right === currentHead)) return "";
+      const error = new Error(`not an ancestor: ${left} ${right}`);
+      error.exitCode = 1;
+      throw error;
+    }
+    const output = await io.git(args, options);
+    if (args[0] === "checkout" && args[1] === "--detach") {
+      currentHead = COMMITS.v140;
+      currentDescribe = "v1.4.0";
+    }
+    return output;
+  };
+  const orca = async (command, args, options = {}) => {
+    if (command === "plugin" && args[0] === "list") {
+      return {
+        plugins: [{
+          pluginKey: "allanpk716.flow",
+          version: "0.4.0",
+          source: { url: pluginUrl },
+        }],
+      };
+    }
+    return io.orca(command, args, options);
+  };
+  return { ...io, git, orca, workflowRemoteCalls };
+}
+
 test("upgradeWorkflow checks out the latest release, then reruns install and doctor", async () => {
   const io = await stateIo();
   const result = await upgradeWorkflow({ io });
@@ -136,6 +187,64 @@ test("upgradeWorkflow checks out the latest release, then reruns install and doc
     ["flowctl.mjs", "install", io.root],
     ["doctor.mjs", "--json", process.cwd()],
   ]);
+});
+
+test("upgradeWorkflow invalidates a fresh workflow version cache after fetching", async () => {
+  const io = await versionCacheIo();
+  const cache = {
+    workflow: {
+      url: "https://example.invalid/workflow.git",
+      tags: [{ tag: "v1.3.0", commit: COMMITS.v130 }],
+      checkedAt: 1_000,
+      error: null,
+    },
+    plugin: {
+      url: "https://example.invalid/plugin.git",
+      tags: [{ tag: "v0.4.0", commit: COMMITS.v130 }],
+      checkedAt: 1_000,
+      error: null,
+    },
+  };
+  await writeVersionCache(io.stateDir, cache);
+
+  const result = await upgradeWorkflow({ io });
+  assert.equal(result.status, "upgraded");
+  assert.equal(io.workflowRemoteCalls.length, 0);
+  const invalidated = JSON.parse(await fs.readFile(path.join(io.stateDir, "version-check.json"), "utf8"));
+  assert.equal(Object.hasOwn(invalidated, "workflow"), false);
+  assert.deepEqual(invalidated.plugin, cache.plugin);
+
+  const overview = await versionOverview({ io });
+  assert.equal(overview.workflow.current, "v1.4.0");
+  assert.equal(overview.workflow.latest, "v1.4.0");
+  assert.equal(io.workflowRemoteCalls.length, 1);
+});
+
+test("upgradeWorkflow succeeds when the version cache state directory is read-only", async () => {
+  const io = await stateIo();
+  const cachePath = path.join(io.stateDir, "version-check.json");
+  const cache = {
+    workflow: {
+      url: "https://example.invalid/workflow.git",
+      tags: [{ tag: "v1.3.0", commit: COMMITS.v130 }],
+      checkedAt: 1_000,
+      error: null,
+    },
+  };
+  await writeVersionCache(io.stateDir, cache);
+  await fs.chmod(cachePath, 0o400);
+  await fs.chmod(io.stateDir, 0o500);
+
+  try {
+    const result = await upgradeWorkflow({ io });
+    assert.equal(result.status, "upgraded");
+    assert.deepEqual(io.checkouts, [["checkout", "--detach", "v1.4.0"]]);
+  } finally {
+    await fs.chmod(cachePath, 0o600);
+    await fs.chmod(io.stateDir, 0o700);
+  }
+  const unchanged = JSON.parse(await fs.readFile(cachePath, "utf8"));
+  assert.deepEqual(unchanged, cache);
 });
 
 test("runUpgradeCommand prints the success line and exits zero", async () => {

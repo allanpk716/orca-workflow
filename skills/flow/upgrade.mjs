@@ -91,6 +91,19 @@ async function readCache(stateDir) {
   }
 }
 
+async function invalidateCacheEntry(stateDir, target) {
+  const cache = await readCache(stateDir);
+  if (!Object.hasOwn(cache, target)) return;
+  const nextCache = { ...cache };
+  delete nextCache[target];
+  try {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(cacheFile(stateDir), `${JSON.stringify(nextCache, null, 2)}\n`);
+  } catch {
+    // A read-only state directory must not block the upgrade itself.
+  }
+}
+
 function cacheEntryFresh(entry, now) {
   if (entry === null || typeof entry !== "object") return false;
   if (typeof entry.checkedAt !== "number") return false;
@@ -477,6 +490,7 @@ export async function upgradeWorkflow({ tag = null, force = false, io = {} } = {
   } catch (error) {
     return workflowResult("failed", { to: target, reason: `git fetch --tags origin 失败：${error.message}` });
   }
+  await invalidateCacheEntry(normalized.stateDir, "workflow");
   const current = await describeCurrent(git, normalized.root);
   let releases;
   try {

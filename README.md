@@ -387,6 +387,24 @@ removes only symlinks owned by this repository; there is no legacy cleanup
 mode. New clones must run the `git config` command above so the pre-commit
 hook runs the L0 tests and budget check.
 
+## Route 格式与 Supported agent
+
+Route table 的每一行写成 `agent / model / effort`，模型 id 里可以包含 `/`。例如把
+实现 Stage 接到 pi 的智谱模型：
+
+```ini
+implement = pi / zai-coding-cn/glm-5.3 / high
+```
+
+旧写法 `codex/glm-5.3/high`（斜杠两侧不带空格）继续可用；`routes init` 和
+`routes set` 写回时一律使用带空格的 ` / ` 格式。
+
+flow 只支持 4 个 Supported agent：`claude`、`codex`、`pi`、`dsh`。Route 里写其他
+agent（例如 kimi、qwen-code）会被拒绝，并提示改用 pi 接对应厂商。claude 和 codex
+按整个 agent 接一家厂商（claude 走 Orca 设置里的环境变量，codex 走
+`~/.codex/config.toml` 的 `model_provider`）；pi 的模型 id 写成 `provider/id`，
+每条 Route 可以选不同厂商；dsh 固定接 DeepSeek。详见 ADR 0019。
+
 ## Worker 上限（max_workers）
 
 在 Route table 里设置 `max_workers`，可以限制本机同时运行的 supervised Worker
@@ -566,7 +584,7 @@ limited to README, GLOSSARY, ADRs, and each skill's `SKILL.md`.
 - 按依赖并行实现、每票子 worktree、票分支合回与冲突 Worker（M2，ADR 0004）。
 - `/flow merge` 合并队列、合并前同步 main。
 - 自动合并到 main、无人值守落地、自动拍板。
-- 原生 Windows（PowerShell/cmd）；Claude harness 跑 GLM 的组合（claude-glm、claude-flash）。
+- 原生 Windows（PowerShell/cmd）；自建 claude 启动器（claude-glm、claude-flash）不做；claude 接第三方厂商改走 Orca 设置的环境变量（ADR 0019）。
 - 按仓库覆盖 Route；Route 到期、迁移、已验证目录。
 - 部署、上线、发版；成本统计（只列 Route 和耗时）；复盘（需要时手动用 retro）；wayfinder 地图与批量规划；看板。
 - 本项目自己的 release 流程。

@@ -6,7 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import {
+  claudeAliasMappings,
+  judgeClaudeBackend,
+  judgeCodexBackend,
+  judgeDshBackend,
   parseVersionTag,
+  parseCodexConfig,
+  judgePiBackend,
   judgeNodeVersion,
   judgePlatform,
   isWsl,
@@ -146,13 +152,139 @@ test("judgeRoutes reports parse errors and summarises a healthy table", () => {
   assert.doesNotMatch(bad.fix, /<orca-workflow>/);
   assert.match(bad.fix, /flowctl\.mjs routes init/);
   const good = judgeRoutes({
-    routes: { routes: { design: { agent: "codex", model: "glm-5.4" }, implement: { agent: "codex", model: "glm-5.3-flash" } } },
+    routes: {
+      routes: {
+        design: { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" },
+        implement: { agent: "codex", model: "glm-5.3" },
+      },
+    },
   });
   assert.equal(good.status, "ok");
-  assert.match(good.summary, /design=codex\/glm-5.4/);
+  assert.match(good.summary, /design=pi \/ zai-coding-cn\/glm-5\.3 \/ high/);
+  assert.match(good.summary, /implement=codex \/ glm-5\.3/);
   const empty = judgeRoutes({ routes: { routes: {} } });
   assert.equal(empty.status, "ok");
   assert.equal(empty.summary, "");
+});
+
+test("judgeRoutes rejects agents outside the Supported agent list with advice", () => {
+  const result = judgeRoutes({
+    routes: {
+      routes: {
+        design: { agent: "kimi", model: "moonshot-v1" },
+        implement: { agent: "qwen-code", model: "qwen3" },
+      },
+    },
+  });
+  assert.equal(result.status, "fail");
+  assert.match(result.summary, /kimi、qwen-code/);
+  assert.match(result.fix, /Kimi 模型请用 pi 接/);
+  assert.match(result.fix, /Qwen 请用 pi 接/);
+});
+
+test("claudeAliasMappings and judgeClaudeBackend tell official from third-party mappings", () => {
+  const officialModels = [
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "opus", label: "Opus" },
+    { id: "sonnet", label: "Sonnet" },
+    { id: "haiku", label: "Haiku" },
+  ];
+  assert.deepEqual(claudeAliasMappings(officialModels), {});
+  const official = judgeClaudeBackend(officialModels);
+  assert.equal(official.status, "ok");
+  assert.equal(official.summary, "claude：Anthropic 官方");
+
+  const mappedModels = [
+    { id: "glm-5.3", label: "glm-5.3" },
+    { id: "opus", label: "glm-5.3" },
+    { id: "sonnet", label: "Sonnet" },
+  ];
+  assert.deepEqual(claudeAliasMappings(mappedModels), { opus: "glm-5.3" });
+  const mapped = judgeClaudeBackend(mappedModels);
+  assert.equal(mapped.status, "ok");
+  assert.match(mapped.summary, /claude\/opus → glm-5\.3（第三方厂商，由 Orca 设置 → Agents → Claude 的环境变量决定）/);
+  assert.doesNotMatch(mapped.summary, /claude\/sonnet/);
+});
+
+test("parseCodexConfig reads top-level keys and the selected provider base_url", () => {
+  const config = [
+    "check_for_update_on_startup = false",
+    'model_provider = "zai"',
+    'model_catalog_json = "~/.codex/models.json"',
+    "",
+    "[model_providers.zai]",
+    'name = "Zhipu"',
+    'base_url = "https://open.bigmodel.cn/api/v1"',
+    'experimental_bearer_token = "sk-secret"',
+    "",
+    "[model_providers.other]",
+    'base_url = "https://other.example/v1"',
+    "",
+  ].join("\n");
+
+  assert.deepEqual(parseCodexConfig(config), {
+    provider: "zai",
+    baseUrl: "https://open.bigmodel.cn/api/v1",
+    catalogFile: "~/.codex/models.json",
+  });
+  assert.deepEqual(parseCodexConfig(""), { provider: null, baseUrl: null, catalogFile: null });
+  assert.equal(parseCodexConfig(null).provider, null);
+});
+
+test("parseCodexConfig never reads or exposes key or token lines", () => {
+  const config = [
+    'model_provider = "zai"',
+    "[model_providers.zai]",
+    'base_url = "https://api.example/?token=sk-secret"',
+    'env_key = "ZAI_TOKEN"',
+    'experimental_bearer_token = "sk-secret-token-value"',
+    "",
+  ].join("\n");
+  const parsed = parseCodexConfig(config);
+  const rendered = JSON.stringify([parsed, judgeCodexBackend(config)]);
+
+  assert.equal(parsed.provider, "zai");
+  assert.equal(parsed.baseUrl, null);
+  assert.doesNotMatch(rendered, /sk-secret|ZAI_TOKEN/);
+});
+
+test("judgeCodexBackend shows the configured provider or the OpenAI default", () => {
+  const official = judgeCodexBackend("check_for_update_on_startup = false\n");
+  assert.equal(official.status, "ok");
+  assert.match(official.summary, /codex：OpenAI 官方（model_provider 未设置）/);
+
+  const custom = judgeCodexBackend([
+    'model_provider = "zai"',
+    "[model_providers.zai]",
+    'base_url = "https://open.bigmodel.cn/api/v1"',
+    "",
+  ].join("\n"));
+  assert.equal(custom.status, "ok");
+  assert.match(custom.summary, /codex：provider=zai（https:\/\/open\.bigmodel\.cn\/api\/v1）/);
+});
+
+test("judgePiBackend fails fake pi, accepts a real catalog, and skips when unused", () => {
+  assert.equal(judgePiBackend({ used: false }).status, "skip");
+
+  const healthy = judgePiBackend({ used: true, catalogOk: true, models: ["zai-coding-cn/glm-5.3"] });
+  assert.equal(healthy.status, "ok");
+  assert.match(healthy.summary, /pi：zai-coding-cn（每条 Route 可选不同厂商）/);
+
+  const fake = judgePiBackend({ used: true, catalogError: "查询失败", version: "2.1.346 (Claude Code)" });
+  assert.equal(fake.status, "fail");
+  assert.match(fake.summary, /PATH 上的 pi 不是真 Pi（Orca 1\.4\.321 起用 Pi RPC 探测模型）/);
+  assert.match(fake.fix, /安装 @earendil-works\/pi-coding-agent；flow 不会自动覆盖已有的 pi 命令/);
+  assert.equal(judgePiBackend({ used: true, catalogError: "查询失败", version: "pi 1.11" }).status, "fail");
+  assert.equal(judgePiBackend({ used: true, catalogError: "查询失败", version: null }).status, "fail");
+  assert.equal(judgePiBackend({ used: true, catalogError: "查询失败", version: "1.11.0" }).status, "warn");
+});
+
+test("judgeDshBackend explains Chat mode and skips when dsh is unused", () => {
+  assert.equal(judgeDshBackend(false).status, "skip");
+  assert.match(judgeDshBackend(false).summary, /Route 未用到 dsh/);
+  const used = judgeDshBackend(true);
+  assert.equal(used.status, "ok");
+  assert.match(used.summary, /dsh 固定接 DeepSeek；model\/effort 只在 Chat 模式下生效，请在 Orca 里把 dsh 设为 Chat 模式/);
 });
 
 test("judgeRouteModels checks every agent's catalog and degrades on query errors", () => {
@@ -169,6 +301,33 @@ test("judgeRouteModels checks every agent's catalog and degrades on query errors
   assert.equal(judgeRouteModels({ codex: ["glm-5.3"] }, {}, { codex: "查询失败" }).status, "skip");
   const empty = judgeRouteModels({ codex: [] }, { codex: [] }, {});
   assert.equal(empty.status, "ok");
+});
+
+test("judgeRouteModels adds agent-specific fixes, effort errors, and claude mapping notes", () => {
+  const result = judgeRouteModels(
+    { codex: ["glm-5.4"], claude: ["opus"] },
+    {
+      codex: [{ id: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] }],
+      claude: [{ id: "opus", label: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] }],
+    },
+    {},
+    {
+      codexCatalogFile: "~/.codex/custom-models.json",
+      claudeMappings: { opus: "glm-5.3" },
+      routeEntries: [
+        { agent: "claude", model: "opus", effort: "max" },
+        { agent: "codex", model: "glm-5.3", effort: "high" },
+      ],
+    },
+  );
+
+  assert.equal(result.status, "fail");
+  assert.match(result.summary, /codex\/glm-5\.4/);
+  assert.match(result.summary, /claude\/opus does not support effort "max" \(supported: low, high\)/);
+  assert.match(result.summary, /该档位已映射到 glm-5\.3/);
+  assert.match(result.fix, /~\/\.codex\/custom-models\.json/);
+  assert.match(result.fix, /Orca 设置 → Agents → Claude/);
+  assert.match(result.fix, /调整 Route/);
 });
 
 test("judgeCredentialHelper mirrors preflight for https origins only", () => {

@@ -26,6 +26,16 @@ export { flowStateDir };
 // Pure core: no I/O. Inputs and outputs are strings or JSON-like values.
 
 export const ROUTE_STAGES = ["coordinator", "design", "implement", "review", "diagnose"];
+export const SUPPORTED_AGENTS = ["claude", "codex", "pi", "dsh"];
+const AGENT_ROUTE_ADVICE = {
+  kimi: "Kimi 模型请用 pi 接，例如 pi / moonshotai/<模型>（或 kimi-coding/<模型>）",
+  "minimax-code": "MiniMax 请用 pi 接：pi / minimax/<模型>",
+  "qwen-code": "Qwen 请用 pi 接：pi / qwen-token-plan/<模型>",
+};
+export function unsupportedAgentAdvice(agent) {
+  return AGENT_ROUTE_ADVICE[agent] ??
+    "flow 只支持 claude、codex、pi、dsh；其他厂商的模型请用 pi 接（模型写成 provider/id），见 ADR 0019";
+}
 const ROUTE_PRESETS = {
   claude: {
     coordinator: { agent: "claude", model: "sonnet", effort: "low" },
@@ -102,7 +112,9 @@ export function parseRoutes(text, { complete = true } = {}) {
       parsed[field] = value;
       continue;
     }
-    const parts = value.split("/").map((part) => part.trim());
+    // 新格式用 " / " 切分，模型 id 里可以再含 "/"（pi 的 provider/id）；
+    // 不含 " / " 的旧写法回退按 "/" 切分，保证旧 Route table 原样可用。
+    const parts = (value.includes(" / ") ? value.split(" / ") : value.split("/")).map((part) => part.trim());
     if (parts.length < 2 || parts.length > 3 || parts.some((part) => !part))
       throw new Error(`invalid route value on line ${line}: ${value}`);
     const [agent, model, effort] = parts;
@@ -132,7 +144,7 @@ function replaceRouteLine(text, key, replacement) {
   return `${lines.join("\n")}\n${replacement}\n`;
 }
 const routeParts = (route) => [route?.agent, route?.model, route?.effort].filter((part) => part !== undefined);
-function formatRoute(route) {
+export function formatRoute(route) {
   return routeParts(route).join(" / ");
 }
 function formatRoutesText(preset, routes) {
@@ -184,7 +196,7 @@ function instantiateRoutePreset(preset, codexModel, catalog) {
 function defaultCodexModel(catalog) {
   return catalog.agents.find((agent) => agent.id === "codex")?.models.find((model) => model.isDefault)?.id;
 }
-const routeArgs = (route) => {
+export const routeArgs = (route) => {
   const [agent, model, effort] = routeParts(route);
   return ["--agent", agent, "--model", model, ...(effort !== undefined ? ["--effort", effort] : [])];
 };
@@ -230,8 +242,13 @@ const normalizeModel = (model) => ({
 });
 
 export function validateRoute(route, catalog) {
+  if (!SUPPORTED_AGENTS.includes(route.agent))
+    throw new Error(`agent "${route.agent}" is not supported: ${unsupportedAgentAdvice(route.agent)}`);
   const agent = catalog.agents.find((entry) => entry.id === route.agent);
-  if (agent === undefined) throw new Error(`agent "${route.agent}" is not installed`);
+  if (agent === undefined) {
+    const hint = route.agent === "pi" ? "；pi 需要 PATH 上是真 Pi（@earendil-works/pi-coding-agent），运行 doctor 查看" : "";
+    throw new Error(`agent "${route.agent}" is not installed or its model catalog is unavailable${hint}`);
+  }
   const model = agent.models.find((entry) => entry.id === route.model);
   if (model === undefined) throw new Error(`agent "${route.agent}" does not have model "${route.model}"`);
   if (route.effort === undefined) return;
@@ -251,7 +268,7 @@ export function buildRoutesMenu(routes, catalog) {
       note:
         key === "coordinator" ? "Only affects the next Flow or the next resume" : "Takes effect on the next dispatch",
     })),
-    agents: catalog.agents,
+    agents: catalog.agents.filter((agent) => SUPPORTED_AGENTS.includes(agent.id)),
     reportInterval: routes.reportInterval,
     watchInterval: routes.watchInterval,
   };
@@ -1109,8 +1126,21 @@ export function parseProgress(comments) {
   return null;
 }
 
-const progressRoute = (route) =>
-  typeof route === "string" ? route.replaceAll(" ", "") : routeParts(route).filter(Boolean).join("/");
+const progressRouteParts = (route) =>
+  typeof route === "string"
+    ? String(route).replaceAll(" ", "").split("/")
+    : routeParts(route).filter(Boolean);
+// 进度标记里的 route 每段做 encodeURIComponent，pi 的 "provider/id" 模型才不会被
+// 切坏；旧标记不含 "%"，读取端按段 decodeURIComponent 即可兼容。
+const progressRoute = (route) => progressRouteParts(route).map((part) => encodeURIComponent(part)).join("/");
+const progressRouteText = (route) =>
+  String(route ?? "").split("/").map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      return part;
+    }
+  }).join("/");
 function formatElapsed(ms) {
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
   if (minutes < 60) return minutes === 0 ? "<1m" : `${minutes}m`;
@@ -1218,7 +1248,8 @@ export function progressReport(snapshot, previous = null, { done = false } = {})
     }
   }
   lines.push("Stage 记录：");
-  for (const row of rows) lines.push(`- Stage ${row.stage}：Route ${row.route}，耗时 ${formatElapsed(row.duration)}`);
+  for (const row of rows)
+    lines.push(`- Stage ${row.stage}：Route ${progressRouteText(row.route)}，耗时 ${formatElapsed(row.duration)}`);
   if (done)
     lines.push(`总耗时：${formatElapsed((state.done ?? snapshot.now) - (state.stages[0]?.at ?? snapshot.now))}`);
   const stagesText = state.stages.map(({ stage, at, route }) => `${stage}@${at}@${route}`).join(",");

@@ -16,6 +16,7 @@ import {
   isReportInterval,
   normalizeCatalog,
   parseRoutes,
+  resolveRouteModel,
   routeArgs,
   setRoutesText,
   validateRoute,
@@ -32,15 +33,19 @@ const installed = fixture("orca-agent-installed.json").result;
 const codexModels = fixture("orca-agent-models-codex.json").result;
 const claudeModels = fixture("orca-agent-models-claude.json").result;
 const piModels = fixture("orca-agent-models-pi.json").result;
+const dshModels = fixture("orca-agent-models-dsh.json").result;
 const failedModels = fixture("orca-agent-models-error.json");
 const catalog = normalizeCatalog(installed, [codexModels, claudeModels]);
 const piCatalog = normalizeCatalog(installed, [codexModels, claudeModels, piModels]);
+const installedWithDsh = { ...installed, agents: [...installed.agents, { id: "dsh" }] };
+const dshCatalog = normalizeCatalog(installedWithDsh, [codexModels, claudeModels, piModels, dshModels]);
 const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
 async function orcaPath({
   codexModels: customCodexModels = codexModels,
   installed: customInstalled = installed,
   piModels: customPiModels = piModels,
+  dshModels: customDshModels = dshModels,
 } = {}) {
   const root = await trackedMkdtemp(join(tmpdir(), "flow-routes-orca-"));
   const bin = join(root, "bin");
@@ -49,12 +54,14 @@ async function orcaPath({
     codex: join(root, "codex.json"),
     claude: join(root, "claude.json"),
     pi: join(root, "pi.json"),
+    dsh: join(root, "dsh.json"),
   };
   await fs.mkdir(bin, { recursive: true });
   await writeFile(files.installed, JSON.stringify({ ok: true, result: customInstalled }), "utf8");
   await writeFile(files.codex, JSON.stringify({ ok: true, result: customCodexModels }), "utf8");
   await writeFile(files.claude, JSON.stringify({ ok: true, result: claudeModels }), "utf8");
   await writeFile(files.pi, JSON.stringify({ ok: true, result: customPiModels }), "utf8");
+  await writeFile(files.dsh, JSON.stringify({ ok: true, result: customDshModels }), "utf8");
   await writeFile(join(bin, "orca"), [
     "#!/bin/sh",
     'case "$*" in',
@@ -62,6 +69,7 @@ async function orcaPath({
     '  "agent models --agent codex --json") cat "$FLOW_ORCA_CODEX" ;;',
     '  "agent models --agent claude --json") cat "$FLOW_ORCA_CLAUDE" ;;',
     '  "agent models --agent pi --json") cat "$FLOW_ORCA_PI" ;;',
+    '  "agent models --agent dsh --json") cat "$FLOW_ORCA_DSH" ;;',
     '  "agent models --agent "*) echo \'{"ok":true,"result":{"models":[]}}\' ;;',
     "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
     "esac",
@@ -79,6 +87,7 @@ async function orcaEnv(files, bin) {
     FLOW_ORCA_CODEX: files.codex,
     FLOW_ORCA_CLAUDE: files.claude,
     FLOW_ORCA_PI: files.pi,
+    FLOW_ORCA_DSH: files.dsh,
   };
 }
 
@@ -279,6 +288,46 @@ test("Route validation rejects unknown agents, models, and efforts", () => {
   );
 });
 
+test("resolveRouteModel canonicalizes dsh labels and JSON array ids", () => {
+  const pro = '["deepseek-official","deepseek-v4-pro"]';
+  const flash = '["deepseek-official","DeepSeek-V4.1-Flash"]';
+
+  assert.equal(resolveRouteModel({ agent: "dsh", model: pro }, dshCatalog), pro);
+  assert.equal(resolveRouteModel({ agent: "dsh", model: "deepseek-v4-pro" }, dshCatalog), pro);
+  assert.equal(resolveRouteModel({ agent: "dsh", model: "deepseek-v4.1-flash" }, dshCatalog), flash);
+  assert.throws(
+    () => resolveRouteModel({ agent: "dsh", model: "unknown" }, dshCatalog),
+    /does not have model "unknown" \(available: .*deepseek-v4-pro/
+  );
+
+  const ambiguous = normalizeCatalog(
+    { agents: [{ id: "dsh" }] },
+    [{
+      agent: "dsh",
+      models: [
+        { id: '["deepseek-official","same"]', label: "same", efforts: [] },
+        { id: '["other","same"]', label: "other", efforts: [] },
+      ],
+    }],
+  );
+  assert.throws(
+    () => resolveRouteModel({ agent: "dsh", model: "same" }, ambiguous),
+    /matches multiple catalog models: \["deepseek-official","same"\]、\["other","same"\]/
+  );
+});
+
+test("validateRoute lists available models when a model is unknown", () => {
+  const pro = '["deepseek-official","deepseek-v4-pro"]';
+  const flash = '["deepseek-official","DeepSeek-V4.1-Flash"]';
+
+  assert.throws(
+    () => validateRoute({ agent: "dsh", model: "unknown" }, dshCatalog),
+    (error) =>
+      error.message ===
+        `agent "dsh" does not have model "unknown" (available: ${pro}（deepseek-v4-pro）、${flash}（DeepSeek-V4.1-Flash）)`
+  );
+});
+
 test("Route validation rejects agents outside the Supported agent list with advice", () => {
   const cases = [
     [
@@ -398,6 +447,27 @@ test("routes set writes a pi provider/id model and validates it against the pi c
   assert.deepEqual(parseRoutes(text).routes.implement, {
     agent: "pi",
     model: "zai-coding-cn/glm-5.3",
+    effort: "high",
+  });
+});
+
+test("routes set writes the canonical dsh model id when the user gives its label", async () => {
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-dsh-")), "routes");
+  await writeFile(file, ROUTE_TABLE_TEXT, "utf8");
+  const { bin, files } = await orcaPath({ installed: installedWithDsh });
+  const result = spawnSync(
+    process.execPath,
+    [flowctl, "routes", "set", "implement", "dsh", "deepseek-v4-pro", "high"],
+    { env: { FLOW_ROUTES_FILE: file, ...(await orcaEnv(files, bin)) }, encoding: "utf8" },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'implement = dsh / ["deepseek-official","deepseek-v4-pro"] / high\n');
+  const text = await readFile(file, "utf8");
+  assert.match(text, /implement = dsh \/ \["deepseek-official","deepseek-v4-pro"\] \/ high/);
+  assert.deepEqual(parseRoutes(text).routes.implement, {
+    agent: "dsh",
+    model: '["deepseek-official","deepseek-v4-pro"]',
     effort: "high",
   });
 });

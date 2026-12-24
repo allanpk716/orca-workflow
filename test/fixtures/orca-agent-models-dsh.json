@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "result": {
+    "agent": "dsh",
+    "models": [
+      {
+        "id": "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+        "label": "deepseek-v4-pro",
+        "isDefault": true,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" }
+        ],
+        "defaultEffort": "high"
+      },
+      {
+        "id": "[\"deepseek-official\",\"DeepSeek-V4.1-Flash\"]",
+        "label": "DeepSeek-V4.1-Flash",
+        "isDefault": false,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" }
+        ],
+        "defaultEffort": "low"
+      }
+    ]
+  }
+}

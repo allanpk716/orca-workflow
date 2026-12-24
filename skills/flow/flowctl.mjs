@@ -241,7 +241,7 @@ const normalizeModel = (model) => ({
   defaultEffort: model.defaultEffort ?? null,
 });
 
-export function validateRoute(route, catalog) {
+function routeCatalogAgent(route, catalog) {
   if (!SUPPORTED_AGENTS.includes(route.agent))
     throw new Error(`agent "${route.agent}" is not supported: ${unsupportedAgentAdvice(route.agent)}`);
   const agent = catalog.agents.find((entry) => entry.id === route.agent);
@@ -249,8 +249,55 @@ export function validateRoute(route, catalog) {
     const hint = route.agent === "pi" ? "；pi 需要 PATH 上是真 Pi（@earendil-works/pi-coding-agent），运行 doctor 查看" : "";
     throw new Error(`agent "${route.agent}" is not installed or its model catalog is unavailable${hint}`);
   }
+  return agent;
+}
+
+function availableRouteModels(agent) {
+  const models = agent.models.slice(0, 10).map((model) =>
+    model.label === model.id ? model.id : `${model.id}（${model.label}）`
+  );
+  if (agent.models.length > 10) models.push(`等 ${agent.models.length} 个`);
+  return models.join("、");
+}
+
+function missingRouteModelError(route, agent) {
+  return `agent "${route.agent}" does not have model "${route.model}" (available: ${availableRouteModels(agent)})`;
+}
+
+function equalsIgnoreCase(left, right) {
+  return String(left).toLowerCase() === String(right).toLowerCase();
+}
+
+function jsonIdArrayLastElement(id) {
+  try {
+    const value = JSON.parse(String(id));
+    if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== "string")) return null;
+    return value.at(-1);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveRouteModel(route, catalog) {
+  const agent = routeCatalogAgent(route, catalog);
+  const exact = agent.models.find((model) => model.id === route.model);
+  if (exact !== undefined) return exact.id;
+  const candidates = agent.models.filter((model) =>
+    equalsIgnoreCase(model.label, route.model) ||
+    equalsIgnoreCase(jsonIdArrayLastElement(model.id), route.model)
+  );
+  if (candidates.length === 1) return candidates[0].id;
+  if (candidates.length > 1) {
+    const ids = candidates.map((model) => model.id).join("、");
+    throw new Error(`agent "${route.agent}" model "${route.model}" matches multiple catalog models: ${ids}`);
+  }
+  throw new Error(missingRouteModelError(route, agent));
+}
+
+export function validateRoute(route, catalog) {
+  const agent = routeCatalogAgent(route, catalog);
   const model = agent.models.find((entry) => entry.id === route.model);
-  if (model === undefined) throw new Error(`agent "${route.agent}" does not have model "${route.model}"`);
+  if (model === undefined) throw new Error(missingRouteModelError(route, agent));
   if (route.effort === undefined) return;
   const efforts = model.efforts.map((entry) => entry.value);
   if (!efforts.includes(route.effort)) {
@@ -5451,7 +5498,9 @@ async function runRoutes(command, args = []) {
     if (values.length < 2 || values.length > 3) throw new Error("usage: routes set <stage> <agent> <model> [effort]");
     const route = { agent: values[0], model: values[1] };
     if (values[2] !== undefined) route.effort = values[2];
-    validateRoute(route, await fetchRoutesCatalog());
+    const catalog = await fetchRoutesCatalog();
+    route.model = resolveRouteModel(route, catalog);
+    validateRoute(route, catalog);
     await fs.writeFile(routesFilePath(), setRoutesText(text, key, route), "utf8");
     console.log(`${key} = ${formatRoute(route)}`);
     return;

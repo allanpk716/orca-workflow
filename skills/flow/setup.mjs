@@ -203,6 +203,7 @@ export function planSetup({
     },
     steps: setupSteps(
       assignment,
+      routes,
       unassigned,
       accountIds,
       { ...detection, catalog },
@@ -333,7 +334,7 @@ function catalogDefaultModel(catalog, agent) {
   return catalog.agents.find((entry) => entry.id === agent)?.models.find((model) => model.isDefault)?.id;
 }
 
-function setupSteps(assignment, unassigned, accounts, detection, providers, modelOverrides, missingModels) {
+function setupSteps(assignment, routes, unassigned, accounts, detection, providers, modelOverrides, missingModels) {
   const steps = [];
   if (assignment.codex !== null) {
     const id = assignment.codex.provider;
@@ -419,7 +420,7 @@ function setupSteps(assignment, unassigned, accounts, detection, providers, mode
       command: `pi auth login ${providerPiId(item.provider, providers)} --api-key`,
     });
   }
-  if (assignment.dsh !== null)
+  if (assignment.dsh !== null && Object.values(routes).some((route) => route.agent === "dsh"))
     steps.push({ actor: "human", agent: "dsh", provider: "deepseek", summary: "在 Orca 里把 dsh 设为 Chat 模式并登录 DeepSeek" });
   for (const id of unassigned)
     steps.push({ actor: "human", agent: null, provider: id, summary: "未分配：安装真 Pi 后重跑 setup plan" });
@@ -1148,7 +1149,8 @@ async function backupIfExists(file, timestamp, backups) {
 async function confirm(summary, { stdin = process.stdin, stdout = process.stdout } = {}) {
   console.log("将要做的改动（不含任何 key/token 值）：");
   for (const change of summary.changes) console.log(`- ${change}`);
-  if (summary.modelSlugs.length > 0) console.log(`- models：${summary.modelSlugs.join(", ")}`);
+  if (summary.modelSlugs.length > 0)
+    console.log(`- 配方模型：${summary.modelSlugs.join(", ")}（models.json 已有的条目全部保留）`);
   const rl = readline.createInterface({ input: stdin, output: stdout });
   const answer = await rl.question("确认写入？[y/N] ");
   rl.close();
@@ -1430,8 +1432,11 @@ function printResult(result, json, render) {
   console.log(render(result));
 }
 
-function renderDetect(detection) {
-  const lines = [`已安装 Supported agent：${detection.installedAgents.join("、") || "无"}`];
+export function renderDetect(detection) {
+  const installedAgents = detection.installedAgents.map((agent) =>
+    agent === "pi" && detection.piReal === false ? "pi（不是真 Pi）" : agent
+  );
+  const lines = [`已安装 Supported agent：${installedAgents.join("、") || "无"}`];
   for (const backend of detection.backends) lines.push(backend.summary);
   for (const [agent, models] of Object.entries(detection.models))
     lines.push(`${agent} 目录模型：${models.join("、") || "无"}`);

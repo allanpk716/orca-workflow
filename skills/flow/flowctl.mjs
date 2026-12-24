@@ -3292,9 +3292,18 @@ function localMergeMessage(flow, tickets) {
   ].join("\n");
 }
 
+async function localBaseBranch(flow, git, root) {
+  if (flow.baseBranch) return flow.baseBranch;
+  return detectDefaultBranch(git, {
+    cwd: root,
+    localFallback: !(await originExists(git, { cwd: root })),
+  });
+}
+
 async function localMergeState(flow, git, root) {
+  const baseBranch = await localBaseBranch(flow, git, root);
   try {
-    await git(["merge-tree", "--write-tree", flow.baseBranch ?? DEFAULT_BASE_BRANCH, `flow-${flow.id}`], {
+    await git(["merge-tree", "--write-tree", baseBranch, `flow-${flow.id}`], {
       cwd: root,
     });
     return "MERGEABLE";
@@ -3305,7 +3314,7 @@ async function localMergeState(flow, git, root) {
 }
 
 async function localFlowMerged(flow, git, root) {
-  const baseBranch = flow.baseBranch ?? DEFAULT_BASE_BRANCH;
+  const baseBranch = await localBaseBranch(flow, git, root);
   const branch = `refs/heads/flow-${flow.id}`;
   // 清理已删分支、后续步骤失败时，Flow 仍停在 ready：按已合并处理，复用补做清理。
   if (!(await localBranchExists(branch, git, { cwd: root }))) return flow.status === "ready";
@@ -3335,8 +3344,8 @@ async function localBranchExists(branch, git, options = {}) {
 }
 
 async function mergeLocalFlow(flow, tracker, { orca, git }) {
-  const baseBranch = flow.baseBranch ?? DEFAULT_BASE_BRANCH;
   const root = (await worktreeEntries(git))[0]?.[0] ?? process.cwd();
+  const baseBranch = await localBaseBranch(flow, git, root);
   if (!(await localFlowMerged(flow, git, root))) {
     if ((await localMergeState(flow, git, root)) === "CONFLICTING")
       throw new Error(`Flow #${flow.id} 与 ${baseBranch} 冲突；下一步：/flow resume ${flow.id}`);
@@ -3720,7 +3729,16 @@ async function collectStatusModel(selectedTracker, { orca, git, cleanup, globalU
   const issues = [...new Map([...active, ...ready].map((issue) => [issue.number, issue])).values()].sort(
     (left, right) => left.number - right.number,
   );
-  const flows = issues.map((issue) => flowFromIssue(issue.number, issue));
+  const detailedOpenById = new Map((Array.isArray(open) ? open : []).map((entry) => [entry.number, entry]));
+  const flows = issues.map((issue) => {
+    const detailed = detailedOpenById.get(issue.number);
+    if (detailed === undefined) return flowFromIssue(issue.number, issue);
+    return flowFromIssue(issue.number, {
+      ...issue,
+      body: detailed.body,
+      comments: detailed.comments,
+    });
+  });
   const rows = await collectFlowRows(flows, { orca, tracker: selectedTracker, git, cleanup, globalUsage, readQueue });
   const actions = [],
     running = [],

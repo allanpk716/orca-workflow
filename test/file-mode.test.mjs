@@ -46,9 +46,9 @@ async function git(args, cwd) {
 
 const runGit = (...args) => git(...args);
 
-async function repository(kind = "local") {
+async function repository(kind = "local", defaultBranch = "main") {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-"));
-  await git(["init", "--initial-branch=main"], root);
+  await git(["init", `--initial-branch=${defaultBranch}`], root);
   await git(["config", "user.name", "Test User"], root);
   await git(["config", "user.email", "test@example.invalid"], root);
   await git(["config", "flow.tracker", kind], root);
@@ -174,6 +174,24 @@ async function readyRepository(conflict, stage = "review") {
     await git(["commit", "--message", "base moves"], root);
   }
   return root;
+}
+
+async function masterReadyRepository(markerInComment) {
+  const root = await repository("local", "master");
+  const commonDir = path.join(root, (await git(["rev-parse", "--git-common-dir"], root)).trim());
+  const tracker = filesTracker({ root: path.join(commonDir, "flow") });
+  await tracker.createIssue({
+    title: "master 仓库",
+    body: "",
+    labels: ["flow:feature", "flow:ready", "stage:review"],
+  });
+  if (markerInComment) await tracker.addComment(1, "<!-- flow:base-branch=master -->");
+  await git(["switch", "-c", "flow-1"], root);
+  await fs.writeFile(path.join(root, "README.md"), "# master\nnew\n");
+  await git(["add", "."], root);
+  await git(["commit", "--message", "ticket #1 Refs #1: done"], root);
+  await git(["switch", "master"], root);
+  return { root, tracker };
 }
 
 async function mergeableRepository() {
@@ -770,6 +788,67 @@ test("file mode ready status uses merge-tree to choose merge or resume", async (
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("file mode status reads a master base marker from comments", async () => {
+  const { root, tracker } = await masterReadyRepository(true);
+  const gitCalls = [];
+  try {
+    const lines = await collectStatus({
+      trackerSetting: { kind: "files", scope: "local" },
+      cwd: root,
+      cleanup: false,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const after = await tracker.getIssue(1);
+
+    assert.equal(lines.some((line) => line.includes("/flow merge 1")), true, JSON.stringify(lines));
+    assert.equal(lines.some((line) => line.includes("查询失败")), false, JSON.stringify(lines));
+    assert.equal(gitCalls.includes("merge-tree --write-tree master flow-1"), true);
+    assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), false);
+    assert.deepEqual(
+      after.comments.map((comment) => comment.body),
+      ["<!-- flow:base-branch=master -->"],
+    );
+  } finally {
+    // trackedMkdtemp 的 after 钩子负责清理 fixture。
+  }
+});
+
+test("file mode ready status detects master when no base marker exists", async () => {
+  const { root, tracker } = await masterReadyRepository(false);
+  const issue = await tracker.getIssue(1);
+  const gitCalls = [];
+  try {
+    const lines = await statusFlows([issue], {
+      tracker,
+      git: async (args, options = {}) => {
+        gitCalls.push(args.join(" "));
+        return git(args, options.cwd ?? root);
+      },
+      gh: async () => {
+        throw new Error("unexpected gh call");
+      },
+      orca: async () => ({}),
+    });
+    const after = await tracker.getIssue(1);
+
+    assert.equal(lines.some((line) => line.includes("/flow merge 1")), true, JSON.stringify(lines));
+    assert.equal(lines.some((line) => line.includes("查询失败")), false, JSON.stringify(lines));
+    assert.equal(gitCalls.includes("merge-tree --write-tree master flow-1"), true);
+    assert.equal(gitCalls.includes("merge-tree --write-tree main flow-1"), false);
+    assert.deepEqual(after.comments, []);
+    assert.equal(after.body, "");
+  } finally {
+    // trackedMkdtemp 的 after 钩子负责清理 fixture。
   }
 });
 

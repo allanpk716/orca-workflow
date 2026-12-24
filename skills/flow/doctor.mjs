@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { MATTPCCOCK_SKILLS, parseRoutes } from "./flowctl.mjs";
+import { MATTPCCOCK_SKILLS, SUPPORTED_AGENTS, formatRoute, parseRoutes, unsupportedAgentAdvice } from "./flowctl.mjs";
 import { TRACKER_KINDS, readTrackerSetting, trackerDisplayName } from "./tracker.mjs";
 
 const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -102,25 +102,63 @@ export function judgeRoutes({ error, routes } = {}) {
       "ask the user to pick a Route preset (claude, codex, mixed), then run: " +
         `node ${flowctl} routes init <preset> [--codex-model <id>]`,
     );
-  const lines = Object.entries(routes.routes).map(([key, route]) => `${key}=${route.agent}/${route.model}`);
+  const unsupported = [
+    ...new Set(
+      Object.values(routes.routes)
+        .map((route) => route.agent)
+        .filter((agent) => !SUPPORTED_AGENTS.includes(agent)),
+    ),
+  ];
+  if (unsupported.length > 0)
+    return fail(
+      "routes",
+      `Route 表里有不支持的 agent：${unsupported.join("、")}`,
+      unsupported.map(unsupportedAgentAdvice).join("；"),
+    );
+  const lines = Object.entries(routes.routes).map(([key, route]) => `${key}=${formatRoute(route)}`);
   return ok("routes", lines.join("，"));
 }
 
-// routeModels: { agent: [model...] }；catalogs: { agent: [id...] }；errors: { agent: 原因 }。
+// routeModels: { agent: [model...] }；catalogs: { agent: [id 或完整模型对象] }；errors: { agent: 原因 }。
 // Route 表用到的每个 agent 的每个模型，都应在 orca 的该 agent 模型目录里（codex 查 models.json，
 // claude 查订阅目录——两边同一口径，flowctl routes set 校验用的也是这份目录）。
-export function judgeRouteModels(routeModels, catalogs, errors = {}) {
+// options.claudeMappings：claude 档位 → 已映射的厂商模型（见 claudeAliasMappings）；
+// options.routeEntries：Route 表原始条目，用于 effort 校验（沿用 flowctl 的报错口径）；
+// options.codexCatalogFile：config.toml 里 model_catalog_json 指向的文件。
+export function judgeRouteModels(routeModels, catalogs, errors = {}, options = {}) {
+  const { codexCatalogFile = null, claudeMappings = {}, routeEntries = [] } = options;
   const entries = Object.entries(routeModels ?? {});
   const missing = [];
   for (const [agent, models] of entries) {
     if (errors[agent] !== undefined) continue;
-    for (const model of models) if (!(catalogs[agent] ?? []).includes(model)) missing.push(`${agent}/${model}`);
+    const agentModels = (catalogs[agent] ?? []).map((entry) => (typeof entry === "string" ? { id: entry } : entry));
+    for (const model of models) if (!agentModels.some((entry) => entry.id === model)) missing.push(`${agent}/${model}`);
   }
-  if (missing.length > 0)
+  const effortProblems = [];
+  for (const route of routeEntries) {
+    if (route.effort === undefined || errors[route.agent] !== undefined) continue;
+    const agentModels = (catalogs[route.agent] ?? []).map((entry) =>
+      typeof entry === "string" ? { id: entry } : entry,
+    );
+    const model = agentModels.find((entry) => entry.id === route.model);
+    if (!Array.isArray(model?.efforts)) continue;
+    const efforts = model.efforts.map((entry) => entry.value);
+    if (efforts.includes(route.effort)) continue;
+    const note = route.agent === "claude" && claudeMappings[route.model] !== undefined
+      ? `（该档位已映射到 ${claudeMappings[route.model]}）`
+      : "";
+    effortProblems.push({
+      agent: route.agent,
+      text:
+        `${route.agent}/${route.model} does not support effort "${route.effort}" ` +
+        `(supported: ${efforts.join(", ")})${note}`,
+    });
+  }
+  if (missing.length > 0 || effortProblems.length > 0)
     return fail(
       "route-models",
-      `Route 表用到的模型不在对应 agent 目录：${missing.join("、")}`,
-      "codex 侧在 ~/.codex/models.json 补条目，claude 侧检查订阅/登录后重试；或 flowctl routes set 换成已有模型",
+      `Route 表的模型/effort 校验未通过：${[...missing, ...effortProblems.map((problem) => problem.text)].join("、")}`,
+      routeModelFix(missing, effortProblems, codexCatalogFile),
     );
   const listed = entries.flatMap(([agent, models]) => models.map((model) => `${agent}/${model}`)).join("、");
   const unverified = entries.filter(([agent]) => errors[agent] !== undefined).map(([agent]) => agent);
@@ -128,6 +166,135 @@ export function judgeRouteModels(routeModels, catalogs, errors = {}) {
     return skip("route-models", `模型目录均未能查询（${unverified.map((agent) => errors[agent]).join("；")}），跳过核对`);
   const note = unverified.length > 0 ? `（${unverified.join("、")} 的目录未能查询，未核对）` : "";
   return ok("route-models", `Route 用到的模型齐全：${listed}${note}`);
+}
+
+function routeModelFix(missing, effortProblems, codexCatalogFile) {
+  const parts = [];
+  if (missing.length > 0) {
+    const agents = new Set(missing.map((item) => item.split("/")[0]));
+    if (agents.has("codex")) parts.push(`codex：在 ${codexCatalogFile ?? "~/.codex/models.json"} 补条目`);
+    if (agents.has("claude")) parts.push("claude：检查订阅/登录或 Orca 设置 → Agents → Claude 的环境变量映射");
+    if (agents.has("pi")) parts.push("pi：确认真 Pi 已安装并登录");
+    parts.push("或 flowctl routes set 换成目录里已有的模型");
+  }
+  if (effortProblems.length > 0) {
+    if (effortProblems.some((problem) => problem.agent === "claude"))
+      parts.push("claude：档位映射可在 Orca 设置 → Agents → Claude 的环境变量里调整");
+    parts.push("按报错里支持的 effort 调整 Route（flowctl routes set）");
+  }
+  return parts.join("；");
+}
+
+// ---- Agent backend（agent 接入哪家厂商）识别（ADR 0019）----
+
+// claude 目录里的档位别名：官方订阅下 label 就是 Claude 自家名字；接第三方厂商时
+// Orca 会把别名映射到厂商模型，label 变成该模型 id（例如 opus → glm-5.3）。
+const CLAUDE_TIER_ALIASES = ["opus", "sonnet", "haiku", "fable"];
+
+export function claudeAliasMappings(models) {
+  const mappings = {};
+  for (const model of models ?? []) {
+    if (!CLAUDE_TIER_ALIASES.includes(model.id)) continue;
+    const label = String(model.label ?? "");
+    const official = label.toLowerCase().startsWith("claude") || label.toLowerCase() === model.id;
+    if (!official && label !== "") mappings[model.id] = label;
+  }
+  return mappings;
+}
+
+export function judgeClaudeBackend(models) {
+  const entries = Object.entries(claudeAliasMappings(models)).map(([alias, model]) => `claude/${alias} → ${model}`);
+  if (entries.length === 0) return ok("backend-claude", "claude：Anthropic 官方");
+  return ok(
+    "backend-claude",
+    `${entries.join("；")}（第三方厂商，由 Orca 设置 → Agents → Claude 的环境变量决定）`,
+  );
+}
+
+// 只读解析 codex config.toml 顶层的 model_provider / model_catalog_json 和
+// [model_providers.<id>] 的 base_url。任何含 key/token 的行整行跳过：绝不读取、
+// 也绝不输出密钥（ADR 0019）。够用的行解析，不引入 TOML 依赖。
+export function parseCodexConfig(text) {
+  const parsed = { provider: null, baseUrl: null, catalogFile: null };
+  let section = null;
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      section = line;
+      continue;
+    }
+    if (/key|token/i.test(line)) continue;
+    const match = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
+    if (match === null) continue;
+    const value = tomlValue(match[2]);
+    if (section === null) {
+      if (match[1] === "model_provider") parsed.provider = value;
+      if (match[1] === "model_catalog_json") parsed.catalogFile = value;
+      continue;
+    }
+    const providerSection = /^\[model_providers\.([^\]]+)\]$/.exec(section);
+    if (providerSection !== null && providerSection[1] === parsed.provider && match[1] === "base_url")
+      parsed.baseUrl = value;
+  }
+  return parsed;
+}
+
+function tomlValue(raw) {
+  const text = raw.trim();
+  const quoted = /^(['"])(.*)\1(?:\s+#.*)?$/.exec(text);
+  if (quoted !== null) return quoted[2];
+  return text.replace(/\s+#.*$/, "");
+}
+
+export function judgeCodexBackend(configText) {
+  const parsed = parseCodexConfig(configText);
+  if (parsed.provider === null) return ok("backend-codex", "codex：OpenAI 官方（model_provider 未设置）");
+  const endpoint = parsed.baseUrl === null ? "base_url 未设置" : parsed.baseUrl;
+  return ok("backend-codex", `codex：provider=${parsed.provider}（${endpoint}）`);
+}
+
+const PURE_VERSION_RE = /^v?\d+(?:\.\d+)*$/;
+
+export function judgePiBackend({ used = false, catalogOk = false, catalogError, version, models = [] } = {}) {
+  if (!used) return skip("backend-pi", "Route 未用到 pi，跳过接入检查");
+  if (catalogOk) {
+    const providers = [
+      ...new Set(
+        models
+          .filter((model) => String(model).includes("/"))
+          .map((model) => String(model).split("/")[0]),
+      ),
+    ];
+    return ok(
+      "backend-pi",
+      providers.length > 0 ? `pi：${providers.join("、")}（每条 Route 可选不同厂商）` : "pi：模型目录可用",
+    );
+  }
+  if (catalogError === undefined) return skip("backend-pi", "pi 的模型目录未查询，跳过接入检查");
+  const versionText = String(version ?? "").trim();
+  if (version === null)
+    return fail(
+      "backend-pi",
+      "PATH 上没有可用的 pi",
+      "安装 @earendil-works/pi-coding-agent；flow 不会自动覆盖已有的 pi 命令",
+    );
+  if (versionText.includes("Claude Code") || !PURE_VERSION_RE.test(versionText))
+    return fail(
+      "backend-pi",
+      "PATH 上的 pi 不是真 Pi（Orca 1.4.321 起用 Pi RPC 探测模型）",
+      "安装 @earendil-works/pi-coding-agent；flow 不会自动覆盖已有的 pi 命令",
+    );
+  return warn(
+    "backend-pi",
+    "pi 版本是纯版本号，但模型目录查询失败",
+    "确认 Pi 已登录且 Orca 能连上 Pi RPC 后重跑 doctor；或 flowctl routes set 换成目录里已有的模型",
+  );
+}
+
+export function judgeDshBackend(used = false) {
+  if (!used) return skip("backend-dsh", "Route 未用到 dsh，跳过接入检查");
+  return ok("backend-dsh", "dsh 固定接 DeepSeek；model/effort 只在 Chat 模式下生效，请在 Orca 里把 dsh 设为 Chat 模式");
 }
 
 // 对齐 flowctl preflight 的 HTTPS 凭证检查：https origin 且 URL 不自带凭证时必须有 credential
@@ -236,6 +403,12 @@ function routesPath() {
   if (process.env.FLOW_ROUTES_FILE) return process.env.FLOW_ROUTES_FILE;
   const configHome = process.env.XDG_CONFIG_HOME ?? path.join(flowctlHome(), ".config");
   return path.join(configHome, "orca-workflow", "routes");
+}
+
+// codex 的 provider 配置位置：$CODEX_HOME/config.toml，未设置时 ~/.codex/config.toml。
+// 只在 Route 用到 codex 时读取，且解析器跳过一切含 key/token 的行。
+function codexConfigPath() {
+  return path.join(process.env.CODEX_HOME || path.join(flowctlHome(), ".codex"), "config.toml");
 }
 
 function skillEntryKind(entryPath) {
@@ -359,10 +532,11 @@ async function collectResults() {
   }
 
   if (routes === null) {
-    // Route 表读不到时无法知道要核对哪些模型。
+    // Route 表读不到时无法知道要核对哪些模型和接入。
   } else {
+    const routeEntries = Object.values(routes.routes);
     const byAgent = {};
-    for (const route of Object.values(routes.routes))
+    for (const route of routeEntries)
       byAgent[route.agent] = [...new Set([...(byAgent[route.agent] ?? []), route.model])];
     const agents = Object.keys(byAgent);
     if (agents.length === 0) results.push(skip("route-models", "Route 表没有条目，跳过核对"));
@@ -377,12 +551,42 @@ async function collectResults() {
           continue;
         }
         try {
-          catalogs[agent] = JSON.parse(catalog.stdout).result.models.map((model) => model.id);
+          catalogs[agent] = JSON.parse(catalog.stdout).result.models;
         } catch (error) {
           errors[agent] = `无法解析输出：${error.message}`;
         }
       }
-      results.push(judgeRouteModels(byAgent, catalogs, errors));
+      let codexCatalogFile = null;
+      if (byAgent.codex !== undefined) {
+        const configText = await fs.readFile(codexConfigPath(), "utf8").catch(() => "");
+        codexCatalogFile = parseCodexConfig(configText).catalogFile;
+        results.push(judgeCodexBackend(configText));
+      }
+      if (byAgent.claude !== undefined && catalogs.claude !== undefined)
+        results.push(judgeClaudeBackend(catalogs.claude));
+      let piVersion = null;
+      if (byAgent.pi !== undefined && catalogs.pi === undefined) {
+        const probe = run("pi", ["--version"]);
+        piVersion = probe === null ? null : `${probe.stdout} ${probe.stderr}`.trim();
+      }
+      // pi 未用到时只报 skip（不探测、不变红）；用到且目录查询失败才跑 pi --version。
+      results.push(
+        judgePiBackend({
+          used: byAgent.pi !== undefined,
+          models: byAgent.pi ?? [],
+          catalogOk: catalogs.pi !== undefined,
+          catalogError: errors.pi,
+          version: piVersion,
+        }),
+      );
+      if (byAgent.dsh !== undefined) results.push(judgeDshBackend(true));
+      results.push(
+        judgeRouteModels(byAgent, catalogs, errors, {
+          codexCatalogFile,
+          claudeMappings: catalogs.claude === undefined ? {} : claudeAliasMappings(catalogs.claude),
+          routeEntries,
+        }),
+      );
     }
   }
 

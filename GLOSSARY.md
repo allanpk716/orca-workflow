@@ -65,8 +65,16 @@ Flow 里的一个阶段，例如讨论、实现、审查、诊断；每个 Stage
 _Avoid_: phase, step
 
 **Route**:
-某个 Stage 用哪个 agent、哪个模型、哪种思考强度的设定。
+某个 Stage 用哪个 agent、哪个模型、哪种思考强度的设定。格式为 `agent / model / effort`，模型 id 可含 `/`。
 _Avoid_: launcher profile, 档案, judgment model, worker model
+
+**Supported agent**（支持的 agent）:
+flow 允许写进 Route 的 agent，固定为 claude、codex、pi、dsh（ADR 0019）。
+_Avoid_: 插槽、Orca agent 列表
+
+**Agent backend**（agent 接入）:
+某个 agent 实际调用哪家厂商的模型；claude、codex 按整个 agent 接一家，pi 可每条 Route 各选一家，dsh 固定接 DeepSeek。
+_Avoid_: provider 设置、后端服务
 
 **Route table**:
 所有 Stage 的 Route 合在一起的、属于用户的设定。

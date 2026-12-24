@@ -324,6 +324,42 @@ test("progressReport：完成汇总包含每个 Stage 的 Route、耗时和总�
   assert.match(report.text, /总耗时：1h05m/);
 });
 
+test("progressReport：pi 的 provider/id 模型编码进标记，读回显示完整模型 id", () => {
+  const piRoutes = parseRoutes(
+    ROUTE_TABLE_TEXT.replace("implement = claude / opus / high", "implement = pi / zai-coding-cn/glm-5.3 / high"),
+  );
+  const report = progressReport(snapshot({ routes: piRoutes }));
+
+  assert.equal(report.state.stages[0].route, "pi/zai-coding-cn%2Fglm-5.3/high");
+  assert.match(report.body, /stages=implement@1700000000000@pi\/zai-coding-cn%2Fglm-5\.3\/high/);
+  assert.match(report.text, /Stage implement：Route pi\/zai-coding-cn\/glm-5\.3\/high，耗时/);
+  assert.deepEqual(parseProgress([{ body: report.body, url: commentUrl }]), {
+    commentUrl,
+    ...report.state,
+  });
+
+  const next = progressReport(
+    snapshot({ routes: piRoutes, flow: { ...snapshot().flow, stage: "review" } }),
+    report.state,
+  );
+  assert.match(
+    next.body,
+    /stages=implement@1700000000000@pi\/zai-coding-cn%2Fglm-5\.3\/high,review@1700000000000@claude\/opus\/high/,
+  );
+  assert.match(next.text, /Route pi\/zai-coding-cn\/glm-5\.3\/high/);
+  assert.match(next.text, /Route claude\/opus\/high/);
+});
+
+test("parseProgress：旧标记里的 claude/opus/high 照旧解析", () => {
+  const marker = "<!-- flow:progress reported=600000 stages=diagnose@100000@claude/opus/high -->";
+  assert.deepEqual(parseProgress([{ body: marker }]), {
+    commentUrl: null,
+    reportedAt: 600000,
+    stages: [{ stage: "diagnose", at: 100000, route: "claude/opus/high" }],
+    done: null,
+  });
+});
+
 test("progressReport body 可以解析回同一份 state，多条标记取第一条，无标记返回 null", () => {
   const report = progressReport(snapshot(), null, { done: true });
   assert.deepEqual(parseProgress([{ body: report.body, url: commentUrl }]), { commentUrl, ...report.state });

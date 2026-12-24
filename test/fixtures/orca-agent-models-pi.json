@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "result": {
+    "agent": "pi",
+    "models": [
+      {
+        "id": "zai-coding-cn/glm-5.3",
+        "label": "glm-5.3",
+        "isDefault": true,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "defaultEffort": "high"
+      },
+      {
+        "id": "zai-coding-cn/glm-5.3-flash",
+        "label": "glm-5.3-flash",
+        "isDefault": false,
+        "efforts": [
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "defaultEffort": "high"
+      }
+    ]
+  }
+}

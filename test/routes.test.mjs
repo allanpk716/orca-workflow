@@ -12,9 +12,11 @@ import test from "node:test";
 import {
   buildRoutesMenu,
   fetchRoutesCatalog,
+  formatRoute,
   isReportInterval,
   normalizeCatalog,
   parseRoutes,
+  routeArgs,
   setRoutesText,
   validateRoute,
 } from "../skills/flow/flowctl.mjs";
@@ -29,28 +31,37 @@ function fixture(name) {
 const installed = fixture("orca-agent-installed.json").result;
 const codexModels = fixture("orca-agent-models-codex.json").result;
 const claudeModels = fixture("orca-agent-models-claude.json").result;
+const piModels = fixture("orca-agent-models-pi.json").result;
 const failedModels = fixture("orca-agent-models-error.json");
 const catalog = normalizeCatalog(installed, [codexModels, claudeModels]);
+const piCatalog = normalizeCatalog(installed, [codexModels, claudeModels, piModels]);
 const flowctl = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.meta.url));
 
-async function orcaPath({ codexModels: customCodexModels = codexModels, installed: customInstalled = installed } = {}) {
+async function orcaPath({
+  codexModels: customCodexModels = codexModels,
+  installed: customInstalled = installed,
+  piModels: customPiModels = piModels,
+} = {}) {
   const root = await trackedMkdtemp(join(tmpdir(), "flow-routes-orca-"));
   const bin = join(root, "bin");
   const files = {
     installed: join(root, "installed.json"),
     codex: join(root, "codex.json"),
     claude: join(root, "claude.json"),
+    pi: join(root, "pi.json"),
   };
   await fs.mkdir(bin, { recursive: true });
   await writeFile(files.installed, JSON.stringify({ ok: true, result: customInstalled }), "utf8");
   await writeFile(files.codex, JSON.stringify({ ok: true, result: customCodexModels }), "utf8");
   await writeFile(files.claude, JSON.stringify({ ok: true, result: claudeModels }), "utf8");
+  await writeFile(files.pi, JSON.stringify({ ok: true, result: customPiModels }), "utf8");
   await writeFile(join(bin, "orca"), [
     "#!/bin/sh",
     'case "$*" in',
     '  "agent installed --json") cat "$FLOW_ORCA_INSTALLED" ;;',
     '  "agent models --agent codex --json") cat "$FLOW_ORCA_CODEX" ;;',
     '  "agent models --agent claude --json") cat "$FLOW_ORCA_CLAUDE" ;;',
+    '  "agent models --agent pi --json") cat "$FLOW_ORCA_PI" ;;',
     '  "agent models --agent "*) echo \'{"ok":true,"result":{"models":[]}}\' ;;',
     "  *) echo 'unexpected orca call: '$* >&2; exit 2 ;;",
     "esac",
@@ -60,16 +71,23 @@ async function orcaPath({ codexModels: customCodexModels = codexModels, installe
   return { bin, files };
 }
 
+async function orcaEnv(files, bin) {
+  return {
+    ...process.env,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    FLOW_ORCA_INSTALLED: files.installed,
+    FLOW_ORCA_CODEX: files.codex,
+    FLOW_ORCA_CLAUDE: files.claude,
+    FLOW_ORCA_PI: files.pi,
+  };
+}
+
 async function runRoutesInit(args, { file, codexModels: customCodexModels, installed: customInstalled } = {}) {
   const { bin, files } = await orcaPath({ codexModels: customCodexModels, installed: customInstalled });
   return spawnSync(process.execPath, [flowctl, "routes", "init", ...args], {
     env: {
-      ...process.env,
       FLOW_ROUTES_FILE: file,
-      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-      FLOW_ORCA_INSTALLED: files.installed,
-      FLOW_ORCA_CODEX: files.codex,
-      FLOW_ORCA_CLAUDE: files.claude,
+      ...(await orcaEnv(files, bin)),
     },
     encoding: "utf8",
   });
@@ -88,6 +106,96 @@ test("Route table text parses every Stage and interval", () => {
     watchInterval: "30s",
     maxWorkers: null,
   });
+});
+
+test("Route text parses the spaced separator and keeps slashes inside model ids", () => {
+  const text = ROUTE_TABLE_TEXT
+    .replace("implement = claude / opus / high", "implement = pi / zai-coding-cn/glm-5.3 / high")
+    .replace("diagnose = claude / opus / high", 'diagnose = dsh / ["deepseek-official","deepseek-v4-flash"] / high');
+
+  assert.deepEqual(parseRoutes(text).routes.implement, {
+    agent: "pi",
+    model: "zai-coding-cn/glm-5.3",
+    effort: "high",
+  });
+  assert.deepEqual(parseRoutes(text).routes.diagnose, {
+    agent: "dsh",
+    model: '["deepseek-official","deepseek-v4-flash"]',
+    effort: "high",
+  });
+});
+
+test("Route text keeps parsing the legacy slash-only format", () => {
+  const legacy = [
+    "coordinator = claude/sonnet/low",
+    "design = claude/opus/high",
+    "implement = codex/glm-5.3/high",
+    "review = claude/opus",
+    "diagnose = codex/glm-5.3",
+    "report_interval = 30m",
+    "",
+  ].join("\n");
+
+  assert.deepEqual(parseRoutes(legacy).routes, {
+    coordinator: { agent: "claude", model: "sonnet", effort: "low" },
+    design: { agent: "claude", model: "opus", effort: "high" },
+    implement: { agent: "codex", model: "glm-5.3", effort: "high" },
+    review: { agent: "claude", model: "opus" },
+    diagnose: { agent: "codex", model: "glm-5.3" },
+  });
+});
+
+test("setRoutesText round-trips a pi model that contains slashes", () => {
+  const text = `# Routes
+
+coordinator = claude / sonnet / low
+design = claude / opus / high
+implement = claude / opus / high
+review = claude / opus / high
+diagnose = claude / opus / high
+report_interval = 30m
+`;
+  const next = setRoutesText(text, "implement", {
+    agent: "pi",
+    model: "zai-coding-cn/glm-5.3",
+    effort: "high",
+  });
+
+  assert.match(next, /implement = pi \/ zai-coding-cn\/glm-5\.3 \/ high/);
+  assert.deepEqual(parseRoutes(next).routes.implement, {
+    agent: "pi",
+    model: "zai-coding-cn/glm-5.3",
+    effort: "high",
+  });
+});
+
+test("Route text rejects empty segments and more than three segments", () => {
+  for (const value of ["pi /  / high", "claude /  / opus / high", "pi / a / b / high", "claude//high"]) {
+    assert.throws(
+      () => parseRoutes(ROUTE_TABLE_TEXT.replace("implement = claude / opus / high", `implement = ${value}`)),
+      /invalid route value/,
+      value,
+    );
+  }
+});
+
+test("formatRoute renders agent / model / effort and routeArgs passes pi models through", () => {
+  const route = { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" };
+  assert.equal(formatRoute(route), "pi / zai-coding-cn/glm-5.3 / high");
+  assert.deepEqual(routeArgs(route), [
+    "--agent",
+    "pi",
+    "--model",
+    "zai-coding-cn/glm-5.3",
+    "--effort",
+    "high",
+  ]);
+  assert.deepEqual(routeArgs({ agent: "dsh", model: '["deepseek-official","deepseek-v4-flash"]' }), [
+    "--agent",
+    "dsh",
+    "--model",
+    '["deepseek-official","deepseek-v4-flash"]',
+  ]);
 });
 
 test("set rewrites only the selected Route line and preserves formatting", () => {
@@ -154,8 +262,8 @@ implement = codex / glm-5.3 / low
 
 test("Route validation rejects unknown agents, models, and efforts", () => {
   assert.throws(
-    () => validateRoute({ agent: "unknown", model: "opus" }, catalog),
-    /agent "unknown" is not installed/,
+    () => validateRoute({ agent: "dsh", model: "deepseek-v4" }, catalog),
+    /agent "dsh" is not installed/,
   );
   assert.throws(
     () => validateRoute({ agent: "claude", model: "unknown" }, catalog),
@@ -168,6 +276,44 @@ test("Route validation rejects unknown agents, models, and efforts", () => {
         catalog,
       ),
     /codex\/glm-5\.3 does not support effort "medium" \(supported: low, high, max\)/,
+  );
+});
+
+test("Route validation rejects agents outside the Supported agent list with advice", () => {
+  const cases = [
+    [
+      { agent: "kimi", model: "moonshot-v1" },
+      /Kimi 模型请用 pi 接，例如 pi \/ moonshotai\/<模型>（或 kimi-coding\/<模型>）/,
+    ],
+    [
+      { agent: "minimax-code", model: "MiniMax-M1" },
+      /MiniMax 请用 pi 接：pi \/ minimax\/<模型>/,
+    ],
+    [
+      { agent: "qwen-code", model: "qwen3-coder" },
+      /Qwen 请用 pi 接：pi \/ qwen-token-plan\/<模型>/,
+    ],
+    [
+      { agent: "opencode", model: "glm-5.3" },
+      /flow 只支持 claude、codex、pi、dsh；其他厂商的模型请用 pi 接（模型写成 provider\/id），见 ADR 0019/,
+    ],
+    [
+      { agent: "omp", model: "glm-5.3" },
+      /flow 只支持 claude、codex、pi、dsh；其他厂商的模型请用 pi 接（模型写成 provider\/id），见 ADR 0019/,
+    ],
+  ];
+  for (const [route, pattern] of cases) {
+    assert.throws(() => validateRoute(route, piCatalog), pattern, route.agent);
+  }
+});
+
+test("Route validation accepts pi provider/id models and efforts from the catalog", () => {
+  assert.doesNotThrow(() =>
+    validateRoute({ agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" }, piCatalog),
+  );
+  assert.throws(
+    () => validateRoute({ agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "medium" }, piCatalog),
+    /pi\/zai-coding-cn\/glm-5\.3 does not support effort "medium" \(supported: low, high, max\)/,
   );
 });
 
@@ -233,6 +379,27 @@ test("flowctl routes set updates watch_interval in the Route table", async () =>
   assert.equal(run.status, 0);
   assert.equal(run.stdout, "watch_interval = 1h\n");
   assert.match(await readFile(file, "utf8"), /watch_interval = 1h/);
+});
+
+test("routes set writes a pi provider/id model and validates it against the pi catalog", async () => {
+  const file = join(await trackedMkdtemp(join(tmpdir(), "flow-routes-pi-")), "routes");
+  await writeFile(file, ROUTE_TABLE_TEXT, "utf8");
+  const { bin, files } = await orcaPath();
+  const result = spawnSync(
+    process.execPath,
+    [flowctl, "routes", "set", "implement", "pi", "zai-coding-cn/glm-5.3", "high"],
+    { env: { FLOW_ROUTES_FILE: file, ...(await orcaEnv(files, bin)) }, encoding: "utf8" },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "implement = pi / zai-coding-cn/glm-5.3 / high\n");
+  const text = await readFile(file, "utf8");
+  assert.match(text, /implement = pi \/ zai-coding-cn\/glm-5\.3 \/ high/);
+  assert.deepEqual(parseRoutes(text).routes.implement, {
+    agent: "pi",
+    model: "zai-coding-cn/glm-5.3",
+    effort: "high",
+  });
 });
 
 test("routes set accepts only a positive integer for max_workers", async () => {
@@ -464,4 +631,34 @@ test("menu data marks current and default values and omits failed agents", async
   assert.deepEqual(menu.agents[1].models[0].efforts.map((effort) => effort.value), ["low", "high", "max"]);
   assert.equal(menu.agents[1].models[0].isDefault, true);
   assert.equal(menu.reportInterval, "30m");
+});
+
+test("menu data lists only the four Supported agents", () => {
+  const installedWithOthers = {
+    ...installed,
+    agents: [
+      ...installed.agents,
+      { id: "kimi", name: "Kimi" },
+      { id: "opencode", name: "OpenCode" },
+    ],
+  };
+  const kimiModels = {
+    agent: "kimi",
+    models: [{ id: "moonshot-v1", label: "Moonshot v1", isDefault: true, efforts: [{ value: "low" }] }],
+  };
+  const opencodeModels = {
+    agent: "opencode",
+    models: [{ id: "glm-5.3", label: "GLM 5.3", isDefault: true, efforts: [{ value: "low" }] }],
+  };
+  const catalogWithOthers = normalizeCatalog(
+    installedWithOthers,
+    [codexModels, claudeModels, piModels, kimiModels, opencodeModels],
+  );
+  const menu = buildRoutesMenu(parseRoutes(ROUTE_TABLE_TEXT), catalogWithOthers);
+
+  assert.deepEqual(menu.agents.map((agent) => agent.id), ["claude", "codex", "pi"]);
+  assert.deepEqual(
+    menu.agents.find((agent) => agent.id === "pi").models.map((model) => model.id),
+    ["zai-coding-cn/glm-5.3", "zai-coding-cn/glm-5.3-flash"],
+  );
 });

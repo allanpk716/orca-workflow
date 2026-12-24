@@ -5,7 +5,7 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow help`, `/flow routes`, `/flow tracker`, `/flow version`,
+Only `/flow`, `/flow setup`, `/flow help`, `/flow routes`, `/flow tracker`, `/flow version`,
 `/flow upgrade`, `/flow upgrade workflow`, `/flow upgrade plugin`, `/flow plugin install`,
 `/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`, `/flow issue list`,
 `/flow issue show`, `/flow issue comment`, `/flow issue close`, `/flow merge`, `/flow resume`,
@@ -26,6 +26,8 @@ Every other command below must answer: "not implemented yet".
     `/flow fix`, or `/flow resume <ID>` was refused, rerun that original
     command once after setting the Tracker.
 
+- `/flow setup`: configure Supported agents and provider recipes for a new user.
+  - Run `flowctl setup detect --json` and `setup plan --accounts <ids> --json`; follow its steps. Never ask for API keys in chat.
 - `/flow <description>`: start a feature Flow.
   - Run `node <this skill directory>/flowctl.mjs start feature "<description>"`.
   - Relay its output verbatim, then end this conversation turn. Do not wait

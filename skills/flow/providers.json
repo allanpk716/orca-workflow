@@ -1,0 +1,211 @@
+{
+  "providers": [
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "keyUrl": "https://console.anthropic.com/settings/keys",
+      "modelsDocUrl": null,
+      "judgmentRank": 1,
+      "codingRank": 8,
+      "status": "verified",
+      "agents": {
+        "claude": {
+          "official": true,
+          "baseUrl": "",
+          "tiers": {
+            "opus": "opus",
+            "sonnet": "sonnet",
+            "haiku": "haiku",
+            "fable": "fable"
+          },
+          "status": "verified"
+        },
+        "pi": { "provider": "anthropic", "models": null, "status": "docs-only" }
+      }
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "keyUrl": "https://platform.openai.com/api-keys",
+      "modelsDocUrl": null,
+      "judgmentRank": 2,
+      "codingRank": 7,
+      "status": "verified",
+      "agents": {
+        "codex": {
+          "official": true,
+          "providerId": "openai",
+          "baseUrl": "",
+          "models": { "strong": null, "coding": null, "cheap": null },
+          "status": "verified"
+        },
+        "pi": { "provider": "openai", "models": null, "status": "verified" }
+      }
+    },
+    {
+      "id": "glm",
+      "name": "智谱 GLM",
+      "keyUrl": "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
+      "modelsDocUrl": "https://docs.bigmodel.cn/cn/coding-plan/quick-start",
+      "judgmentRank": 3,
+      "codingRank": 1,
+      "status": "verified",
+      "agents": {
+        "claude": {
+          "baseUrl": "https://open.bigmodel.cn/api/anthropic",
+          "tiers": {
+            "opus": "glm-5.4",
+            "sonnet": "glm-5.3",
+            "haiku": "glm-5.3-flash",
+            "fable": "glm-5.4"
+          },
+          "status": "verified"
+        },
+        "codex": {
+          "providerId": "zhipu",
+          "baseUrl": "https://open.bigmodel.cn/api/v1",
+          "models": {
+            "strong": "glm-5.4",
+            "coding": "glm-5.3",
+            "cheap": "glm-5.3-flash"
+          },
+          "status": "verified"
+        },
+        "pi": {
+          "provider": "zai-coding-cn",
+          "models": {
+            "strong": "zai-coding-cn/glm-5.4",
+            "coding": "zai-coding-cn/glm-5.3",
+            "cheap": "zai-coding-cn/glm-5.3-flash"
+          },
+          "status": "verified"
+        }
+      }
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "keyUrl": "https://platform.moonshot.cn/console/api-keys",
+      "modelsDocUrl": "https://platform.kimi.ai/docs/api/overview",
+      "judgmentRank": 4,
+      "codingRank": 2,
+      "status": "docs-only",
+      "agents": {
+        "claude": {
+          "baseUrl": "https://api.moonshot.cn/anthropic",
+          "tiers": { "opus": null, "sonnet": null, "haiku": null, "fable": null },
+          "status": "docs-only"
+        },
+        "codex": {
+          "providerId": "moonshotai",
+          "baseUrl": "https://api.moonshot.cn/v1",
+          "models": { "strong": null, "coding": null, "cheap": null },
+          "status": "docs-only"
+        },
+        "pi": { "provider": "moonshotai-cn", "models": null, "status": "docs-only" }
+      }
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "keyUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
+      "modelsDocUrl": "https://platform.minimax.io/docs/guides/text-generation",
+      "judgmentRank": 7,
+      "codingRank": 5,
+      "status": "docs-only",
+      "agents": {
+        "claude": {
+          "baseUrl": "https://api.minimax.io/anthropic",
+          "tiers": { "opus": null, "sonnet": null, "haiku": null, "fable": null },
+          "status": "docs-only"
+        },
+        "codex": {
+          "providerId": "minimax",
+          "baseUrl": "https://api.minimax.io/v1",
+          "models": { "strong": null, "coding": null, "cheap": null },
+          "status": "docs-only"
+        },
+        "pi": { "provider": "minimax", "models": null, "status": "docs-only" }
+      }
+    },
+    {
+      "id": "qwen",
+      "name": "Qwen（百炼）",
+      "keyUrl": "https://bailian.console.aliyun.com/?apiKey=1",
+      "modelsDocUrl": "https://help.aliyun.com/en/model-studio/claude-code",
+      "judgmentRank": 6,
+      "codingRank": 3,
+      "status": "docs-only",
+      "agents": {
+        "claude": {
+          "baseUrl": "<WORKSPACE_ANTHROPIC_URL>",
+          "tiers": { "opus": null, "sonnet": null, "haiku": null, "fable": null },
+          "status": "docs-only"
+        },
+        "codex": {
+          "providerId": "qwen",
+          "baseUrl": "<WORKSPACE_COMPATIBLE_URL>",
+          "models": { "strong": null, "coding": null, "cheap": null },
+          "status": "docs-only"
+        },
+        "pi": { "provider": "qwen-token-plan", "models": null, "status": "docs-only" }
+      }
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "keyUrl": "https://platform.deepseek.com/api_keys",
+      "modelsDocUrl": "https://api-docs.deepseek.com/guides/anthropic_api",
+      "judgmentRank": 5,
+      "codingRank": 4,
+      "status": "docs-only",
+      "agents": {
+        "claude": {
+          "baseUrl": "https://api.deepseek.com/anthropic",
+          "tiers": {
+            "opus": "deepseek-v4-pro",
+            "sonnet": "deepseek-v4-pro",
+            "haiku": "deepseek-flash",
+            "fable": "deepseek-v4-pro"
+          },
+          "status": "docs-only"
+        },
+        "codex": {
+          "providerId": "deepseek",
+          "baseUrl": "https://api.deepseek.com",
+          "models": {
+            "strong": "deepseek-v4-pro",
+            "coding": "deepseek-v4-pro",
+            "cheap": "deepseek-flash"
+          },
+          "status": "docs-only"
+        },
+        "pi": { "provider": "deepseek", "models": null, "status": "docs-only" },
+        "dsh": { "status": "docs-only" }
+      }
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "keyUrl": "https://openrouter.ai/keys",
+      "modelsDocUrl": "https://openrouter.ai/models",
+      "judgmentRank": 8,
+      "codingRank": 6,
+      "status": "docs-only",
+      "agents": {
+        "claude": {
+          "baseUrl": "https://openrouter.ai/api",
+          "tiers": { "opus": null, "sonnet": null, "haiku": null, "fable": null },
+          "status": "docs-only"
+        },
+        "codex": {
+          "providerId": "openrouter",
+          "baseUrl": "https://openrouter.ai/api/v1",
+          "models": { "strong": null, "coding": null, "cheap": null },
+          "status": "docs-only"
+        },
+        "pi": { "provider": "openrouter", "models": null, "status": "docs-only" }
+      }
+    }
+  ]
+}

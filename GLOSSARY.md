@@ -76,6 +76,10 @@ _Avoid_: 插槽、Orca agent 列表
 某个 agent 实际调用哪家厂商的模型；claude、codex 按整个 agent 接一家，pi 可每条 Route 各选一家，dsh 固定接 DeepSeek。
 _Avoid_: provider 设置、后端服务
 
+**Provider recipe**（厂商配方）:
+仓库内的厂商数据表，写明每家能接哪些 Supported agent、端点、推荐模型和验证状态；setup 向导据此生成配置与 Route（ADR 0019）。
+_Avoid_: 模型清单、provider 列表
+
 **Route table**:
 所有 Stage 的 Route 合在一起的、属于用户的设定。
 

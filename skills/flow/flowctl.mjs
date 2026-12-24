@@ -176,7 +176,7 @@ function parseRoutesInitArgs(args) {
   }
   return { preset, ...options };
 }
-function routeWithSupportedEffort(route, catalog) {
+export function routeWithSupportedEffort(route, catalog) {
   if (route.effort === undefined) return route;
   const agent = catalog.agents.find((entry) => entry.id === route.agent);
   const model = agent?.models.find((entry) => entry.id === route.model);
@@ -4981,8 +4981,8 @@ function preflightFailure(message, fix) {
 
 function routeInitFix() {
   const flowctl = path.join(SKILL_DIR, "flowctl.mjs");
-  return "ask the user to pick a Route preset (claude, codex, mixed), then run: " +
-    `node ${flowctl} routes init <preset> [--codex-model <id>]`;
+  return `run node ${flowctl} setup (recommended); or ask the user to pick a Route preset ` +
+    `and run: node ${flowctl} routes init <preset> [--codex-model <id>]`;
 }
 
 function routeSetFix(stage, route, { effortUnsupported = false } = {}) {
@@ -5471,6 +5471,10 @@ async function runCli() {
     await bindCommandTracker();
   const commands = {
     routes: () => runRoutes(first, rest),
+    setup: async () => {
+      const { runSetup } = await import("./setup.mjs");
+      return runSetup(first, rest);
+    },
     preflight: async () => {
       await preflight();
       console.log("preflight: ok");

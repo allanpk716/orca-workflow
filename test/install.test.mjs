@@ -266,7 +266,7 @@ test("preflight asks for a Route preset when the Route table is missing", async 
     assert.equal(preflight.code, 1);
     assert.equal(preflight.stderr, [
       `flowctl: Route table missing: ${routes}`,
-      `fix: ask the user to pick a Route preset (claude, codex, mixed), then run: node ${flowctl} routes init <preset> [--codex-model <id>]`,
+      `fix: run node ${flowctl} setup (recommended); or ask the user to pick a Route preset and run: node ${flowctl} routes init <preset> [--codex-model <id>]`,
       "",
     ].join("\n"));
   } finally {
@@ -393,7 +393,7 @@ test("install asks the human for a Route preset instead of creating a Route tabl
       result.stdout.endsWith(
         [
           `Route table not created: ${routes}`,
-          `[人工] ask the user to pick a Route preset (claude, codex, mixed), then run: node ${flowctlPath} routes init <preset> [--codex-model <id>]`,
+          `[人工] run node ${flowctlPath} setup (recommended); or ask the user to pick a Route preset and run: node ${flowctlPath} routes init <preset> [--codex-model <id>]`,
           "还没选 Tracker：在仓库里运行 /flow tracker 选择 GitHub 或文件 Tracker",
         ].join("\n") + "\n",
       ),

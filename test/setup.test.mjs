@@ -15,6 +15,7 @@ import {
   mergeModelsCatalog,
   piStatus,
   planSetup,
+  renderDetect,
   verifySetup,
 } from "../skills/flow/setup.mjs";
 import { normalizeCatalog } from "../skills/flow/flowctl.mjs";
@@ -46,8 +47,26 @@ const models = {
       { id: "zai-coding-cn/glm-5.3-flash", efforts: [{ value: "low" }, { value: "high" }] },
     ],
   },
+  dsh: {
+    agent: "dsh",
+    models: [
+      {
+        id: '["deepseek-official","deepseek-v4-pro"]',
+        label: "deepseek-v4-pro",
+        isDefault: true,
+        efforts: [{ value: "low" }, { value: "high" }],
+      },
+      {
+        id: '["deepseek-official","DeepSeek-V4.1-Flash"]',
+        label: "DeepSeek-V4.1-Flash",
+        isDefault: false,
+        efforts: [{ value: "low" }, { value: "high" }],
+      },
+    ],
+  },
 };
 const catalog = normalizeCatalog(installed, [models.codex, models.claude, models.pi]);
+const dshCatalog = normalizeCatalog({ agents: [{ id: "dsh" }] }, [models.dsh]);
 
 test("provider recipes load and reject broken or incomplete data", async () => {
   const providers = loadProviders();
@@ -122,6 +141,32 @@ test("plan uses Claude for every Stage when Anthropic is the only account", () =
   for (const stage of ["design", "implement", "review", "diagnose"]) {
     assert.deepEqual(plan.routes[stage], { agent: "claude", model: "opus", effort: "high" });
   }
+});
+
+test("plan includes the dsh setup step only when a recommended Route uses dsh", () => {
+  const providers = loadProviders();
+  const noDshRoute = planSetup({
+    accounts: ["anthropic", "glm", "deepseek"],
+    detection: { installedAgents: ["claude", "codex", "dsh"], piReal: false, dshAvailable: true },
+    providers,
+    catalog,
+  });
+
+  assert.deepEqual(noDshRoute.assignment.dsh, { provider: "deepseek" });
+  assert.ok(Object.values(noDshRoute.routes).every((route) => route.agent !== "dsh"));
+  assert.ok(!noDshRoute.steps.some((step) => step.agent === "dsh"));
+
+  const usesDsh = planSetup({
+    accounts: ["deepseek"],
+    detection: { installedAgents: ["dsh"], piReal: false, dshAvailable: true },
+    providers,
+    catalog: dshCatalog,
+  });
+  assert.ok(Object.values(usesDsh.routes).every((route) => route.agent === "dsh"));
+  assert.equal(
+    usesDsh.steps.find((step) => step.agent === "dsh")?.summary,
+    "在 Orca 里把 dsh 设为 Chat 模式并登录 DeepSeek",
+  );
 });
 
 test("plan puts judgment on Claude and implementation on GLM through Pi when possible", () => {
@@ -542,6 +587,39 @@ test("pi status distinguishes missing, fake, and real Pi", () => {
     piStatus({ version: "1.11.0", provider: "zai-coding-cn", ready: false }),
     /pi auth login zai-coding-cn --api-key/,
   );
+});
+
+test("detect output marks a fake pi without calling it an installed Supported agent", () => {
+  const detection = {
+    installedAgents: ["claude", "codex", "pi", "dsh"],
+    backends: [],
+    models: {},
+    piReal: false,
+    dshAvailable: true,
+  };
+
+  assert.match(renderDetect(detection), /已安装 Supported agent：claude、codex、pi（不是真 Pi）、dsh/);
+
+  assert.match(
+    renderDetect({ ...detection, piReal: true }),
+    /已安装 Supported agent：claude、codex、pi、dsh/,
+  );
+});
+
+test("setup codex confirmation says recipe models supplement existing entries", async () => {
+  const home = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-codex-confirm-"));
+  const run = spawnSync(process.execPath, [flowctl, "setup", "codex", "--provider", "glm"], {
+    input: "n\n",
+    encoding: "utf8",
+    env: { ...process.env, CODEX_HOME: home },
+  });
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(
+    run.stdout,
+    /- 配方模型：glm-5\.4, glm-5\.3, glm-5\.3-flash（models\.json 已有的条目全部保留）/,
+  );
+  assert.doesNotMatch(run.stdout, /^- models：/m);
 });
 
 test("setup codex writes explicit models plus recipe recommendations without printing the token", async () => {

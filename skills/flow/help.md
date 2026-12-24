@@ -27,12 +27,12 @@
 - `/flow upgrade plugin`：把面板插件升到最新发布版本，指定版本即回退。示例：`/flow upgrade plugin v0.5.0`。
 - `/flow plugin install`：首次安装面板插件，需要授权时先确认权限清单。示例：`/flow plugin install`。
 - `/flow routes`：查看和修改各 Stage 的 Route 与汇报间隔。示例：进入 `/flow routes` 后说“review 用 sonnet high”。
+- `/flow setup`：根据已有账号配置 agent 与 Route。示例：`/flow setup`。
 - `/flow resume <ID>`：恢复一个中断或 PR 已关闭的 Flow。示例：`/flow resume 40`。
 - `/flow stop [ID]`：停止一个 Flow。示例：`/flow stop 40`。
 - `/flow switch <handle>`：切换到下一步清单指定的标签页。示例：`/flow switch term_7f3c2a`。
 - `/flow merge <ID>`：预检、squash-merge 并清理就绪的 Flow。示例：`/flow merge 40`。
 - `/flow help`：显示本帮助。示例：`/flow help`。
-
 ## Worker 上限
 
 用 `/flow routes set max_workers <N>` 限制本机同时运行的 supervised Worker 数，`N`

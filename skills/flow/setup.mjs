@@ -1,0 +1,1460 @@
+#!/usr/bin/env node
+
+import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  ROUTE_STAGES,
+  SUPPORTED_AGENTS,
+  fetchRoutesCatalog,
+  formatRoute,
+  normalizeCatalog,
+  parseRoutes,
+  routeWithSupportedEffort,
+  runProcess,
+  callOrca,
+  validateRoute,
+} from "./flowctl.mjs";
+import {
+  PURE_VERSION_RE,
+  claudeAliasMappings,
+  judgeClaudeBackend,
+  judgeCodexBackend,
+  judgeDshBackend,
+  judgePiBackend,
+  parseCodexConfig,
+} from "./backends.mjs";
+
+const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PROVIDERS_FILE = path.join(SKILL_DIR, "providers.json");
+const JUDGMENT_STAGES = ["design", "review", "diagnose"];
+const CODEX_MODELS_VALUE = () => (process.env.CODEX_HOME ? codexModelsPath() : "~/.codex/models.json");
+
+export function loadProviders(filePath = DEFAULT_PROVIDERS_FILE) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (error) {
+    throw new Error(`providers.json is invalid: ${error.message}`);
+  }
+  return validateProviders(data);
+}
+
+function providerError(message) {
+  return new Error(`providers.json is invalid: ${message}`);
+}
+
+function validateProviders(data) {
+  if (data === null || typeof data !== "object" || !Array.isArray(data.providers))
+    throw providerError("the top-level providers field must be an array");
+  const ids = new Set();
+  for (const provider of data.providers) {
+    if (provider === null || typeof provider !== "object") throw providerError("each provider must be an object");
+    for (const field of ["id", "name", "keyUrl"]) {
+      if (typeof provider[field] !== "string" || provider[field] === "")
+        throw providerError(`provider "${provider.id ?? "(missing)"}" is missing ${field}`);
+    }
+    if (ids.has(provider.id)) throw providerError(`duplicate provider id: ${provider.id}`);
+    ids.add(provider.id);
+    for (const field of ["judgmentRank", "codingRank"]) {
+      if (!Number.isInteger(provider[field]) || provider[field] < 1)
+        throw providerError(`provider "${provider.id}" is missing ${field}`);
+    }
+    if (provider.modelsDocUrl !== null && typeof provider.modelsDocUrl !== "string")
+      throw providerError(`provider "${provider.id}" has invalid modelsDocUrl`);
+    if (!["verified", "docs-only"].includes(provider.status))
+      throw providerError(`provider "${provider.id}" has invalid status`);
+    if (provider.agents === null || typeof provider.agents !== "object")
+      throw providerError(`provider "${provider.id}" is missing agents`);
+    for (const [agent, recipe] of Object.entries(provider.agents)) validateAgentRecipe(provider.id, agent, recipe);
+  }
+  return data;
+}
+
+function validateAgentRecipe(providerId, agent, recipe) {
+  if (!SUPPORTED_AGENTS.includes(agent))
+    throw providerError(`provider "${providerId}" has unsupported agent "${agent}"`);
+  if (recipe === null || typeof recipe !== "object" || !["verified", "docs-only"].includes(recipe.status))
+    throw providerError(`provider "${providerId}" agent "${agent}" is missing status`);
+  if (agent === "claude") {
+    if (typeof recipe.baseUrl !== "string") throw providerError(`provider "${providerId}" claude is missing baseUrl`);
+    validateTiers(providerId, recipe.tiers);
+  } else if (agent === "codex") {
+    if (typeof recipe.providerId !== "string" || recipe.providerId === "")
+      throw providerError(`provider "${providerId}" codex is missing providerId`);
+    if (typeof recipe.baseUrl !== "string") throw providerError(`provider "${providerId}" codex is missing baseUrl`);
+    validateModels(providerId, "codex", recipe.models);
+  } else if (agent === "pi") {
+    if (typeof recipe.provider !== "string" || recipe.provider === "")
+      throw providerError(`provider "${providerId}" pi is missing provider`);
+    if (recipe.models !== null) validateModels(providerId, "pi", recipe.models);
+  }
+}
+
+function validateTiers(providerId, tiers) {
+  if (tiers === null || typeof tiers !== "object")
+    throw providerError(`provider "${providerId}" claude is missing tiers`);
+  for (const tier of ["opus", "sonnet", "haiku", "fable"]) {
+    if (typeof tiers[tier] !== "string" && tiers[tier] !== null)
+      throw providerError(`provider "${providerId}" claude tier ${tier} must be a model id or null`);
+  }
+}
+
+function validateModels(providerId, agent, models) {
+  if (models === null || typeof models !== "object")
+    throw providerError(`provider "${providerId}" ${agent} is missing models`);
+  for (const kind of ["strong", "coding", "cheap"]) {
+    if (typeof models[kind] !== "string" && models[kind] !== null)
+      throw providerError(`provider "${providerId}" ${agent} model ${kind} must be an id or null`);
+  }
+}
+
+function providerById(providers, id) {
+  const provider = providers.providers.find((entry) => entry.id === id);
+  if (provider === undefined) {
+    const known = providers.providers.map((entry) => entry.id).join(", ");
+    throw new Error(`unknown provider "${id}" (known: ${known})`);
+  }
+  return provider;
+}
+
+export function planSetup({
+  accounts,
+  detection = {},
+  providers = loadProviders(),
+  catalog = { agents: [] },
+  modelOverrides = {},
+} = {}) {
+  const accountIds = normalizeAccounts(accounts);
+  const overrides = normalizeModelOverrides(modelOverrides);
+  const installedAgents = detection.installedAgents ?? [];
+  const assignment = { claude: null, codex: null, pi: [], dsh: null };
+  const unassigned = [];
+
+  for (const id of accountIds) {
+    const provider = providerById(providers, id);
+    if (id === "anthropic" && installedAgents.includes("claude")) assignment.claude = { provider: id };
+    if (id === "openai" && installedAgents.includes("codex")) assignment.codex = { provider: id };
+  }
+
+  const thirdParties = accountIds
+    .filter((id) => id !== "anthropic" && id !== "openai")
+    .map((id) => providerById(providers, id))
+    .sort((left, right) => left.codingRank - right.codingRank);
+  const piAvailable = detection.piReal === true || detection.piWillingToInstall === true;
+
+  for (const provider of thirdParties) {
+    if (provider.id === "deepseek" && detection.dshAvailable === true && installedAgents.includes("dsh")) {
+      assignment.dsh = { provider: provider.id };
+      continue;
+    }
+    if (piAvailable && provider.agents.pi !== undefined) {
+      assignment.pi.push({ provider: provider.id });
+      continue;
+    }
+    if (assignment.codex === null && provider.agents.codex !== undefined && installedAgents.includes("codex")) {
+      assignment.codex = { provider: provider.id };
+      continue;
+    }
+    if (assignment.claude === null && provider.agents.claude !== undefined && installedAgents.includes("claude")) {
+      assignment.claude = { provider: provider.id };
+      continue;
+    }
+    unassigned.push(provider.id);
+  }
+
+  const assigned = assignedProviders(assignment, providers);
+  const judgment = assigned.slice().sort((left, right) => left.provider.judgmentRank - right.provider.judgmentRank)[0];
+  const implementation = assigned
+    .slice()
+    .sort((left, right) => left.provider.codingRank - right.provider.codingRank)[0];
+  if (judgment === undefined || implementation === undefined)
+    throw new Error("no provider can be assigned to an installed agent; install claude, codex, or real Pi");
+
+  const routes = {};
+  const missingModels = new Set();
+  for (const stage of ROUTE_STAGES) {
+    const selected = stage === "implement" ? implementation : stage === "coordinator" ? implementation : judgment;
+    const kind = stage === "coordinator" ? "cheap" : stage === "implement" ? "coding" : "strong";
+    routes[stage] = routeFor(selected, kind, { catalog, detection, modelOverrides: overrides, missingModels });
+  }
+
+  return {
+    accounts: accountIds,
+    assignment,
+    unassigned,
+    routes,
+    routeText: Object.fromEntries(ROUTE_STAGES.map((stage) => [stage, formatRoute(routes[stage])])),
+    missingModels: [...missingModels].map((id) => providerById(providers, id)),
+    routeReasons: routeReasons(judgment, implementation, routes),
+    reasons: {
+      judgment: stageReason("设计、审查、诊断", judgment, routes.design, "你账号里判断最强"),
+      implement: stageReason("实现", implementation, routes.implement, "写代码性价比最高"),
+      coordinator: stageReason(
+        "协调",
+        implementation,
+        routes.coordinator,
+        "任务轻、频率高，用便宜模型并降低 effort",
+      ),
+    },
+    steps: setupSteps(
+      assignment,
+      unassigned,
+      accountIds,
+      { ...detection, catalog },
+      providers,
+      overrides,
+      [...missingModels].map((id) => providerById(providers, id)),
+    ),
+  };
+}
+
+function routeReasons(judgment, implementation, routes) {
+  return Object.fromEntries(
+    ROUTE_STAGES.map((stage) => {
+      const selected = stage === "implement" || stage === "coordinator" ? implementation : judgment;
+      const actions = {
+        coordinator: "协调",
+        design: "设计",
+        implement: "实现",
+        review: "审查",
+        diagnose: "诊断",
+      };
+      const action = actions[stage];
+      const rationale =
+        stage === "implement"
+          ? "写代码性价比最高"
+          : stage === "coordinator"
+            ? "任务轻、频率高，用便宜模型并降低 effort"
+            : "你账号里判断最强";
+      return [stage, stageReason(action, selected, routes[stage], rationale)];
+    }),
+  );
+}
+
+function stageReason(action, selected, route, rationale) {
+  const pending = route.model.startsWith("<") && route.model.endsWith(">");
+  return `${action}用 ${routeLabel(route)}（${selected.provider.name}）：${rationale}${pending ? "（模型待你确认）" : ""}。`;
+}
+
+function routeLabel(route) {
+  return `${route.agent} / ${route.model}`;
+}
+
+function normalizeAccounts(accounts) {
+  const values = Array.isArray(accounts) ? accounts : String(accounts ?? "").split(",");
+  const ids = values.map((value) => String(value).trim()).filter(Boolean);
+  if (ids.length === 0) throw new Error("usage: setup plan --accounts <id,id,...>");
+  return [...new Set(ids)];
+}
+
+function assignedProviders(assignment, providers) {
+  const entries = [];
+  if (assignment.claude !== null) entries.push(["claude", providerById(providers, assignment.claude.provider)]);
+  if (assignment.codex !== null) entries.push(["codex", providerById(providers, assignment.codex.provider)]);
+  for (const item of assignment.pi) entries.push(["pi", providerById(providers, item.provider)]);
+  if (assignment.dsh !== null) entries.push(["dsh", providerById(providers, assignment.dsh.provider)]);
+  return entries.map(([agent, provider]) => ({ agent, provider }));
+}
+
+function routeFor({ agent, provider }, kind, context) {
+  const model = modelFor({ agent, provider }, kind, context);
+  const route = { agent, model, effort: kind === "cheap" ? "low" : "high" };
+  const catalogModel = context.catalog.agents
+    .find((entry) => entry.id === agent)
+    ?.models.find((entry) => entry.id === model);
+  return catalogModel === undefined ? route : routeWithSupportedEffort(route, context.catalog);
+}
+
+function modelFor({ agent, provider }, kind, context) {
+  if (agent === "claude") {
+    const tiers = provider.agents.claude.tiers;
+    if (provider.id === "anthropic") return kind === "cheap" ? tiers.haiku : tiers.opus;
+    const alias = kind === "strong" ? "opus" : kind === "coding" ? "sonnet" : "haiku";
+    return tiers[alias] ?? alias;
+  }
+  if (agent === "dsh") return catalogDefaultModel(context.catalog, agent);
+  if (agent === "pi") {
+    const recipeModel = provider.agents.pi.models?.[kind] ?? null;
+    if (recipeModel !== null) return recipeModel;
+    if (context.modelOverrides[provider.id] !== undefined) return context.modelOverrides[provider.id];
+    return piProviderModel(provider, context.catalog) ?? missingModel(provider, context.missingModels);
+  }
+  if (agent === "codex") {
+    const recipeModel = provider.agents.codex.models?.[kind] ?? null;
+    if (recipeModel !== null) return recipeModel;
+    if (context.modelOverrides[provider.id] !== undefined) return context.modelOverrides[provider.id];
+    if (codexCatalogBelongsToProvider(provider, context.detection))
+      return catalogDefaultModel(context.catalog, agent) ?? missingModel(provider, context.missingModels);
+    return missingModel(provider, context.missingModels);
+  }
+  throw new Error(`provider "${provider.id}" cannot provide a model for agent "${agent}"`);
+}
+
+function missingModel(provider, missingModels) {
+  missingModels?.add(provider.id);
+  return `<${provider.name} 模型 id>`;
+}
+
+function piProviderModel(provider, catalog) {
+  const prefix = `${provider.agents.pi.provider}/`;
+  const models = catalog.agents.find((agent) => agent.id === "pi")?.models ?? [];
+  const matches = models.filter((model) => String(model.id).startsWith(prefix));
+  return (matches.find((model) => model.isDefault === true) ?? matches[0])?.id ?? null;
+}
+
+function codexCatalogBelongsToProvider(provider, detection) {
+  return sameBaseUrl(detection?.codexConfig?.baseUrl, provider.agents.codex.baseUrl);
+}
+
+function sameBaseUrl(left, right) {
+  const normalize = (value) => String(value ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
+function normalizeModelOverrides(overrides) {
+  if (overrides === null || overrides === undefined) return {};
+  if (typeof overrides !== "object" || Array.isArray(overrides))
+    throw new TypeError("modelOverrides must be an object mapping provider ids to model ids");
+  return Object.fromEntries(
+    Object.entries(overrides).map(([provider, model]) => {
+      if (typeof model !== "string" || model === "")
+        throw new Error(`model override for "${provider}" must be a model id`);
+      return [provider, model];
+    }),
+  );
+}
+
+function catalogDefaultModel(catalog, agent) {
+  return catalog.agents.find((entry) => entry.id === agent)?.models.find((model) => model.isDefault)?.id;
+}
+
+function setupSteps(assignment, unassigned, accounts, detection, providers, modelOverrides, missingModels) {
+  const steps = [];
+  if (assignment.codex !== null) {
+    const id = assignment.codex.provider;
+    const provider = providerById(providers, id);
+    const modelPending =
+      missingModels?.some((missing) => missing.id === id) === true && modelOverrides[id] === undefined;
+    const status = codexSetupStatus(provider, detection, modelOverrides[id] === undefined ? [] : [modelOverrides[id]]);
+    if (status.configured) {
+      steps.push({
+        actor: "done",
+        agent: "codex",
+        provider: id,
+        summary: `已配置：codex 已接 ${provider.name}（provider=${detection.codexConfig.provider}），无需操作`,
+      });
+    } else if (status.connected && status.catalogConfigured) {
+      steps.push({
+        actor: "flow",
+        agent: "codex",
+        provider: id,
+        summary: `flow 补充 models.json 里缺的模型：${status.missingModels.join("、")}`,
+        command: codexSetupCommand(id, modelOverrides[id]),
+      });
+    } else if (!modelPending) {
+      steps.push({
+        actor: "flow",
+        agent: "codex",
+        provider: id,
+        summary: "flow 写入 codex 非敏感配置，API key 留占位符",
+        command: codexSetupCommand(id, modelOverrides[id]),
+      });
+      steps.push({
+        actor: "human",
+        agent: "codex",
+        provider: id,
+        summary: "把 config.toml 里的 <API_KEY> 换成真实 key",
+      });
+    }
+  }
+  if (assignment.claude !== null) {
+    const id = assignment.claude.provider;
+    const provider = providerById(providers, id);
+    if (claudeConfigured(provider, detection)) {
+      steps.push({
+        actor: "done",
+        agent: "claude",
+        provider: id,
+        summary: `已配置：claude 已接 ${provider.name}，无需操作`,
+      });
+    } else {
+      steps.push({
+        actor: "human",
+        agent: "claude",
+        provider: id,
+        summary: "把 flow 打印的环境变量粘贴到 Orca 设置 → Agents → Claude",
+        command: `node skills/flow/flowctl.mjs setup claude --provider ${id}`,
+      });
+    }
+  }
+  for (const item of assignment.pi) {
+    const provider = providerById(providers, item.provider);
+    if (detection.piReadyProviders?.[item.provider] === true) {
+      steps.push({
+        actor: "done",
+        agent: "pi",
+        provider: item.provider,
+        summary: `已配置：pi 已接 ${provider.name}，无需操作`,
+      });
+      continue;
+    }
+    if (detection.piReal !== true)
+      steps.push({
+        actor: "human",
+        agent: "pi",
+        provider: item.provider,
+        summary: "安装真 Pi；flow 不会覆盖 PATH 上已有的 pi",
+        command: "npm install -g @earendil-works/pi-coding-agent",
+      });
+    steps.push({
+      actor: "human",
+      agent: "pi",
+      provider: item.provider,
+      summary: "在终端运行 pi auth login，key 只输入给 pi",
+      command: `pi auth login ${providerPiId(item.provider, providers)} --api-key`,
+    });
+  }
+  if (assignment.dsh !== null)
+    steps.push({ actor: "human", agent: "dsh", provider: "deepseek", summary: "在 Orca 里把 dsh 设为 Chat 模式并登录 DeepSeek" });
+  for (const id of unassigned)
+    steps.push({ actor: "human", agent: null, provider: id, summary: "未分配：安装真 Pi 后重跑 setup plan" });
+  for (const provider of missingModels ?? []) {
+    if (modelOverrides[provider.id] !== undefined) continue;
+    steps.push({
+      actor: "human",
+      agent: null,
+      provider: provider.id,
+      summary: modelPrompt(provider, accounts),
+    });
+  }
+  steps.push({
+    actor: "flow",
+    agent: "routes",
+    provider: null,
+    summary: "生成并写入推荐 Route table（写入前会校验）",
+    command: routesSetupCommand(accounts, modelOverrides),
+  });
+  return steps;
+}
+
+function providerPiId(id, providers) {
+  return providerById(providers, id).agents.pi?.provider ?? id;
+}
+
+function codexSetupCommand(id, model) {
+  const modelArg = model === undefined ? "" : ` --model ${id}=${model}`;
+  return `node skills/flow/flowctl.mjs setup codex --provider ${id}${modelArg}`;
+}
+
+function routesSetupCommand(accounts, modelOverrides) {
+  const models = Object.entries(modelOverrides).map(([provider, model]) => ` --model ${provider}=${model}`);
+  return `node skills/flow/flowctl.mjs setup routes --accounts ${accounts.join(",")}${models.join("")} --write`;
+}
+
+function codexSetupStatus(provider, detection, explicitModels = []) {
+  const config = detection?.codexConfig ?? {};
+  if (provider.id === "openai") {
+    return {
+      connected: config.provider === null || config.provider === "openai",
+      catalogConfigured: true,
+      missingModels: [],
+      configured: config.provider === null || config.provider === "openai",
+    };
+  }
+  const connected = config.provider !== null && config.provider !== undefined &&
+    sameBaseUrl(config.baseUrl, provider.agents.codex?.baseUrl);
+  const catalogConfigured = config.catalogFile !== null && config.catalogFile !== undefined &&
+    config.catalogFile !== "";
+  const targetModels = codexTargetModels(provider, explicitModels);
+  const existingModels = new Set(detection?.codexCatalogModels ?? []);
+  const missingModels = targetModels.filter((slug) => !existingModels.has(slug));
+  return {
+    connected,
+    catalogConfigured,
+    missingModels,
+    configured: connected && catalogConfigured && missingModels.length === 0,
+  };
+}
+
+function claudeConfigured(provider, detection) {
+  const models =
+    detection?.catalog?.agents.find((agent) => agent.id === "claude")?.models ?? [];
+  const mappings = Object.entries(claudeAliasMappings(models));
+  if (provider.id === "anthropic") return mappings.length === 0;
+  const tierModels = new Set(Object.values(provider.agents.claude.tiers));
+  return mappings.length > 0 && mappings.every(([, model]) => tierModels.has(model));
+}
+
+function modelPrompt(provider, accounts) {
+  const url = provider.modelsDocUrl ?? provider.keyUrl;
+  const accountsText = accounts.join(",");
+  return `到 ${url} 查 ${provider.name} 的模型 id，然后重新运行：` +
+    `node skills/flow/flowctl.mjs setup plan --accounts ${accountsText} --model ${provider.id}=<id>`;
+}
+
+export function setupRoutesText(plan) {
+  return [
+    `# Route setup: ${plan.accounts.join(",")}`,
+    ...ROUTE_STAGES.map((stage) => `${stage} = ${formatRoute(plan.routes[stage])}`),
+    "report_interval = 30m",
+    "watch_interval = 60s",
+    "",
+  ].join("\n");
+}
+
+export async function detectEnvironment({
+  orca = callOrca,
+  run = runProcess,
+  providers = loadProviders(),
+  accounts = null,
+} = {}) {
+  let installed;
+  try {
+    installed = await orca("agent", ["installed", "--json"]);
+  } catch (error) {
+    throw new Error(`orca 不可用，无法探测 agent：${error.message}`);
+  }
+  const installedAgents = (installed?.agents ?? [])
+    .map((agent) => agent.id)
+    .filter((id) => SUPPORTED_AGENTS.includes(id));
+  const modelResults = await Promise.all(
+    installedAgents.map(async (agent) => {
+      try {
+        return await orca("agent", ["models", "--agent", agent, "--json"]);
+      } catch (error) {
+        return { agent, error: error.message };
+      }
+    }),
+  );
+  const models = {};
+  const errors = {};
+  for (const result of modelResults) {
+    if (result?.error === undefined) models[result.agent] = result.models ?? [];
+    else errors[result.agent] = result.error;
+  }
+  const catalog = normalizeCatalog(installed, installedAgents.map((agent) => ({ agent, models: models[agent] ?? [] })));
+  const codexConfigText = await fs.readFile(codexConfigPath(), "utf8").catch(() => "");
+  const parsedCodexConfig = parseCodexConfig(codexConfigText);
+  const codexCatalogModels = installedAgents.includes("codex")
+    ? modelCatalogSlugs(
+        await fs
+          .readFile(codexCatalogPath(parsedCodexConfig.catalogFile), "utf8")
+          .catch(() => ""),
+      )
+    : [];
+  const piRun = await run("pi", ["--version"], { timeoutMs: 10_000 });
+  const piVersion = piRun.error ? null : `${piRun.stdout} ${piRun.stderr}`.trim();
+  const piReal = piVersion !== null && PURE_VERSION_RE.test(piVersion) && !piVersion.includes("Claude Code");
+  const piReadyProviders = {};
+  if (piReal && installedAgents.includes("pi")) {
+    const accountSet = accounts === null ? null : new Set(normalizeAccounts(accounts));
+    const piProviders = providers.providers.filter(
+      (provider) => provider.agents.pi !== undefined && (accountSet === null || accountSet.has(provider.id)),
+    );
+    await Promise.all(
+      piProviders.map(async (provider) => {
+        const check = await run("pi", ["auth", "check", "--provider", provider.agents.pi.provider], {
+          timeoutMs: 30_000,
+        });
+        piReadyProviders[provider.id] = check.code === 0 && /ready/i.test(check.stdout);
+      }),
+    );
+  }
+  const backends = [];
+  if (models.claude !== undefined) backends.push(judgeClaudeBackend(models.claude));
+  if (installedAgents.includes("codex")) backends.push(judgeCodexBackend(codexConfigText));
+  if (installedAgents.includes("pi"))
+    backends.push(
+      judgePiBackend({
+        used: true,
+        catalogOk: models.pi !== undefined,
+        catalogError: errors.pi,
+        version: piVersion,
+        models: (models.pi ?? []).map((model) => model.id ?? model),
+      }),
+    );
+  if (installedAgents.includes("dsh")) backends.push(judgeDshBackend(true));
+  return {
+    installedAgents,
+    piReal,
+    piReadyProviders,
+    piVersion,
+    dshAvailable: installedAgents.includes("dsh") && (models.dsh?.length ?? 0) > 0,
+    backends,
+    models: Object.fromEntries(
+      installedAgents.map((agent) => [agent, (models[agent] ?? []).map((model) => model.id ?? model)]),
+    ),
+    modelErrors: errors,
+    catalog,
+    codexConfig: parsedCodexConfig,
+    codexCatalogModels,
+  };
+}
+
+function codexHome() {
+  return process.env.CODEX_HOME ?? path.join(process.env.HOME ?? "", ".codex");
+}
+
+function codexConfigPath() {
+  return path.join(codexHome(), "config.toml");
+}
+
+function codexModelsPath() {
+  return path.join(codexHome(), "models.json");
+}
+
+function codexCatalogPath(catalogFile) {
+  if (catalogFile === null || catalogFile === undefined || catalogFile === "") return codexModelsPath();
+  const expanded = expandHomePath(String(catalogFile));
+  const resolved = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(codexHome(), expanded);
+  if (process.env.CODEX_HOME === undefined) return resolved;
+
+  // CODEX_HOME replaces ~/.codex. A config copied from the real home should still
+  // point at the temporary catalog in tests and isolated runs.
+  const realCodexHome = path.resolve(path.join(process.env.HOME ?? "", ".codex"));
+  const relative = path.relative(realCodexHome, resolved);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return resolved;
+  return path.join(codexHome(), relative);
+}
+
+function expandHomePath(value) {
+  if (value === "~") return process.env.HOME ?? "";
+  if (value.startsWith("~/")) return path.join(process.env.HOME ?? "", value.slice(2));
+  return value;
+}
+
+export function mergeCodexConfig(text, { providerId, name, baseUrl }) {
+  const lines = String(text ?? "").split("\n");
+  const isOfficial = providerId === "openai";
+  const reusedProviderId = findCodexProviderByBaseUrl(lines, baseUrl);
+  const targetProviderId = reusedProviderId ?? providerId;
+  let output = removeTopLevelKeys(lines, ["model_provider", "model_catalog_json"]);
+  if (!isOfficial) {
+    const firstTable = output.findIndex((line) => /^\s*\[/.test(line));
+    const insertAt = firstTable === -1 ? output.length : firstTable;
+    const replacements = [
+      `model_provider = ${tomlString(targetProviderId)}`,
+      `model_catalog_json = ${tomlString(CODEX_MODELS_VALUE())}`,
+    ];
+    output = insertTopLevelKeys(output, replacements, insertAt);
+    if (reusedProviderId === null) output = mergeProviderTable(output, providerId, name, baseUrl);
+  }
+  return output.join("\n");
+}
+
+function findCodexProviderByBaseUrl(lines, baseUrl) {
+  let section = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const table = /^\[model_providers\.([^\]]+)\]$/.exec(line);
+    if (table !== null) {
+      section = table[1];
+      continue;
+    }
+    if (/^\[/.test(line)) {
+      section = null;
+      continue;
+    }
+    if (section !== null && isKey(line, "base_url")) {
+      const rawValue = line.split("=").slice(1).join("=");
+      if (sameBaseUrl(tomlValue(rawValue), baseUrl)) return section;
+    }
+  }
+  return null;
+}
+
+function removeTopLevelKeys(lines, keys) {
+  let inTable = false;
+  return lines.filter((line) => {
+    if (/^\s*\[/.test(line)) inTable = true;
+    if (inTable) return true;
+    const key = /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim())?.[1];
+    return !keys.includes(key);
+  });
+}
+
+function insertTopLevelKeys(lines, replacements, insertAt) {
+  const existing = new Set(
+    lines
+      .slice(0, insertAt)
+      .map((line) => /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim())?.[1])
+      .filter(Boolean),
+  );
+  const missing = replacements.filter((line) => !existing.has(/^([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1]));
+  const updated = [...lines];
+  updated.splice(insertAt, 0, ...missing);
+  return updated;
+}
+
+function mergeProviderTable(lines, providerId, name, baseUrl) {
+  const section = `[model_providers.${providerId}]`;
+  const sectionIndex = lines.findIndex((line) => line.trim() === section);
+  if (sectionIndex === -1) {
+    const result = [...lines];
+    if (result.length > 0 && result.at(-1) !== "") result.push("");
+    result.push(
+      section,
+      `name = ${tomlString(name)}`,
+      `base_url = ${tomlString(baseUrl)}`,
+      'wire_api = "responses"',
+      'experimental_bearer_token = "<API_KEY>"',
+    );
+    return result;
+  }
+
+  let end = lines.findIndex((line, index) => index > sectionIndex && /^\s*\[/.test(line));
+  if (end === -1) end = lines.length;
+  const wanted = [
+    ["name", `name = ${tomlString(name)}`],
+    ["base_url", `base_url = ${tomlString(baseUrl)}`],
+    ["wire_api", 'wire_api = "responses"'],
+  ];
+  const result = [...lines];
+  for (const [key, replacement] of wanted) {
+    const index = result.findIndex(
+      (line, position) => position > sectionIndex && position < end && isKey(line, key),
+    );
+    if (index === -1) result.splice(end++, 0, replacement);
+    else result[index] = replacement;
+  }
+  const auth = (line) => isKey(line, "experimental_bearer_token") || isKey(line, "env_key");
+  if (!result.slice(sectionIndex + 1, end).some(auth)) {
+    const tokenIndex = result.findIndex(
+      (line, position) => position > sectionIndex && position < end && isKey(line, "wire_api"),
+    );
+    result.splice(tokenIndex + 1, 0, 'experimental_bearer_token = "<API_KEY>"');
+  }
+  return result;
+}
+
+function isKey(line, key) {
+  return new RegExp(`^${key}\\s*=`).test(line.trim());
+}
+
+function tomlValue(raw) {
+  const text = String(raw ?? "").trim();
+  const quoted = /^(['"])(.*)\1(?:\s+#.*)?$/.exec(text);
+  if (quoted !== null) return quoted[2];
+  return text.replace(/\s+#.*$/, "");
+}
+
+function tomlString(value) {
+  return JSON.stringify(String(value));
+}
+
+export function mergeModelsCatalog(text, models = []) {
+  let data;
+  try {
+    data = text === "" || text === undefined ? { models: [] } : JSON.parse(text);
+  } catch (error) {
+    throw new Error(`models.json is invalid: ${error.message}`);
+  }
+  if (!Array.isArray(data?.models)) throw new Error("models.json is invalid: models must be an array");
+  const bySlug = new Map(data.models.map((model) => [model.slug, model]));
+  for (const model of models) {
+    if (bySlug.has(model.slug)) continue;
+    bySlug.set(model.slug, modelCatalogEntry(model));
+  }
+  return `${JSON.stringify({ models: [...bySlug.values()] }, null, 2)}\n`;
+}
+
+function modelCatalogEntry({ slug, display_name: displayName = slug, supported_reasoning_levels: levels }) {
+  const efforts = (levels ?? ["low", "high", "max"]).map((level) =>
+    typeof level === "string" ? { effort: level, description: `${level} reasoning` } : level,
+  );
+  return {
+    slug,
+    display_name: displayName,
+    description: `${displayName} provider model`,
+    default_reasoning_level: efforts.at(-1)?.effort ?? "high",
+    supported_reasoning_levels: efforts,
+    shell_type: "shell_command",
+    visibility: "list",
+    supported_in_api: true,
+    priority: 1,
+    base_instructions: "",
+    supports_reasoning_summaries: true,
+    default_reasoning_summary: "none",
+    support_verbosity: false,
+    apply_patch_tool_type: "freeform",
+    truncation_policy: { mode: "bytes", limit: 10000 },
+    context_window: 1048576,
+    max_context_window: 1048576,
+    effective_context_window_percent: 95,
+    supports_parallel_tool_calls: true,
+    experimental_supported_tools: [],
+    input_modalities: ["text"],
+  };
+}
+
+export function claudeEnvironment(provider) {
+  const recipe = provider.agents.claude;
+  if (recipe.official === true)
+    return [
+      "Anthropic 官方订阅：清空 ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_DEFAULT_*_MODEL，",
+      "然后在 claude 里运行 /login。",
+    ].join("");
+  const tiers = Object.entries(recipe.tiers).map(([tier, model]) => {
+    const name = tier.toUpperCase();
+    const docUrl = provider.modelsDocUrl ?? provider.keyUrl;
+    return `ANTHROPIC_DEFAULT_${name}_MODEL=${model ?? `<模型 id，见 ${docUrl}>`}`;
+  });
+  const lines = [
+    `ANTHROPIC_BASE_URL=${recipe.baseUrl}`,
+    "ANTHROPIC_AUTH_TOKEN=<API_KEY>",
+    ...tiers,
+  ];
+  if (provider.id === "openrouter") lines.push('ANTHROPIC_API_KEY=""');
+  return lines.join("\n");
+}
+
+export function piStatus({ version, provider, ready = null, checked = false } = {}) {
+  if (version === null || version === undefined) {
+    return `PATH 上没有可用的 pi。请自行安装：npm install -g @earendil-works/pi-coding-agent（flow 只提示，不会安装）。`;
+  }
+  const text = String(version).trim();
+  if (text.includes("Claude Code") || !PURE_VERSION_RE.test(text)) {
+    return `PATH 上的 pi 不是真 Pi（输出：${text}）。flow 不会覆盖已有命令；请自行改名或卸载后再安装真 Pi。`;
+  }
+  if (ready) return `真 Pi ${text} 已就绪（provider=${provider}）。`;
+  if (ready === false)
+    return `真 Pi ${text} 未登录或 key 无效。请在终端运行：pi auth login ${provider} --api-key（key 只输入给 pi）。`;
+  return `真 Pi ${text} 已安装；运行 pi auth check --provider ${provider} 检查登录状态。`;
+}
+
+export async function runPiSetup(providerId, { run = runProcess } = {}) {
+  const providers = loadProviders();
+  const provider = providerById(providers, providerId);
+  const recipe = provider.agents.pi;
+  if (recipe === undefined) throw new Error(`provider "${providerId}" cannot be used with pi`);
+  const versionRun = await run("pi", ["--version"], { timeoutMs: 10_000 });
+  const version = versionRun.error ? null : `${versionRun.stdout} ${versionRun.stderr}`.trim();
+  if (version === null || !PURE_VERSION_RE.test(version) || version.includes("Claude Code")) {
+    const message = piStatus({ version, provider: recipe.provider });
+    return { provider: providerId, piProvider: recipe.provider, message };
+  }
+  const check = await run("pi", ["auth", "check", "--provider", recipe.provider], { timeoutMs: 30_000 });
+  const ready = check.code === 0 && /ready/i.test(check.stdout);
+  return {
+    provider: providerId,
+    piProvider: recipe.provider,
+    ready,
+    message: piStatus({ version, provider: recipe.provider, ready, checked: true }),
+  };
+}
+
+export async function verifySetup({
+  routesFile = routesFilePath(),
+  smoke = false,
+  orca = callOrca,
+  run = runProcess,
+} = {}) {
+  const text = await fs.readFile(routesFile, "utf8");
+  const routes = parseRoutes(text);
+  const usedAgents = [...new Set(ROUTE_STAGES.map((stage) => routes.routes[stage].agent))];
+  const catalog = await fetchRoutesCatalog(orca, { strict: true, requiredAgents: usedAgents });
+  const checks = ROUTE_STAGES.map((stage) => {
+    const route = routes.routes[stage];
+    try {
+      validateRoute(route, catalog);
+      return { stage, route, status: "ok", summary: `${stage}: ${formatRoute(route)} 有效` };
+    } catch (error) {
+      return { stage, route, status: "fail", summary: `${stage}: ${error.message}`, fix: routeFix(route) };
+    }
+  });
+  const backends = [];
+  if (usedAgents.includes("claude")) {
+    const models = catalog.agents.find((agent) => agent.id === "claude")?.models ?? [];
+    backends.push(judgeClaudeBackend(models));
+    checks.push(...claudeRecipeChecks(models));
+  }
+  if (usedAgents.includes("codex")) {
+    const config = await fs.readFile(codexConfigPath(), "utf8").catch(() => "");
+    backends.push(judgeCodexBackend(config));
+  }
+  if (usedAgents.includes("pi")) {
+    const models = catalog.agents.find((agent) => agent.id === "pi")?.models ?? [];
+    const runResult = await run("pi", ["--version"], { timeoutMs: 10_000 });
+    const version = runResult.error ? null : `${runResult.stdout} ${runResult.stderr}`.trim();
+    backends.push(
+      judgePiBackend({ used: true, catalogOk: models.length > 0, version, models: models.map((m) => m.id) }),
+    );
+  }
+  if (usedAgents.includes("dsh")) backends.push(judgeDshBackend(true));
+  const smokeResults = smoke ? await smokeChecks(usedAgents, routes, catalog, run) : [];
+  const ok = checks.every((check) => check.status === "ok") && smokeResults.every((check) => check.status === "ok");
+  return { ok, routesFile, routes: routes.routes, checks, backends, smoke: smokeResults };
+}
+
+function routesFilePath() {
+  if (process.env.FLOW_ROUTES_FILE) return process.env.FLOW_ROUTES_FILE;
+  const configHome = process.env.XDG_CONFIG_HOME ?? path.join(process.env.HOME ?? "", ".config");
+  return path.join(configHome, "orca-workflow", "routes");
+}
+
+function routeFix(route) {
+  const agents = {
+    claude: "claude：在 Orca 设置 → Agents → Claude 里检查档位映射；或运行 flowctl setup claude --provider <id>",
+    codex: "codex：运行 flowctl setup codex --provider <id>，确认 models.json 里有该模型",
+    pi: "pi：确认真 Pi 已安装并登录；或运行 flowctl setup pi --provider <id>",
+    dsh: "dsh：确认 DeepSeek 已登录且 dsh 处于 Chat 模式",
+  };
+  return `${agents[route.agent] ?? "运行 flowctl doctor"}；然后 flowctl routes set 换成目录里已有的模型`;
+}
+
+function claudeRecipeChecks(models) {
+  const mappings = claudeAliasMappings(models);
+  const providers = loadProviders();
+  const entries = Object.entries(mappings);
+  if (entries.length === 0)
+    return [{ stage: "claude-mapping", status: "ok", summary: "claude：Anthropic 官方档位" }];
+  return entries.map(([alias, model]) => {
+    const matched = providers.providers.some((provider) => provider.agents.claude?.tiers?.[alias] === model);
+    return {
+      stage: "claude-mapping",
+      status: matched ? "ok" : "fail",
+      summary: matched ? `claude/${alias} → ${model}，与配方一致` : `claude/${alias} → ${model}，不在配方表里`,
+      fix: "运行 flowctl setup claude --provider <id> 并按输出更新 Orca 的 Claude 环境变量",
+    };
+  });
+}
+
+async function smokeChecks(usedAgents, routes, catalog, run) {
+  const unique = new Map();
+  for (const stage of ROUTE_STAGES) {
+    const route = routes.routes[stage];
+    if (route.agent === "codex" || route.agent === "pi") unique.set(`${route.agent}/${route.model}`, route);
+  }
+  const checks = [];
+  for (const route of unique.values()) {
+    if (route.agent === "codex") {
+      const result = await run(
+        "codex",
+        ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", route.model, "只回复 ok"],
+        { timeoutMs: 120_000 },
+      );
+      checks.push(smokeCheck(route, result, "运行 flowctl setup codex --provider <id> 后把 key 填好"));
+    } else {
+      const result = await run("pi", ["-p", "--no-session", "--no-tools", "--model", route.model, "只回复 ok"], {
+        timeoutMs: 120_000,
+      });
+      checks.push(smokeCheck(route, result, "运行 flowctl setup pi --provider <id>，按提示登录"));
+    }
+  }
+  return checks;
+}
+
+function smokeCheck(route, result, fix) {
+  const ok = result.error === null && result.code === 0;
+  return {
+    stage: "smoke",
+    route,
+    status: ok ? "ok" : "fail",
+    summary: ok ? `${route.agent}/${route.model} 冒烟通过` : `${route.agent}/${route.model} 冒烟失败`,
+    fix: ok ? undefined : fix,
+  };
+}
+
+async function writeCodexSetup(providerId, modelArgs, { yes = false } = {}) {
+  const providers = loadProviders();
+  const provider = providerById(providers, providerId);
+  if (provider.agents.codex === undefined) throw new Error(`provider "${providerId}" cannot be used with codex`);
+  const recipe = provider.agents.codex;
+  const configPath = codexConfigPath();
+  const configText = await fs.readFile(configPath, "utf8").catch(() => "");
+  const official = provider.id === "openai";
+  const lines = String(configText ?? "").split("\n");
+  const reusedProviderId = official ? null : findCodexProviderByBaseUrl(lines, recipe.baseUrl);
+  const targetProviderId = reusedProviderId ?? recipe.providerId;
+  const parsedConfig = parseCodexConfig(configText);
+  const configComplete =
+    !official &&
+    reusedProviderId !== null &&
+    parsedConfig.provider === targetProviderId &&
+    parsedConfig.catalogFile !== null &&
+    parsedConfig.catalogFile !== "" &&
+    sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl);
+  const officialConfigured =
+    official &&
+    (parsedConfig.provider === null || parsedConfig.provider === "openai") &&
+    parsedConfig.catalogFile === null &&
+    sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl);
+  const modelsPath = configComplete ? codexCatalogPath(parsedConfig.catalogFile) : codexModelsPath();
+  const existingModelsText = official ? "" : await fs.readFile(modelsPath, "utf8").catch(() => "");
+  if (officialConfigured) {
+    const message = `codex 已接 OpenAI（provider=openai），无需修改`;
+    return {
+      summary: {
+        provider: provider.id,
+        config: configPath,
+        models: modelsPath,
+        modelSlugs: [],
+        changes: [],
+        backups: [],
+      },
+      pending: false,
+      alreadyConfigured: true,
+      next: message,
+    };
+  }
+  const existingSlugs = official ? [] : modelCatalogSlugs(existingModelsText);
+  const explicitModels = official ? [] : parseCodexModelArgs(modelArgs ?? [], provider.id);
+  let models = codexTargetModels(provider, explicitModels, existingSlugs);
+  if (!official && models.length === 0) {
+    if (!sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl)) throw new Error(codexModelPrompt(provider));
+    const catalog = await fetchRoutesCatalog(callOrca, { strict: true, requiredAgents: ["codex"] });
+    const model = catalogDefaultModel(catalog, "codex");
+    if (model === undefined) throw new Error(codexModelPrompt(provider));
+    models = [model];
+  }
+  const modelsComplete = official || hasAllModelSlugs(existingModelsText, models);
+  const missingModels = official ? [] : models.filter((slug) => !existingSlugs.includes(slug));
+
+  if (!official && configComplete && modelsComplete) {
+    const message = `codex 已接 ${provider.name}（provider=${targetProviderId}），无需修改`;
+    return {
+      summary: {
+        provider: provider.id,
+        config: configPath,
+        models: modelsPath,
+        modelSlugs: models,
+        changes: [],
+        backups: [],
+      },
+      pending: false,
+      alreadyConfigured: true,
+      next: message,
+    };
+  }
+
+  const mergedConfig = configComplete ? null : mergeCodexConfig(configText, {
+    providerId: recipe.providerId,
+    name: provider.name,
+    baseUrl: recipe.baseUrl,
+  });
+  const modelEntries = models.map((slug) => ({ slug, display_name: slug }));
+  const modelsText = official || modelsComplete ? null : mergeModelsCatalog(existingModelsText, modelEntries);
+  const summary = {
+    provider: provider.id,
+    config: configPath,
+    models: modelsPath,
+    modelSlugs: models,
+    changes: official
+      ? ["删除顶层 model_provider", "删除顶层 model_catalog_json"]
+      : [
+        ...(configComplete ? [] : ["合并顶层 model_provider 和 model_catalog_json"]),
+        ...(configComplete || reusedProviderId !== null ? [] : [`新增 [model_providers.${recipe.providerId}]`]),
+        ...(modelsText === null
+          ? []
+          : [configComplete ? `补充模型：${missingModels.join("、")}` : "按 slug 合并 models.json"]),
+      ],
+  };
+  if (!yes) return { summary, pending: true };
+  const timestamp = backupTimestamp();
+  const backups = [];
+  if (mergedConfig !== null) await backupIfExists(configPath, timestamp, backups);
+  if (modelsText !== null) await backupIfExists(modelsPath, timestamp, backups);
+  await fs.mkdir(path.dirname(modelsPath), { recursive: true });
+  if (mergedConfig !== null) {
+    await fs.mkdir(path.dirname(configPath), { recursive: true });
+    await fs.writeFile(configPath, mergedConfig.endsWith("\n") ? mergedConfig : `${mergedConfig}\n`, "utf8");
+    await fs.chmod(configPath, 0o600);
+  }
+  if (modelsText !== null) await fs.writeFile(modelsPath, modelsText, "utf8");
+  return {
+    summary: { ...summary, backups },
+    pending: false,
+    configWritten: mergedConfig !== null,
+    next: official
+      ? "运行 codex login 登录官方 ChatGPT 账号；不要设置 model_catalog_json。"
+      : configComplete
+        ? "已补充 models.json；config.toml 未修改。"
+        : `打开 ${configPath}，把 <API_KEY> 换成你的 key（从 ${provider.keyUrl} 获取），然后运行 setup verify。绝不把 key 发给 agent。`,
+  };
+}
+
+function codexTargetModels(provider, explicitModels = [], existingSlugs = []) {
+  const recipeModels = Object.values(provider.agents.codex.models ?? {}).filter((model) => model !== null);
+  const target = [...explicitModels, ...recipeModels];
+  if (target.length > 0) return [...new Set(target)];
+  return [...new Set(existingSlugs)];
+}
+
+function parseCodexModelArgs(values, providerId) {
+  const models = [];
+  for (const value of values) {
+    for (const item of String(value ?? "").split(",").filter(Boolean)) {
+      const separator = item.indexOf("=");
+      if (separator === -1) {
+        models.push(item);
+        continue;
+      }
+      const provider = item.slice(0, separator).trim();
+      const model = item.slice(separator + 1).trim();
+      if (provider !== providerId)
+        throw new Error(`model override "${item}" does not match provider "${providerId}"`);
+      if (model === "") throw new Error(`model override for "${providerId}" is missing a model id`);
+      models.push(model);
+    }
+  }
+  return [...new Set(models)];
+}
+
+function hasAllModelSlugs(text, models) {
+  const slugs = new Set(modelCatalogSlugs(text));
+  return models.every((slug) => slugs.has(slug));
+}
+
+function modelCatalogSlugs(text) {
+  let data;
+  try {
+    data = text === "" || text === undefined ? { models: [] } : JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(data?.models)) return [];
+  return data.models.map((model) => model?.slug).filter((slug) => slug !== undefined);
+}
+
+function codexModelPrompt(provider) {
+  const url = provider.modelsDocUrl ?? provider.keyUrl;
+  return `到 ${url} 查 ${provider.name} 的模型 id，然后重新运行：` +
+    `node skills/flow/flowctl.mjs setup codex --provider ${provider.id} --model ${provider.id}=<id>`;
+}
+
+function backupTimestamp(now = new Date()) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return [
+    now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate()),
+    "-", pad(now.getHours()), pad(now.getMinutes()), pad(now.getSeconds()),
+  ].join("");
+}
+
+async function backupIfExists(file, timestamp, backups) {
+  const exists = await fs.lstat(file).then(() => true).catch(() => false);
+  if (!exists) return;
+  const backup = `${file}.bak-${timestamp}`;
+  await fs.copyFile(file, backup);
+  backups.push(backup);
+}
+
+async function confirm(summary, { stdin = process.stdin, stdout = process.stdout } = {}) {
+  console.log("将要做的改动（不含任何 key/token 值）：");
+  for (const change of summary.changes) console.log(`- ${change}`);
+  if (summary.modelSlugs.length > 0) console.log(`- models：${summary.modelSlugs.join(", ")}`);
+  const rl = readline.createInterface({ input: stdin, output: stdout });
+  const answer = await rl.question("确认写入？[y/N] ");
+  rl.close();
+  return /^y(es)?$/i.test(answer.trim());
+}
+
+async function runSetupWizard() {
+  const detection = await detectEnvironment();
+  const providers = loadProviders();
+  console.log("已安装 agent：", detection.installedAgents.join(", "));
+  console.log("请选择你有的账号（可多选，例如 1 3）：");
+  providers.providers.forEach((provider, index) => {
+    console.log(`${index + 1}. ${provider.name}（${provider.status === "verified" ? "已实测" : "仅文档"}）`);
+  });
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question("账号编号: ");
+  const accounts = answer.split(/[\s,]+/).filter(Boolean).map((value) => {
+    const index = Number(value) - 1;
+    if (!Number.isInteger(index) || providers.providers[index] === undefined) throw new Error(`无效账号编号: ${value}`);
+    return providers.providers[index].id;
+  });
+  const piAnswer = await rl.question("是否愿意安装并登录真 Pi？[y/N] ");
+  detection.piWillingToInstall = /^y(es)?$/i.test(piAnswer.trim());
+  const plan = planSetup({ accounts, detection, providers, catalog: detection.catalog });
+  console.log(renderPlan(plan));
+  const execute = await rl.question("开始执行以上自动步骤？[y/N] ");
+  if (/^y(es)?$/i.test(execute.trim())) {
+    const pendingModel = plan.missingModels?.[0];
+    if (pendingModel !== undefined) {
+      console.log(modelPrompt(pendingModel, plan.accounts));
+      rl.close();
+      return;
+    }
+    if (plan.assignment.codex !== null) {
+      const result = await writeCodexSetup(plan.assignment.codex.provider, [], { yes: true });
+      console.log(result.next);
+    }
+    const claudeDone = plan.steps.some((step) => step.agent === "claude" && step.actor === "done");
+    if (plan.assignment.claude !== null && !claudeDone)
+      console.log(claudeEnvironment(providerById(providers, plan.assignment.claude.provider)));
+    for (const item of plan.assignment.pi) console.log((await runPiSetup(item.provider)).message);
+    console.log("完成需要你做的登录/粘贴步骤后，回车继续验证。");
+    await rl.question("按回车继续: ");
+  }
+  // 验证的是推荐的 Route table（写入前），不是用户现有的那份。
+  const planFile = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "flow-setup-")), "routes");
+  await fs.writeFile(planFile, setupRoutesText(plan), "utf8");
+  const verification = await verifySetup({ smoke: false, routesFile: planFile });
+  console.log(renderVerify(verification));
+  const write = await rl.question("写入推荐 Route table？[y/N] ");
+  if (!verification.ok) console.log("验证未全部通过，先按上面的修法处理；这次不写 Route table。");
+  else if (/^y(es)?$/i.test(write.trim()))
+    await writeRoutesSetup({ ...plan, catalog: await fetchRoutesCatalog(callOrca) });
+  rl.close();
+}
+
+async function writeRoutesSetup(plan) {
+  const file = routesFilePath();
+  const text = setupRoutesText(plan);
+  assertNoMissingModels(plan);
+  for (const stage of ROUTE_STAGES) validateRoute(plan.routes[stage], plan.catalog ?? { agents: [] });
+  const exists = await fs.lstat(file).then(() => true).catch(() => false);
+  if (exists) await fs.copyFile(file, `${file}.bak-${backupTimestamp()}`);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, text, "utf8");
+  return { file, text };
+}
+
+function assertNoMissingModels(plan) {
+  for (const provider of plan.missingModels ?? []) throw new Error(modelPrompt(provider, plan.accounts));
+}
+
+function renderPlan(plan) {
+  const lines = ["分配："];
+  if (plan.assignment.claude) lines.push(`- claude → ${plan.assignment.claude.provider}`);
+  if (plan.assignment.codex) lines.push(`- codex → ${plan.assignment.codex.provider}`);
+  for (const item of plan.assignment.pi) lines.push(`- pi → ${item.provider}`);
+  if (plan.assignment.dsh) lines.push(`- dsh → ${plan.assignment.dsh.provider}`);
+  for (const id of plan.unassigned) lines.push(`- 未分配 → ${id}`);
+  lines.push("", "推荐 Route：");
+  for (const stage of ROUTE_STAGES) lines.push(`${stage} = ${plan.routeText[stage]} — ${plan.routeReasons[stage]}`);
+  lines.push("", "理由：", `- ${plan.reasons.judgment}`, `- ${plan.reasons.implement}`, `- ${plan.reasons.coordinator}`);
+  lines.push("", "步骤：");
+  for (const step of plan.steps) {
+    const actor = step.actor === "flow" ? "flow 自动做" : step.actor === "done" ? "无需操作" : "需要你做";
+    const command = step.command ? `：${step.command}` : "";
+    lines.push(`- [${actor}] ${step.summary}${command}`);
+  }
+  return lines.join("\n");
+}
+
+function renderVerify(result) {
+  const lines = result.checks.map((check) => {
+    const status = check.status === "ok" ? "ok" : "fail";
+    const fix = check.fix ? `；修法：${check.fix}` : "";
+    return `${status} ${check.summary}${fix}`;
+  });
+  for (const backend of result.backends) lines.push(backend.summary);
+  for (const check of result.smoke) lines.push(`${check.status === "ok" ? "ok" : "fail"} ${check.summary}`);
+  return lines.join("\n");
+}
+
+function parseArguments(args, { command }) {
+  const options = { json: false };
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--json") {
+      options.json = true;
+      continue;
+    }
+    if (arg === "--yes" && ["codex"].includes(command)) {
+      options.yes = true;
+      continue;
+    }
+    if (arg === "--write" && command === "routes") {
+      options.write = true;
+      continue;
+    }
+    if (arg === "--smoke" && command === "verify") {
+      options.smoke = true;
+      continue;
+    }
+    if (arg === "--accounts" && ["plan", "routes"].includes(command)) {
+      options.accounts = args[++index];
+      continue;
+    }
+    if (arg === "--provider" && ["codex", "claude", "pi"].includes(command)) {
+      options.provider = args[++index];
+      continue;
+    }
+    if (arg === "--model" && ["plan", "routes", "codex"].includes(command)) {
+      options.models = [...(options.models ?? []), ...(args[++index] ?? "").split(",").filter(Boolean)];
+      continue;
+    }
+    if (arg === "--routes" && command === "verify") {
+      options.routes = args[++index];
+      continue;
+    }
+    throw new Error(`unknown setup ${command} option: ${arg}`);
+  }
+  return options;
+}
+
+function modelOverridesFromArgs(values, providers) {
+  const overrides = {};
+  for (const value of values) {
+    for (const item of String(value ?? "").split(",").filter(Boolean)) {
+      const separator = item.indexOf("=");
+      if (separator <= 0) throw new Error("setup --model expects <provider>=<id>");
+      const providerId = item.slice(0, separator).trim();
+      const model = item.slice(separator + 1).trim();
+      if (model === "") throw new Error(`model override for "${providerId}" is missing a model id`);
+      providerById(providers, providerId);
+      overrides[providerId] = model;
+    }
+  }
+  return overrides;
+}
+
+export async function runSetup(command, args = []) {
+  const options = command === undefined ? { json: args.includes("--json") } : parseArguments(args, { command });
+  try {
+    if (command === undefined) {
+      if (!(process.stdin.isTTY && process.stdout.isTTY)) {
+        throw new Error(
+          "请在终端运行 node skills/flow/flowctl.mjs setup，或使用子命令：" +
+            "setup detect、setup plan、setup codex、setup claude、setup pi、setup verify、setup routes",
+        );
+      }
+      await runSetupWizard();
+      return;
+    }
+    if (command === "detect") {
+      const { catalog, ...result } = await detectEnvironment();
+      printResult(result, options.json, renderDetect);
+      return;
+    }
+    if (command === "plan") {
+      if (options.accounts === undefined)
+        throw new Error("usage: setup plan --accounts <id,id,...> [--model <provider>=<id>] [--json]");
+      const providers = loadProviders();
+      const modelOverrides = modelOverridesFromArgs(options.models ?? [], providers);
+      const detection = await detectEnvironment({ providers, accounts: options.accounts });
+      const plan = planSetup({
+        accounts: options.accounts,
+        detection,
+        providers,
+        catalog: detection.catalog,
+        modelOverrides,
+      });
+      printResult(plan, options.json, renderPlan);
+      return;
+    }
+    if (command === "codex") {
+      if (options.provider === undefined)
+        throw new Error("usage: setup codex --provider <id> [--model <slug|provider=id>...] [--yes] [--json]");
+      if (options.json && !options.yes) throw new Error("setup codex --json requires --yes before writing");
+      let result = await writeCodexSetup(options.provider, options.models ?? [], { yes: options.yes === true });
+      if (result.pending) {
+        const yes = await confirm(result.summary);
+        if (!yes) return;
+        result = await writeCodexSetup(options.provider, options.models ?? [], { yes: true });
+      }
+      printResult(result.pending ? { summary: result.summary } : result, options.json, () => renderCodexResult(result));
+      return;
+    }
+    if (command === "claude") {
+      if (options.provider === undefined) throw new Error("usage: setup claude --provider <id> [--json]");
+      const provider = providerById(loadProviders(), options.provider);
+      if (provider.agents.claude === undefined)
+        throw new Error(`provider "${options.provider}" cannot be used with claude`);
+      const content = claudeEnvironment(provider);
+      const reminder = provider.agents.claude.official === true
+        ? undefined
+        : [
+          "这会让 Orca 里手动打开的 claude 也走该厂商；Anthropic 官方订阅请清空这些变量。",
+          ...(provider.id === "qwen" ? ["Qwen 需先替换 workspace 域名。"] : []),
+        ].join("");
+      const result = {
+        provider: provider.id,
+        content,
+        reminder,
+      };
+      printResult(result, options.json, () => `${content}${reminder === undefined ? "" : `\n\n${reminder}`}`);
+      return;
+    }
+    if (command === "pi") {
+      if (options.provider === undefined) throw new Error("usage: setup pi --provider <id> [--json]");
+      const result = await runPiSetup(options.provider);
+      printResult(result, options.json, () => result.message);
+      return;
+    }
+    if (command === "verify") {
+      const result = await verifySetup({ routesFile: options.routes, smoke: options.smoke === true });
+      printResult(result, options.json, () => renderVerify(result));
+      if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    if (command === "routes") {
+      if (options.accounts === undefined)
+        throw new Error("usage: setup routes --accounts <ids> [--model <provider>=<id>] [--write] [--json]");
+      const providers = loadProviders();
+      const modelOverrides = modelOverridesFromArgs(options.models ?? [], providers);
+      const detection = await detectEnvironment({ providers, accounts: options.accounts });
+      const plan = planSetup({
+        accounts: options.accounts,
+        detection,
+        providers,
+        catalog: detection.catalog,
+        modelOverrides,
+      });
+      const text = setupRoutesText(plan);
+      if ((plan.missingModels ?? []).length === 0)
+        for (const stage of ROUTE_STAGES) validateRoute(plan.routes[stage], detection.catalog);
+      const result = { file: routesFilePath(), text, written: false };
+      if (options.write) {
+        const written = await writeRoutesSetup({ ...plan, catalog: detection.catalog });
+        Object.assign(result, written, { written: true });
+      }
+      printResult(result, options.json, () => text);
+      return;
+    }
+    throw new Error("usage: setup <detect|plan|codex|claude|pi|verify|routes> [args]");
+  } catch (error) {
+    if (options.json) {
+      console.log(JSON.stringify({ ok: false, error: error.message }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
+}
+
+function printResult(result, json, render) {
+  if (json) {
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+    return;
+  }
+  console.log(render(result));
+}
+
+function renderDetect(detection) {
+  const lines = [`已安装 Supported agent：${detection.installedAgents.join("、") || "无"}`];
+  for (const backend of detection.backends) lines.push(backend.summary);
+  for (const [agent, models] of Object.entries(detection.models))
+    lines.push(`${agent} 目录模型：${models.join("、") || "无"}`);
+  lines.push(`pi 是否真 Pi：${detection.piReal ? "是" : "否"}`);
+  lines.push(`dsh 是否可用：${detection.dshAvailable ? "是" : "否"}`);
+  return lines.join("\n");
+}
+
+function renderCodexResult(result) {
+  if (result.pending) return "未写入。重新运行并确认后再写。";
+  if (result.alreadyConfigured) return result.next;
+  const target = result.configWritten === false ? result.summary.models : result.summary.config;
+  const lines = [`已写入 ${target}`, ...result.summary.changes.map((change) => `- ${change}`)];
+  if (result.summary.backups?.length) lines.push(`备份：${result.summary.backups.join("、")}`);
+  lines.push(result.next);
+  return lines.join("\n");
+}
+
+const invokedDirectly =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedDirectly) {
+  runSetup(process.argv[2], process.argv.slice(3)).catch((error) => {
+    console.error(`setup: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

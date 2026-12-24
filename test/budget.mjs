@@ -10,6 +10,8 @@ export const SKILL_MARKDOWN_LIMIT = 650;
 
 const CODE_FILES = new Set([
   "skills/flow/flowctl.mjs",
+  "skills/flow/backends.mjs",
+  "skills/flow/setup.mjs",
   "skills/flow/tracker.mjs",
   "skills/flow/tracker-github.mjs",
   "skills/flow/tracker-files.mjs",

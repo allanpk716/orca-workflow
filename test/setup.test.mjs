@@ -35,14 +35,14 @@ const models = {
   codex: {
     agent: "codex",
     models: [
-      { id: "gpt-6", label: "GPT-6", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
+      { id: "gpt-test", label: "GPT Test", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
       { id: "glm-5.3", label: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] },
     ],
   },
   pi: {
     agent: "pi",
     models: [
-      { id: "openai/gpt-6", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
+      { id: "openai/gpt-test", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
       { id: "zai-coding-cn/glm-5.3", efforts: [{ value: "low" }, { value: "high" }] },
       { id: "zai-coding-cn/glm-5.3-flash", efforts: [{ value: "low" }, { value: "high" }] },
     ],
@@ -76,6 +76,38 @@ test("provider recipes load and reject broken or incomplete data", async () => {
   );
   assert.equal(providers.providers.find((provider) => provider.id === "glm").codingRank, 1);
   assert.equal(providers.providers.find((provider) => provider.id === "anthropic").judgmentRank, 1);
+  const minimax = providers.providers.find((provider) => provider.id === "minimax");
+  assert.equal(minimax.keyUrl, "https://platform.minimaxi.com/user-center/basic-information/interface-key");
+  assert.deepEqual(
+    minimax.agents.pi,
+    {
+      provider: "minimax-cn",
+      models: {
+        strong: "minimax-cn/MiniMax-M4",
+        coding: "minimax-cn/MiniMax-M4",
+        cheap: "minimax-cn/MiniMax-M3.1-Flash",
+      },
+      status: "docs-only",
+    },
+  );
+  const deepseek = providers.providers.find((provider) => provider.id === "deepseek");
+  assert.equal(deepseek.agents.pi.status, "verified");
+  assert.deepEqual(
+    deepseek.agents.pi.models,
+    {
+      strong: "deepseek/deepseek-v4-pro",
+      coding: "deepseek/deepseek-v4-pro",
+      cheap: "deepseek/deepseek-flash",
+    },
+  );
+  assert.deepEqual(
+    deepseek.agents.dsh.models,
+    {
+      strong: "deepseek-v4-pro",
+      coding: "deepseek-v4-pro",
+      cheap: "deepseek-v4-flash",
+    },
+  );
   assert.deepEqual(
     Object.fromEntries(providers.providers.map((provider) => [provider.id, provider.modelsDocUrl ?? null])),
     {
@@ -169,6 +201,54 @@ test("plan includes the dsh setup step only when a recommended Route uses dsh", 
   );
 });
 
+test("plan resolves dsh recipe labels to catalog model ids", () => {
+  const pro = '["deepseek-official","deepseek-v4-pro"]';
+  const flash = '["deepseek-official","deepseek-v4-flash"]';
+  const cheapLabelCatalog = normalizeCatalog(
+    { agents: [{ id: "dsh" }] },
+    [{
+      agent: "dsh",
+      models: [
+        {
+          id: pro,
+          label: "deepseek-v4-pro",
+          isDefault: true,
+          efforts: [{ value: "low" }, { value: "high" }],
+        },
+        {
+          id: flash,
+          label: "deepseek-v4-flash",
+          isDefault: false,
+          efforts: [{ value: "low" }, { value: "high" }],
+        },
+      ],
+    }],
+  );
+  const detection = { installedAgents: ["dsh"], piReal: false, dshAvailable: true };
+
+  const plan = planSetup({
+    accounts: ["deepseek"],
+    detection,
+    providers: loadProviders(),
+    catalog: cheapLabelCatalog,
+  });
+  for (const stage of ["design", "review", "diagnose", "implement"]) {
+    assert.deepEqual(plan.routes[stage], { agent: "dsh", model: pro, effort: "high" }, stage);
+  }
+  assert.deepEqual(plan.routes.coordinator, { agent: "dsh", model: flash, effort: "low" });
+
+  const providers = loadProviders();
+  providers.providers.find((provider) => provider.id === "deepseek").agents.dsh.models.strong = "unknown-model";
+  const fallback = planSetup({
+    accounts: ["deepseek"],
+    detection,
+    providers,
+    catalog: dshCatalog,
+  });
+  assert.equal(fallback.routes.review.model, pro);
+  assert.deepEqual(fallback.missingModels, []);
+});
+
 test("plan puts judgment on Claude and implementation on GLM through Pi when possible", () => {
   const plan = planSetup({
     accounts: ["anthropic", "glm"],
@@ -206,8 +286,240 @@ test("plan uses OpenAI catalog defaults for judgment and Pi GLM for implementati
   });
 
   assert.deepEqual(plan.assignment.codex, { provider: "openai" });
-  assert.deepEqual(plan.routes.design, { agent: "codex", model: "gpt-6", effort: "high" });
+  assert.deepEqual(plan.routes.design, { agent: "codex", model: "gpt-test", effort: "high" });
   assert.deepEqual(plan.routes.implement, { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" });
+});
+
+test("plan leaves an OpenAI placeholder when the codex catalog has no OpenAI model", () => {
+  const providers = loadProviders();
+  const glmOnlyCatalog = normalizeCatalog(
+    { agents: [{ id: "codex" }] },
+    [{
+      agent: "codex",
+      models: [{ id: "glm-5.3", label: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] }],
+    }],
+  );
+  const detection = {
+    installedAgents: ["codex"],
+    piReal: false,
+    codexLoggedIn: false,
+    codexConfig: {
+      provider: "custom",
+      baseUrl: "https://open.bigmodel.cn/api/v1",
+      catalogFile: "~/.codex/models.json",
+    },
+  };
+
+  const plan = planSetup({
+    accounts: ["openai"],
+    detection,
+    providers,
+    catalog: glmOnlyCatalog,
+  });
+
+  assert.deepEqual(plan.routes.design, { agent: "codex", model: "<OpenAI 模型 id>", effort: "high" });
+  assert.deepEqual(plan.routes.implement, { agent: "codex", model: "<OpenAI 模型 id>", effort: "high" });
+  assert.deepEqual(plan.missingModels.map((provider) => provider.id), ["openai"]);
+  assert.match(
+    plan.steps.find((step) => step.summary.includes("OpenAI 目录还没有模型"))?.summary ?? "",
+    /先完成 codex login 与 setup codex --provider openai，再重跑 setup routes/,
+  );
+
+  const overridden = planSetup({
+    accounts: ["openai"],
+    detection,
+    providers,
+    catalog: glmOnlyCatalog,
+    modelOverrides: { openai: "gpt-test" },
+  });
+  assert.deepEqual(overridden.routes.design, { agent: "codex", model: "gpt-test", effort: "high" });
+  assert.deepEqual(overridden.missingModels, []);
+  assert.match(
+    overridden.steps.find((step) => step.agent === "routes").command,
+    /--model openai=gpt-test/,
+  );
+});
+
+test("plan review keeps OpenAI selected while its model is pending", () => {
+  const providers = loadProviders();
+  const detection = {
+    installedAgents: ["claude", "codex", "pi"],
+    piReal: true,
+    dshAvailable: false,
+    codexLoggedIn: false,
+    codexConfig: {
+      provider: "custom",
+      baseUrl: "https://open.bigmodel.cn/api/v1",
+      catalogFile: "~/.codex/models.json",
+    },
+  };
+  const noOpenAiCatalog = normalizeCatalog(installed, [
+    {
+      agent: "codex",
+      models: [{ id: "glm-5.3", label: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] }],
+    },
+    models.claude,
+    models.pi,
+  ]);
+
+  const available = planSetup({
+    accounts: ["anthropic", "openai", "glm"],
+    detection,
+    providers,
+    catalog,
+  });
+  assert.deepEqual(available.routes.review, { agent: "codex", model: "gpt-test", effort: "high" });
+
+  const pending = planSetup({
+    accounts: ["anthropic", "openai", "glm"],
+    detection,
+    providers,
+    catalog: noOpenAiCatalog,
+  });
+  assert.deepEqual(pending.routes.review, { agent: "codex", model: "<OpenAI 模型 id>", effort: "high" });
+  assert.deepEqual(pending.missingModels.map((provider) => provider.id), ["openai"]);
+  assert.match(pending.routeReasons.review, /模型待你确认/);
+  assert.match(
+    pending.steps.find((step) => step.summary.includes("OpenAI 目录还没有模型"))?.summary ?? "",
+    /先完成 codex login 与 setup codex --provider openai，再重跑 setup routes/,
+  );
+});
+
+test("plan review prefers a different provider from implementation and design when possible", () => {
+  const detection = {
+    installedAgents: ["claude", "codex", "pi"],
+    piReal: true,
+    dshAvailable: false,
+  };
+  const cases = [
+    {
+      accounts: ["glm", "minimax", "deepseek"],
+      design: { agent: "pi", model: "zai-coding-cn/glm-5.4", effort: "high" },
+      diagnose: { agent: "pi", model: "zai-coding-cn/glm-5.4", effort: "high" },
+      implement: { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" },
+      review: { agent: "pi", model: "deepseek/deepseek-v4-pro", effort: "high" },
+      coordinator: { agent: "pi", model: "zai-coding-cn/glm-5.3-flash", effort: "low" },
+    },
+    {
+      accounts: ["anthropic", "glm"],
+      design: { agent: "claude", model: "opus", effort: "high" },
+      diagnose: { agent: "claude", model: "opus", effort: "high" },
+      implement: { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" },
+      review: { agent: "claude", model: "opus", effort: "high" },
+      coordinator: { agent: "pi", model: "zai-coding-cn/glm-5.3-flash", effort: "low" },
+    },
+    {
+      accounts: ["anthropic", "openai", "glm"],
+      design: { agent: "claude", model: "opus", effort: "high" },
+      diagnose: { agent: "claude", model: "opus", effort: "high" },
+      implement: { agent: "pi", model: "zai-coding-cn/glm-5.3", effort: "high" },
+      review: { agent: "codex", model: "gpt-test", effort: "high" },
+      coordinator: { agent: "pi", model: "zai-coding-cn/glm-5.3-flash", effort: "low" },
+    },
+    {
+      accounts: ["anthropic", "openai"],
+      design: { agent: "claude", model: "opus", effort: "high" },
+      diagnose: { agent: "claude", model: "opus", effort: "high" },
+      implement: { agent: "codex", model: "gpt-test", effort: "high" },
+      review: { agent: "claude", model: "opus", effort: "high" },
+      coordinator: { agent: "codex", model: "gpt-test", effort: "low" },
+    },
+  ];
+  for (const expected of cases) {
+    const plan = planSetup({
+      accounts: expected.accounts,
+      detection,
+      providers: loadProviders(),
+      catalog,
+    });
+    for (const stage of ["design", "diagnose", "implement", "review", "coordinator"]) {
+      assert.deepEqual(plan.routes[stage], expected[stage], `${expected.accounts.join(",")} ${stage}`);
+    }
+    assert.match(plan.routeReasons.review, /和实现用不同厂商，交叉检查/);
+    assert.equal(plan.steps.filter((step) => step.agent === "routes").length, 1);
+  }
+});
+
+test("plan reasons group stages by their actual Route and describe cross-provider review", () => {
+  const plan = planSetup({
+    accounts: ["glm", "minimax", "deepseek"],
+    detection: { installedAgents: ["pi"], piReal: true, dshAvailable: false },
+    providers: loadProviders(),
+    catalog,
+  });
+
+  assert.equal(
+    plan.reasons.judgment,
+    "设计、诊断用 pi / zai-coding-cn/glm-5.4（智谱 GLM）：你账号里判断最强。",
+  );
+  assert.equal(
+    plan.reasons.review,
+    "审查用 pi / deepseek/deepseek-v4-pro（DeepSeek）：你账号里判断次强、和实现用不同厂商，交叉检查。",
+  );
+  assert.equal(
+    plan.reasons.implement,
+    "实现用 pi / zai-coding-cn/glm-5.3（智谱 GLM）：写代码性价比最高。",
+  );
+  assert.equal(plan.routeReasons.review, plan.reasons.review);
+  assert.equal(plan.routeReasons.design, plan.reasons.judgment);
+  assert.equal(plan.routeReasons.diagnose, plan.reasons.judgment);
+  assert.match(plan.routeReasons.design, /^设计、诊断用/);
+  assert.ok(!plan.routeReasons.review.includes("判断最强"));
+});
+
+test("plan treats OpenAI Codex as ChatGPT subscription login rather than an API key", () => {
+  const providers = loadProviders();
+  const pending = planSetup({
+    accounts: ["openai"],
+    detection: {
+      installedAgents: ["codex"],
+      piReal: false,
+      codexLoggedIn: false,
+      codexConfig: { provider: "custom", baseUrl: "https://open.bigmodel.cn/api/v1", catalogFile: "~/.codex/models.json" },
+    },
+    providers,
+    catalog,
+  });
+  const codexSteps = pending.steps.filter((step) => step.agent === "codex");
+  assert.deepEqual(
+    codexSteps.map((step) => [step.actor, step.summary]),
+    [
+      ["human", "运行 codex login，用 ChatGPT 账号登录"],
+      ["flow", "把 codex 切到 OpenAI 订阅并改用内置模型目录"],
+    ],
+  );
+  assert.ok(!pending.steps.some((step) => step.summary.includes("<API_KEY>")));
+
+  const done = planSetup({
+    accounts: ["openai"],
+    detection: {
+      installedAgents: ["codex"],
+      piReal: false,
+      codexLoggedIn: true,
+      codexConfig: { provider: "openai", baseUrl: null, catalogFile: null },
+    },
+    providers,
+    catalog,
+  });
+  assert.equal(done.steps.filter((step) => step.agent === "codex").length, 1);
+  assert.equal(done.steps.find((step) => step.agent === "codex").actor, "done");
+
+  const catalogPending = planSetup({
+    accounts: ["openai"],
+    detection: {
+      installedAgents: ["codex"],
+      piReal: false,
+      codexLoggedIn: true,
+      codexConfig: { provider: "openai", baseUrl: null, catalogFile: "~/.codex/models.json" },
+      codexCatalogModels: ["glm-5.3"],
+    },
+    providers,
+    catalog,
+  });
+  assert.deepEqual(
+    catalogPending.steps.filter((step) => step.agent === "codex").map((step) => [step.actor, step.summary]),
+    [["flow", "把 codex 切到 OpenAI 订阅并改用内置模型目录"]],
+  );
 });
 
 test("plan uses provider-scoped models and asks for missing model ids", () => {
@@ -256,7 +568,7 @@ test("plan uses provider-scoped models and asks for missing model ids", () => {
       {
         agent: "pi",
         models: [
-          { id: "openai/gpt-6", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
+          { id: "openai/gpt-test", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
           { id: "moonshotai-cn/x", efforts: [{ value: "low" }, { value: "high" }] },
         ],
       },
@@ -382,6 +694,73 @@ test("detectEnvironment checks Pi auth only for selected accounts", async () => 
   }
 });
 
+test("detectEnvironment reports whether Codex is logged in with ChatGPT", async () => {
+  const previousCodexHome = process.env.CODEX_HOME;
+  const home = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-codex-login-"));
+  process.env.CODEX_HOME = home;
+  const orca = async (command, args) => {
+    if (command === "agent" && args[0] === "installed") return { agents: [{ id: "codex" }] };
+    if (command === "agent" && args[0] === "models") return models.codex;
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const run = async (file, args) => {
+    if (file === "codex" && args[0] === "login" && args[1] === "status")
+      return { stdout: "Not logged in", stderr: "", code: 1, signal: null, error: null };
+    if (file === "pi" && args[0] === "--version")
+      return { stdout: "", stderr: "not found", code: 127, signal: null, error: new Error("not found") };
+    throw new Error(`unexpected process call: ${file} ${args.join(" ")}`);
+  };
+  try {
+    const loggedOut = await detectEnvironment({ orca, run });
+    assert.equal(loggedOut.codexLoggedIn, false);
+    assert.match(renderDetect(loggedOut), /codex 是否已用 ChatGPT 登录：否/);
+
+    const loggedIn = await detectEnvironment({
+      orca,
+      run: async (file, args) => {
+        if (file === "codex" && args[0] === "login" && args[1] === "status")
+          return { stdout: "Logged in", stderr: "", code: 0, signal: null, error: null };
+        return run(file, args);
+      },
+    });
+    assert.equal(loggedIn.codexLoggedIn, true);
+    assert.match(renderDetect(loggedIn), /codex 是否已用 ChatGPT 登录：是/);
+  } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+  }
+});
+
+test("detectEnvironment checks Pi auth with the MiniMax CN provider id", async () => {
+  const previousCodexHome = process.env.CODEX_HOME;
+  const home = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-detect-minimax-"));
+  process.env.CODEX_HOME = home;
+  const calls = [];
+  const orca = async (command, args) => {
+    if (command === "agent" && args[0] === "installed") return { agents: [{ id: "pi" }] };
+    if (command === "agent" && args[0] === "models") return models.pi;
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const run = async (file, args) => {
+    calls.push([file, ...args]);
+    if (args[0] === "--version") return { stdout: "1.11.0", stderr: "", code: 0, signal: null, error: null };
+    if (args[0] === "auth" && args[1] === "check")
+      return { stdout: "provider minimax-cn is ready", stderr: "", code: 0, signal: null, error: null };
+    throw new Error(`unexpected pi call: ${args.join(" ")}`);
+  };
+  try {
+    const detection = await detectEnvironment({ orca, run, accounts: ["minimax"] });
+    assert.deepEqual(detection.piReadyProviders, { minimax: true });
+    assert.deepEqual(calls, [
+      ["pi", "--version"],
+      ["pi", "auth", "check", "--provider", "minimax-cn"],
+    ]);
+  } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+  }
+});
+
 test("detect and plan read codex models.json before calling the setup complete", async () => {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-codex-plan-"));
   const config = path.join(root, "config.toml");
@@ -460,7 +839,10 @@ test("plan reasons name the selected agent and model", () => {
     providers: loadProviders(),
     catalog,
   });
-  assert.match(selected.reasons.judgment, /设计、审查、诊断用 claude \/ opus（Anthropic）：你账号里判断最强/);
+  assert.match(
+    selected.reasons.judgment,
+    /^设计、审查、诊断用 claude \/ opus（Anthropic）：你账号里判断最强、和实现用不同厂商，交叉检查/,
+  );
   assert.match(selected.reasons.implement, /实现用 pi \/ zai-coding-cn\/glm-5\.3（智谱 GLM）：写代码性价比最高/);
 
   const pending = planSetup({
@@ -469,7 +851,10 @@ test("plan reasons name the selected agent and model", () => {
     providers: loadProviders(),
     catalog,
   });
-  assert.match(pending.reasons.judgment, /codex \/ <Kimi 模型 id>（Kimi）.*（模型待你确认）/);
+  assert.match(
+    Object.values(pending.reasons)[0],
+    /^设计、审查、诊断、实现、协调用 codex \/ <Kimi 模型 id>（Kimi）.*（模型待你确认）/,
+  );
 });
 
 test("codex config merge preserves unrelated lines and an existing token", () => {
@@ -509,9 +894,54 @@ test("codex config merge preserves unrelated lines and an existing token", () =>
   assert.equal((merged.match(/model_provider = "zhipu"/g) ?? []).length, 1);
 
   const openai = mergeCodexConfig(original, { providerId: "openai", name: "OpenAI", baseUrl: "" });
-  assert.doesNotMatch(openai, /^model_provider/m);
-  assert.doesNotMatch(openai, /^model_catalog_json/m);
+  assert.match(openai, /^model_provider = "openai"$/m);
+  assert.match(openai, /^model_catalog_json = "~\/\.codex\/models\.json"$/m);
 });
+
+test("mergeCodexConfig switches OpenAI to the bundled catalog and preserves custom providers", () => {
+  const original = [
+    'model_provider = "custom"',
+    'model_catalog_json = "~/.codex/models.json"',
+    'experimental_reuse_last = true',
+    "",
+    "[model_providers.custom]",
+    'name = "Custom GLM"',
+    'base_url = "https://open.bigmodel.cn/api/v1"',
+    'wire_api = "responses"',
+    'experimental_bearer_token = "sk-existing-secret"',
+    "",
+    "[projects.test]",
+    'cwd = "/tmp/test"',
+  ].join("\n");
+  const merged = mergeCodexConfig(original, {
+    providerId: "openai",
+    name: "OpenAI",
+    baseUrl: "",
+    official: true,
+    commentCatalog: true,
+  });
+
+  assertTomlShape(merged);
+  assert.match(merged, /^model_provider = "openai"$/m);
+  assert.match(merged, /^# flow: disabled for openai — model_catalog_json = "~\/\.codex\/models\.json"$/m);
+  assert.match(merged, /^\[model_providers\.custom\]$/m);
+  assert.match(merged, /^base_url = "https:\/\/open\.bigmodel\.cn\/api\/v1"$/m);
+  assert.match(merged, /^experimental_bearer_token = "sk-existing-secret"$/m);
+  assert.doesNotMatch(merged, /<API_KEY>/);
+  assert.doesNotMatch(merged, /^model_catalog_json =/m);
+});
+
+function assertTomlShape(text) {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      assert.match(line, /^\[[^\]\n]+\]$/);
+      continue;
+    }
+    assert.match(line, /^[A-Za-z0-9_-]+\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^#\n]+)$/);
+  }
+}
 
 test("models.json merges new slugs and preserves existing entries", () => {
   const original = JSON.stringify({ models: [{ slug: "existing", display_name: "Existing" }] });
@@ -606,6 +1036,21 @@ test("detect output marks a fake pi without calling it an installed Supported ag
   );
 });
 
+test("detect notes that Pi auth only proves a key is present", () => {
+  const detection = {
+    installedAgents: ["pi"],
+    backends: [{ id: "backend-pi", status: "ok", summary: "pi：deepseek、zai-coding-cn" }],
+    models: {},
+    piReal: true,
+    dshAvailable: false,
+  };
+
+  assert.match(
+    renderDetect(detection),
+    /pi：deepseek、zai-coding-cn（只代表已填 key；有效性请跑 setup verify --smoke）/,
+  );
+});
+
 test("setup codex confirmation says recipe models supplement existing entries", async () => {
   const home = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-codex-confirm-"));
   const run = spawnSync(process.execPath, [flowctl, "setup", "codex", "--provider", "glm"], {
@@ -620,6 +1065,45 @@ test("setup codex confirmation says recipe models supplement existing entries", 
     /- 配方模型：glm-5\.4, glm-5\.3, glm-5\.3-flash（models\.json 已有的条目全部保留）/,
   );
   assert.doesNotMatch(run.stdout, /^- models：/m);
+});
+
+test("setup codex openai switches a custom provider inside a temporary CODEX_HOME", async () => {
+  const home = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-codex-openai-"));
+  const config = path.join(home, "config.toml");
+  const modelsJson = path.join(home, "models.json");
+  const token = "sk-openai-switch-secret-never-print";
+  await writeFile(config, [
+    'model_provider = "custom"',
+    'model_catalog_json = "~/.codex/models.json"',
+    "",
+    "[model_providers.custom]",
+    'name = "Custom GLM"',
+    'base_url = "https://open.bigmodel.cn/api/v1"',
+    'wire_api = "responses"',
+    `experimental_bearer_token = "${token}"`,
+  ].join("\n"), "utf8");
+  await writeFile(
+    modelsJson,
+    JSON.stringify({ models: ["glm-5.4", "glm-5.3"].map((slug) => ({ slug, display_name: slug })) }, null, 2),
+    "utf8",
+  );
+
+  const run = spawnSync(process.execPath, [
+    flowctl, "setup", "codex", "--provider", "openai", "--yes", "--json",
+  ], { encoding: "utf8", env: { ...process.env, CODEX_HOME: home } });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(!run.stdout.includes(token), "token leaked to stdout");
+  assert.ok(!run.stderr.includes(token), "token leaked to stderr");
+  const text = await readFile(config, "utf8");
+  assertTomlShape(text);
+  assert.match(text, /^model_provider = "openai"$/m);
+  assert.match(text, /^# flow: disabled for openai — model_catalog_json = "~\/\.codex\/models\.json"$/m);
+  assert.match(text, /^\[model_providers\.custom\]$/m);
+  assert.match(text, /^base_url = "https:\/\/open\.bigmodel\.cn\/api\/v1"$/m);
+  assert.match(text, /^experimental_bearer_token = "sk-openai-switch-secret-never-print"$/m);
+  const result = JSON.parse(run.stdout);
+  assert.match(result.next, /codex 将从 custom（https:\/\/open\.bigmodel\.cn\/api\/v1）切到 OpenAI 订阅/);
+  assert.ok(readdirSync(home).some((name) => name.startsWith("config.toml.bak-")));
 });
 
 test("setup codex writes explicit models plus recipe recommendations without printing the token", async () => {
@@ -911,6 +1395,30 @@ test("setup pi handles a fake PATH command without invoking auth", async () => {
   assert.match(run.stdout, /flow 不会覆盖/);
 });
 
+test("setup pi prints the MiniMax CN provider id", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-pi-minimax-"));
+  const bin = path.join(root, "bin");
+  const pi = path.join(bin, "pi");
+  await mkdir(bin, { recursive: true });
+  await writeFile(pi, [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  --version) echo 1.11.0 ;;',
+    '  "auth check --provider minimax-cn") echo "provider minimax-cn is ready" ;;',
+    "  *) exit 2 ;;",
+    "esac",
+  ].join("\n"), "utf8");
+  await chmod(pi, 0o755);
+
+  const run = spawnSync(process.execPath, [flowctl, "setup", "pi", "--provider", "minimax"], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+  });
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /真 Pi 1\.11\.0 已就绪（provider=minimax-cn）/);
+});
+
 test("verify checks routes and catalogs, and smoke uses injected executors only", async () => {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-verify-"));
   const routesFile = path.join(root, "routes");
@@ -960,6 +1468,44 @@ test("verify checks routes and catalogs, and smoke uses injected executors only"
   }
 });
 
+test("verify smoke failure reports the first provider error without leaking tokens", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-smoke-error-"));
+  const routesFile = path.join(root, "routes");
+  const route = "pi / zai-coding-cn/glm-5.3";
+  await writeFile(
+    routesFile,
+    [
+      `coordinator = ${route} / low`,
+      `design = ${route} / high`,
+      `implement = ${route} / high`,
+      `review = ${route} / high`,
+      `diagnose = ${route} / high`,
+      "report_interval = 30m",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const orca = async (command, args) => {
+    if (command === "agent" && args[0] === "installed") return { agents: [{ id: "pi" }] };
+    if (command === "agent" && args[0] === "models") return models.pi;
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const token = "sk-verylongsecrettoken123456789012345";
+  const run = async (file, args) => {
+    if (file === "pi" && args[0] === "--version")
+      return { stdout: "1.11.0", stderr: "", code: 0, signal: null, error: null };
+    if (file === "pi" && args[0] === "-p")
+      return { stdout: "", stderr: `401 invalid api key (${token})`, code: 1, signal: null, error: null };
+    throw new Error(`unexpected process call: ${file} ${args.join(" ")}`);
+  };
+
+  const result = await verifySetup({ routesFile, orca, run, smoke: true });
+  const smoke = result.smoke.find((check) => check.stage === "smoke");
+  assert.equal(smoke.status, "fail");
+  assert.match(smoke.summary, /冒烟失败：401 invalid api key \(\*\*\*\)/);
+  assert.ok(!smoke.summary.includes(token));
+});
+
 test("setup routes refuses to write placeholder models and keeps the old table", async () => {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-routes-placeholder-"));
   const routes = path.join(root, "routes");
@@ -995,6 +1541,49 @@ test("setup routes refuses to write placeholder models and keeps the old table",
   assert.equal(run.status, 1, run.stderr);
   assert.match(run.stderr, /到 https:\/\/platform\.kimi\.ai\/docs\/api\/overview 查 Kimi 的模型 id/);
   assert.match(run.stderr, /setup plan --accounts kimi --model kimi=<id>/);
+  assert.equal(await readFile(routes, "utf8"), oldText);
+});
+
+test("setup routes refuses an OpenAI placeholder until codex uses the OpenAI catalog", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-routes-openai-placeholder-"));
+  const routes = path.join(root, "routes");
+  const bin = path.join(root, "bin");
+  const oldText = "# old\ncoordinator = claude / sonnet / low\n";
+  const codexModels = path.join(root, "codex-models.json");
+  await writeFile(routes, oldText, "utf8");
+  await mkdir(bin, { recursive: true });
+  await writeFile(codexModels, JSON.stringify({
+    agent: "codex",
+    models: [{ id: "glm-5.3", label: "glm-5.3", efforts: [{ value: "low" }, { value: "high" }] }],
+  }), "utf8");
+  await writeFile(path.join(bin, "orca"), [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[{"id":"codex"}]}}\' ;;',
+    '  "agent models --agent codex --json") cat "$FLOW_SETUP_CODEX" ;;',
+    "  *) exit 2 ;;",
+    "esac",
+  ].join("\n"), "utf8");
+  await writeFile(path.join(bin, "pi"), "#!/bin/sh\nexit 1\n", "utf8");
+  await Promise.all([
+    chmod(path.join(bin, "orca"), 0o755),
+    chmod(path.join(bin, "pi"), 0o755),
+  ]);
+
+  const run = spawnSync(process.execPath, [
+    flowctl, "setup", "routes", "--accounts", "openai", "--write",
+  ], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      FLOW_ROUTES_FILE: routes,
+      FLOW_SETUP_CODEX: codexModels,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    },
+  });
+
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /先完成 codex login 与 setup codex --provider openai，再重跑 setup routes/);
   assert.equal(await readFile(routes, "utf8"), oldText);
 });
 

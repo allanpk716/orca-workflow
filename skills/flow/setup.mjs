@@ -14,6 +14,7 @@ import {
   formatRoute,
   normalizeCatalog,
   parseRoutes,
+  resolveRouteModel,
   routeWithSupportedEffort,
   runProcess,
   callOrca,
@@ -92,6 +93,10 @@ function validateAgentRecipe(providerId, agent, recipe) {
     if (typeof recipe.provider !== "string" || recipe.provider === "")
       throw providerError(`provider "${providerId}" pi is missing provider`);
     if (recipe.models !== null) validateModels(providerId, "pi", recipe.models);
+  } else if (agent === "dsh") {
+    if (recipe.models === null || typeof recipe.models !== "object" || Array.isArray(recipe.models))
+      throw providerError(`provider "${providerId}" dsh is missing models`);
+    validateModels(providerId, "dsh", recipe.models);
   }
 }
 
@@ -174,14 +179,29 @@ export function planSetup({
     .sort((left, right) => left.provider.codingRank - right.provider.codingRank)[0];
   if (judgment === undefined || implementation === undefined)
     throw new Error("no provider can be assigned to an installed agent; install claude, codex, or real Pi");
+  const reviewCandidates = assigned.filter((entry) =>
+    entry.provider.id === "openai" ||
+    hasStrongModel(entry, { catalog, detection, modelOverrides: overrides })
+  );
+  const review = reviewProviderFor(
+    reviewCandidates.length > 0 ? reviewCandidates : assigned,
+    judgment,
+    implementation,
+  );
 
   const routes = {};
   const missingModels = new Set();
   for (const stage of ROUTE_STAGES) {
-    const selected = stage === "implement" ? implementation : stage === "coordinator" ? implementation : judgment;
+    const selected =
+      stage === "implement" || stage === "coordinator"
+        ? implementation
+        : stage === "review"
+          ? review
+          : judgment;
     const kind = stage === "coordinator" ? "cheap" : stage === "implement" ? "coding" : "strong";
     routes[stage] = routeFor(selected, kind, { catalog, detection, modelOverrides: overrides, missingModels });
   }
+  const routeReasonResult = routeReasonGroups(assigned, judgment, implementation, review, routes);
 
   return {
     accounts: accountIds,
@@ -190,17 +210,8 @@ export function planSetup({
     routes,
     routeText: Object.fromEntries(ROUTE_STAGES.map((stage) => [stage, formatRoute(routes[stage])])),
     missingModels: [...missingModels].map((id) => providerById(providers, id)),
-    routeReasons: routeReasons(judgment, implementation, routes),
-    reasons: {
-      judgment: stageReason("设计、审查、诊断", judgment, routes.design, "你账号里判断最强"),
-      implement: stageReason("实现", implementation, routes.implement, "写代码性价比最高"),
-      coordinator: stageReason(
-        "协调",
-        implementation,
-        routes.coordinator,
-        "任务轻、频率高，用便宜模型并降低 effort",
-      ),
-    },
+    routeReasons: routeReasonResult.byStage,
+    reasons: routeReasonResult.reasons,
     steps: setupSteps(
       assignment,
       routes,
@@ -214,27 +225,95 @@ export function planSetup({
   };
 }
 
-function routeReasons(judgment, implementation, routes) {
-  return Object.fromEntries(
-    ROUTE_STAGES.map((stage) => {
-      const selected = stage === "implement" || stage === "coordinator" ? implementation : judgment;
-      const actions = {
-        coordinator: "协调",
-        design: "设计",
-        implement: "实现",
-        review: "审查",
-        diagnose: "诊断",
-      };
-      const action = actions[stage];
-      const rationale =
-        stage === "implement"
-          ? "写代码性价比最高"
-          : stage === "coordinator"
-            ? "任务轻、频率高，用便宜模型并降低 effort"
-            : "你账号里判断最强";
-      return [stage, stageReason(action, selected, routes[stage], rationale)];
-    }),
-  );
+function reviewProviderFor(assigned, judgment, implementation) {
+  const ranked = assigned.slice().sort((left, right) => left.provider.judgmentRank - right.provider.judgmentRank);
+  const notImplementation = ranked.filter((entry) => entry.provider.id !== implementation.provider.id);
+  const preferred = notImplementation.filter((entry) => entry.provider.id !== judgment.provider.id);
+  return preferred[0] ?? notImplementation[0] ?? judgment;
+}
+
+function hasStrongModel(entry, context) {
+  const model = modelFor(entry, "strong", { ...context, missingModels: new Set() });
+  return typeof model === "string" && !model.startsWith("<");
+}
+
+const REASON_STAGE_ORDER = ["design", "review", "diagnose", "implement", "coordinator"];
+
+function routeReasonGroups(assigned, judgment, implementation, review, routes) {
+  const groups = [];
+  const groupByStage = {};
+  for (const stage of REASON_STAGE_ORDER) {
+    const selected =
+      stage === "implement" || stage === "coordinator"
+        ? implementation
+        : stage === "review"
+          ? review
+          : judgment;
+    const route = routes[stage];
+    const key = `${route.agent}\0${route.model}\0${selected.provider.id}`;
+    let group = groups.find((candidate) => candidate.key === key);
+    if (group === undefined) {
+      group = { key, stages: [], rationales: [], route, selected };
+      groups.push(group);
+    }
+    group.stages.push(stage);
+    const rationale = stageRationale(stage, assigned, judgment, implementation, review);
+    if (!group.rationales.includes(rationale)) group.rationales.push(rationale);
+    groupByStage[stage] = group;
+  }
+  for (const group of groups) {
+    group.reason = stageReason(
+      stageActions(group.stages),
+      group.selected,
+      group.route,
+      group.rationales.join("；"),
+    );
+  }
+  const judgmentReason = groupByStage.design.reason;
+  const reasons = { judgment: judgmentReason };
+  if (groupByStage.review.reason !== judgmentReason) reasons.review = groupByStage.review.reason;
+  reasons.implement = groupByStage.implement.reason;
+  reasons.coordinator = groupByStage.coordinator.reason;
+  return {
+    reasons,
+    byStage: Object.fromEntries(REASON_STAGE_ORDER.map((stage) => [stage, groupByStage[stage].reason])),
+  };
+}
+
+function stageRationale(stage, assigned, judgment, implementation, review) {
+  if (stage === "implement") return "写代码性价比最高";
+  if (stage === "coordinator") return "任务轻、频率高，用便宜模型并降低 effort";
+  if (stage === "review") return reviewRationale(assigned, judgment, implementation, review);
+  return judgmentRationale(judgment, implementation);
+}
+
+function judgmentRationale(judgment, implementation) {
+  if (judgment.provider.id === implementation.provider.id) return "你账号里判断最强";
+  return "你账号里判断最强、和实现用不同厂商，交叉检查";
+}
+
+function reviewRationale(assigned, judgment, implementation, review) {
+  const ranked = assigned
+    .slice()
+    .sort((left, right) => left.provider.judgmentRank - right.provider.judgmentRank);
+  const rank = ranked.findIndex((entry) => entry.provider.id === review.provider.id) + 1;
+  const strength = rank <= 1 ? "最强" : rank === 2 ? "次强" : `第${rank}强`;
+  const crossCheck =
+    review.provider.id === implementation.provider.id
+      ? "，没有其他厂商可交叉检查"
+      : "、和实现用不同厂商，交叉检查";
+  return `你账号里判断${strength}${crossCheck}`;
+}
+
+function stageActions(stages) {
+  const actions = {
+    coordinator: "协调",
+    design: "设计",
+    implement: "实现",
+    review: "审查",
+    diagnose: "诊断",
+  };
+  return stages.map((stage) => actions[stage]).join("、");
 }
 
 function stageReason(action, selected, route, rationale) {
@@ -278,7 +357,19 @@ function modelFor({ agent, provider }, kind, context) {
     const alias = kind === "strong" ? "opus" : kind === "coding" ? "sonnet" : "haiku";
     return tiers[alias] ?? alias;
   }
-  if (agent === "dsh") return catalogDefaultModel(context.catalog, agent);
+  if (agent === "dsh") {
+    const recipeModel = provider.agents.dsh?.models?.[kind] ?? null;
+    const requested =
+      recipeModel ??
+      context.modelOverrides[provider.id] ??
+      catalogDefaultModel(context.catalog, agent) ??
+      missingModel(provider, context.missingModels);
+    try {
+      return resolveRouteModel({ agent, model: requested }, context.catalog);
+    } catch {
+      return catalogDefaultModel(context.catalog, agent) ?? missingModel(provider, context.missingModels);
+    }
+  }
   if (agent === "pi") {
     const recipeModel = provider.agents.pi.models?.[kind] ?? null;
     if (recipeModel !== null) return recipeModel;
@@ -289,6 +380,8 @@ function modelFor({ agent, provider }, kind, context) {
     const recipeModel = provider.agents.codex.models?.[kind] ?? null;
     if (recipeModel !== null) return recipeModel;
     if (context.modelOverrides[provider.id] !== undefined) return context.modelOverrides[provider.id];
+    if (provider.id === "openai")
+      return openAiCatalogDefaultModel(context.catalog, agent) ?? missingModel(provider, context.missingModels);
     if (codexCatalogBelongsToProvider(provider, context.detection))
       return catalogDefaultModel(context.catalog, agent) ?? missingModel(provider, context.missingModels);
     return missingModel(provider, context.missingModels);
@@ -334,6 +427,12 @@ function catalogDefaultModel(catalog, agent) {
   return catalog.agents.find((entry) => entry.id === agent)?.models.find((model) => model.isDefault)?.id;
 }
 
+function openAiCatalogDefaultModel(catalog, agent) {
+  const models = catalog.agents.find((entry) => entry.id === agent)?.models ?? [];
+  const openAiModels = models.filter((model) => /^(?:gpt-|codex-auto-review$)/.test(String(model.id)));
+  return (openAiModels.find((model) => model.isDefault) ?? openAiModels[0])?.id ?? null;
+}
+
 function setupSteps(assignment, routes, unassigned, accounts, detection, providers, modelOverrides, missingModels) {
   const steps = [];
   if (assignment.codex !== null) {
@@ -342,7 +441,37 @@ function setupSteps(assignment, routes, unassigned, accounts, detection, provide
     const modelPending =
       missingModels?.some((missing) => missing.id === id) === true && modelOverrides[id] === undefined;
     const status = codexSetupStatus(provider, detection, modelOverrides[id] === undefined ? [] : [modelOverrides[id]]);
-    if (status.configured) {
+    if (provider.id === "openai") {
+      if (status.configured) {
+        steps.push({
+          actor: "done",
+          agent: "codex",
+          provider: id,
+          summary: `已配置：codex 已接 OpenAI 订阅（provider=openai），无需操作`,
+        });
+      } else {
+        if (detection.codexLoggedIn !== true) {
+          steps.push({
+            actor: "human",
+            agent: "codex",
+            provider: id,
+            summary: "运行 codex login，用 ChatGPT 账号登录",
+            command: "codex login",
+          });
+        }
+        if (detection.codexConfig?.provider !== "openai" || !status.catalogConfigured) {
+          steps.push({
+            actor: "flow",
+            agent: "codex",
+            provider: id,
+            summary: status.catalogConfigured
+              ? "把 codex 切到 OpenAI 订阅（model_provider=openai）"
+              : "把 codex 切到 OpenAI 订阅并改用内置模型目录",
+            command: codexSetupCommand(id, modelOverrides[id]),
+          });
+        }
+      }
+    } else if (status.configured) {
       steps.push({
         actor: "done",
         agent: "codex",
@@ -433,13 +562,15 @@ function setupSteps(assignment, routes, unassigned, accounts, detection, provide
       summary: modelPrompt(provider, accounts),
     });
   }
-  steps.push({
-    actor: "flow",
-    agent: "routes",
-    provider: null,
-    summary: "生成并写入推荐 Route table（写入前会校验）",
-    command: routesSetupCommand(accounts, modelOverrides),
-  });
+  if (!steps.some((step) => step.agent === "routes")) {
+    steps.push({
+      actor: "flow",
+      agent: "routes",
+      provider: null,
+      summary: "生成并写入推荐 Route table（写入前会校验）",
+      command: routesSetupCommand(accounts, modelOverrides),
+    });
+  }
   return steps;
 }
 
@@ -460,11 +591,17 @@ function routesSetupCommand(accounts, modelOverrides) {
 function codexSetupStatus(provider, detection, explicitModels = []) {
   const config = detection?.codexConfig ?? {};
   if (provider.id === "openai") {
+    const connected = detection?.codexLoggedIn === true;
+    const providerConfigured = config.provider === null || config.provider === "openai";
+    const catalogConfigured =
+      config.catalogFile === null ||
+      config.catalogFile === undefined ||
+      hasOpenAiModelSlugs(detection?.codexCatalogModels);
     return {
-      connected: config.provider === null || config.provider === "openai",
-      catalogConfigured: true,
+      connected,
+      catalogConfigured,
       missingModels: [],
-      configured: config.provider === null || config.provider === "openai",
+      configured: connected && providerConfigured && catalogConfigured,
     };
   }
   const connected = config.provider !== null && config.provider !== undefined &&
@@ -492,6 +629,8 @@ function claudeConfigured(provider, detection) {
 }
 
 function modelPrompt(provider, accounts) {
+  if (provider.id === "openai")
+    return "OpenAI 目录还没有模型：先完成 codex login 与 setup codex --provider openai，再重跑 setup routes";
   const url = provider.modelsDocUrl ?? provider.keyUrl;
   const accountsText = accounts.join(",");
   return `到 ${url} 查 ${provider.name} 的模型 id，然后重新运行：` +
@@ -548,6 +687,14 @@ export async function detectEnvironment({
           .catch(() => ""),
       )
     : [];
+  const codexLogin = installedAgents.includes("codex")
+    ? await run("codex", ["login", "status"], { timeoutMs: 10_000 })
+    : null;
+  const codexLoggedIn =
+    codexLogin !== null &&
+    codexLogin.error === null &&
+    codexLogin.code === 0 &&
+    !/not logged in/i.test(`${codexLogin.stdout} ${codexLogin.stderr}`);
   const piRun = await run("pi", ["--version"], { timeoutMs: 10_000 });
   const piVersion = piRun.error ? null : `${piRun.stdout} ${piRun.stderr}`.trim();
   const piReal = piVersion !== null && PURE_VERSION_RE.test(piVersion) && !piVersion.includes("Claude Code");
@@ -594,6 +741,7 @@ export async function detectEnvironment({
     catalog,
     codexConfig: parsedCodexConfig,
     codexCatalogModels,
+    codexLoggedIn,
   };
 }
 
@@ -631,13 +779,25 @@ function expandHomePath(value) {
   return value;
 }
 
-export function mergeCodexConfig(text, { providerId, name, baseUrl }) {
+export function mergeCodexConfig(
+  text,
+  { providerId, name, baseUrl, official = providerId === "openai", commentCatalog = false },
+) {
   const lines = String(text ?? "").split("\n");
-  const isOfficial = providerId === "openai";
+  const isOfficial = official === true || providerId === "openai";
+  const catalogLine = lines.find((line) => isKey(line, "model_catalog_json")) ?? null;
   const reusedProviderId = findCodexProviderByBaseUrl(lines, baseUrl);
   const targetProviderId = reusedProviderId ?? providerId;
   let output = removeTopLevelKeys(lines, ["model_provider", "model_catalog_json"]);
-  if (!isOfficial) {
+  if (isOfficial) {
+    const firstTable = output.findIndex((line) => /^\s*\[/.test(line));
+    const insertAt = firstTable === -1 ? output.length : firstTable;
+    const replacements = [`model_provider = ${tomlString("openai")}`];
+    if (commentCatalog === true && catalogLine !== null)
+      replacements.push(`# flow: disabled for openai — ${catalogLine.trim()}`);
+    else if (catalogLine !== null) replacements.push(catalogLine.trim());
+    output.splice(insertAt, 0, ...replacements);
+  } else {
     const firstTable = output.findIndex((line) => /^\s*\[/.test(line));
     const insertAt = firstTable === -1 ? output.length : firstTable;
     const replacements = [
@@ -954,13 +1114,36 @@ async function smokeChecks(usedAgents, routes, catalog, run) {
 
 function smokeCheck(route, result, fix) {
   const ok = result.error === null && result.code === 0;
+  const reason = ok ? "" : smokeFailureDetail(result);
   return {
     stage: "smoke",
     route,
     status: ok ? "ok" : "fail",
-    summary: ok ? `${route.agent}/${route.model} 冒烟通过` : `${route.agent}/${route.model} 冒烟失败`,
+    summary: ok ? `${route.agent}/${route.model} 冒烟通过` : `${route.agent}/${route.model} 冒烟失败：${reason}`,
     fix: ok ? undefined : fix,
   };
+}
+
+function smokeFailureDetail(result) {
+  const text = [
+    String(result?.stderr ?? ""),
+    String(result?.stdout ?? ""),
+    result?.error?.message ?? "",
+  ].filter(Boolean).join("\n");
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const errorLine = lines.find((line) =>
+    /\b40[123]\b|error|invalid api key|incorrect api key|insufficient[_ ](?:balance|quota)|余额不足|欠费/i.test(line)
+  ) ?? lines[0] ?? (result?.code === null || result?.code === undefined ? "未知错误" : `exit ${result.code}`);
+  return truncate(redactLongTokens(errorLine), 160);
+}
+
+function redactLongTokens(text) {
+  return String(text ?? "").replace(/[A-Za-z0-9_-]{24,}/g, "***");
+}
+
+function truncate(text, limit) {
+  const value = String(text ?? "");
+  return [...value].length <= limit ? value : `${[...value].slice(0, limit).join("")}…`;
 }
 
 async function writeCodexSetup(providerId, modelArgs, { yes = false } = {}) {
@@ -975,50 +1158,84 @@ async function writeCodexSetup(providerId, modelArgs, { yes = false } = {}) {
   const reusedProviderId = official ? null : findCodexProviderByBaseUrl(lines, recipe.baseUrl);
   const targetProviderId = reusedProviderId ?? recipe.providerId;
   const parsedConfig = parseCodexConfig(configText);
+  if (official) {
+    const catalogText =
+      parsedConfig.catalogFile === null || parsedConfig.catalogFile === undefined
+        ? ""
+        : await fs.readFile(codexCatalogPath(parsedConfig.catalogFile), "utf8").catch(() => "");
+    const hasOpenAiModels = hasOpenAiCatalogModels(catalogText);
+    const commentCatalog = parsedConfig.catalogFile !== null && !hasOpenAiModels;
+    const alreadyConfigured =
+      parsedConfig.provider === "openai" && (parsedConfig.catalogFile === null || hasOpenAiModels);
+    if (alreadyConfigured) {
+      return {
+        summary: {
+          provider: provider.id,
+          config: configPath,
+          models: codexModelsPath(),
+          modelSlugs: [],
+          changes: [],
+          backups: [],
+        },
+        pending: false,
+        alreadyConfigured: true,
+        next: "codex 已接 OpenAI 订阅（provider=openai），无需修改",
+      };
+    }
+    const mergedConfig = mergeCodexConfig(configText, {
+      providerId: "openai",
+      name: provider.name,
+      baseUrl: "",
+      official: true,
+      commentCatalog,
+    });
+    const changes = ["把 model_provider 切到 openai"];
+    if (commentCatalog) changes.push("注释 model_catalog_json，改用内置 OpenAI 模型目录");
+    changes.push("保留原有 [model_providers.*] 配置");
+    const summary = {
+      provider: provider.id,
+      config: configPath,
+      models: codexModelsPath(),
+      modelSlugs: [],
+      changes,
+    };
+    if (!yes) return { summary, pending: true };
+    const backups = [];
+    await backupIfExists(configPath, backupTimestamp(), backups);
+    await fs.mkdir(path.dirname(configPath), { recursive: true });
+    await fs.writeFile(configPath, mergedConfig.endsWith("\n") ? mergedConfig : `${mergedConfig}\n`, "utf8");
+    await fs.chmod(configPath, 0o600);
+    const oldProvider = parsedConfig.provider ?? "默认";
+    const oldEndpoint = parsedConfig.baseUrl ?? "内置 OpenAI";
+    return {
+      summary: { ...summary, backups },
+      pending: false,
+      configWritten: true,
+      next: `codex 将从 ${oldProvider}（${oldEndpoint}）切到 OpenAI 订阅；原 provider 配置保留，可改回。`,
+    };
+  }
   const configComplete =
-    !official &&
     reusedProviderId !== null &&
     parsedConfig.provider === targetProviderId &&
     parsedConfig.catalogFile !== null &&
     parsedConfig.catalogFile !== "" &&
     sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl);
-  const officialConfigured =
-    official &&
-    (parsedConfig.provider === null || parsedConfig.provider === "openai") &&
-    parsedConfig.catalogFile === null &&
-    sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl);
   const modelsPath = configComplete ? codexCatalogPath(parsedConfig.catalogFile) : codexModelsPath();
-  const existingModelsText = official ? "" : await fs.readFile(modelsPath, "utf8").catch(() => "");
-  if (officialConfigured) {
-    const message = `codex 已接 OpenAI（provider=openai），无需修改`;
-    return {
-      summary: {
-        provider: provider.id,
-        config: configPath,
-        models: modelsPath,
-        modelSlugs: [],
-        changes: [],
-        backups: [],
-      },
-      pending: false,
-      alreadyConfigured: true,
-      next: message,
-    };
-  }
-  const existingSlugs = official ? [] : modelCatalogSlugs(existingModelsText);
-  const explicitModels = official ? [] : parseCodexModelArgs(modelArgs ?? [], provider.id);
+  const existingModelsText = await fs.readFile(modelsPath, "utf8").catch(() => "");
+  const existingSlugs = modelCatalogSlugs(existingModelsText);
+  const explicitModels = parseCodexModelArgs(modelArgs ?? [], provider.id);
   let models = codexTargetModels(provider, explicitModels, existingSlugs);
-  if (!official && models.length === 0) {
+  if (models.length === 0) {
     if (!sameBaseUrl(parsedConfig.baseUrl, recipe.baseUrl)) throw new Error(codexModelPrompt(provider));
     const catalog = await fetchRoutesCatalog(callOrca, { strict: true, requiredAgents: ["codex"] });
     const model = catalogDefaultModel(catalog, "codex");
     if (model === undefined) throw new Error(codexModelPrompt(provider));
     models = [model];
   }
-  const modelsComplete = official || hasAllModelSlugs(existingModelsText, models);
-  const missingModels = official ? [] : models.filter((slug) => !existingSlugs.includes(slug));
+  const modelsComplete = hasAllModelSlugs(existingModelsText, models);
+  const missingModels = models.filter((slug) => !existingSlugs.includes(slug));
 
-  if (!official && configComplete && modelsComplete) {
+  if (configComplete && modelsComplete) {
     const message = `codex 已接 ${provider.name}（provider=${targetProviderId}），无需修改`;
     return {
       summary: {
@@ -1041,21 +1258,19 @@ async function writeCodexSetup(providerId, modelArgs, { yes = false } = {}) {
     baseUrl: recipe.baseUrl,
   });
   const modelEntries = models.map((slug) => ({ slug, display_name: slug }));
-  const modelsText = official || modelsComplete ? null : mergeModelsCatalog(existingModelsText, modelEntries);
+  const modelsText = modelsComplete ? null : mergeModelsCatalog(existingModelsText, modelEntries);
   const summary = {
     provider: provider.id,
     config: configPath,
     models: modelsPath,
     modelSlugs: models,
-    changes: official
-      ? ["删除顶层 model_provider", "删除顶层 model_catalog_json"]
-      : [
-        ...(configComplete ? [] : ["合并顶层 model_provider 和 model_catalog_json"]),
-        ...(configComplete || reusedProviderId !== null ? [] : [`新增 [model_providers.${recipe.providerId}]`]),
-        ...(modelsText === null
-          ? []
-          : [configComplete ? `补充模型：${missingModels.join("、")}` : "按 slug 合并 models.json"]),
-      ],
+    changes: [
+      ...(configComplete ? [] : ["合并顶层 model_provider 和 model_catalog_json"]),
+      ...(configComplete || reusedProviderId !== null ? [] : [`新增 [model_providers.${recipe.providerId}]`]),
+      ...(modelsText === null
+        ? []
+        : [configComplete ? `补充模型：${missingModels.join("、")}` : "按 slug 合并 models.json"]),
+    ],
   };
   if (!yes) return { summary, pending: true };
   const timestamp = backupTimestamp();
@@ -1073,11 +1288,9 @@ async function writeCodexSetup(providerId, modelArgs, { yes = false } = {}) {
     summary: { ...summary, backups },
     pending: false,
     configWritten: mergedConfig !== null,
-    next: official
-      ? "运行 codex login 登录官方 ChatGPT 账号；不要设置 model_catalog_json。"
-      : configComplete
-        ? "已补充 models.json；config.toml 未修改。"
-        : `打开 ${configPath}，把 <API_KEY> 换成你的 key（从 ${provider.keyUrl} 获取），然后运行 setup verify。绝不把 key 发给 agent。`,
+    next: configComplete
+      ? "已补充 models.json；config.toml 未修改。"
+      : `打开 ${configPath}，把 <API_KEY> 换成你的 key（从 ${provider.keyUrl} 获取），然后运行 setup verify。绝不把 key 发给 agent。`,
   };
 }
 
@@ -1122,6 +1335,14 @@ function modelCatalogSlugs(text) {
   }
   if (!Array.isArray(data?.models)) return [];
   return data.models.map((model) => model?.slug).filter((slug) => slug !== undefined);
+}
+
+function hasOpenAiCatalogModels(text) {
+  return modelCatalogSlugs(text).some((slug) => /^(?:gpt-|codex-auto-review$)/.test(String(slug)));
+}
+
+function hasOpenAiModelSlugs(slugs) {
+  return (slugs ?? []).some((slug) => /^(?:gpt-|codex-auto-review$)/.test(String(slug)));
 }
 
 function codexModelPrompt(provider) {
@@ -1232,7 +1453,11 @@ function renderPlan(plan) {
   for (const id of plan.unassigned) lines.push(`- 未分配 → ${id}`);
   lines.push("", "推荐 Route：");
   for (const stage of ROUTE_STAGES) lines.push(`${stage} = ${plan.routeText[stage]} — ${plan.routeReasons[stage]}`);
-  lines.push("", "理由：", `- ${plan.reasons.judgment}`, `- ${plan.reasons.implement}`, `- ${plan.reasons.coordinator}`);
+  lines.push(
+    "",
+    "理由：",
+    ...[...new Set(Object.values(plan.reasons))].map((reason) => `- ${reason}`),
+  );
   lines.push("", "步骤：");
   for (const step of plan.steps) {
     const actor = step.actor === "flow" ? "flow 自动做" : step.actor === "done" ? "无需操作" : "需要你做";
@@ -1437,7 +1662,15 @@ export function renderDetect(detection) {
     agent === "pi" && detection.piReal === false ? "pi（不是真 Pi）" : agent
   );
   const lines = [`已安装 Supported agent：${installedAgents.join("、") || "无"}`];
-  for (const backend of detection.backends) lines.push(backend.summary);
+  for (const backend of detection.backends) {
+    const summary =
+      backend.id === "backend-pi" && detection.piReal === true
+        ? `${backend.summary}（只代表已填 key；有效性请跑 setup verify --smoke）`
+        : backend.summary;
+    lines.push(summary);
+  }
+  if (detection.codexLoggedIn !== undefined)
+    lines.push(`codex 是否已用 ChatGPT 登录：${detection.codexLoggedIn ? "是" : "否"}`);
   for (const [agent, models] of Object.entries(detection.models))
     lines.push(`${agent} 目录模型：${models.join("、") || "无"}`);
   lines.push(`pi 是否真 Pi：${detection.piReal ? "是" : "否"}`);

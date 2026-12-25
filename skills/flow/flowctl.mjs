@@ -387,6 +387,7 @@ const failureOptions = (id, label) => [
 ];
 export const FAILURE_OPTIONS_STAGE = failureOptions("stop", "停止 Flow");
 export const STALL_MS = 15 * 60_000;
+export const FATAL_QUIET_MS = 60_000;
 export const QUOTA_RE = /quota|usage limit|rate limit|insufficient (?:balance|credit)|余额不足|额度/i;
 const FIX_STAGES = new Set(["diagnose", "implement", "review", "pr"]);
 const FEATURE_STAGES = new Set(["design", "implement", "review", "pr"]);
@@ -572,10 +573,47 @@ export function withWorkerState(tasks, workerList, terminalList) {
 }
 
 function stalledReason(task, now) {
+  const fatalReason = fatalProviderReason(task, now);
+  if (fatalReason !== null) return fatalReason;
   if (task?.liveness === "exited") return "Worker 进程已退出但任务仍是 active";
   if (typeof task?.lastOutputAt === "number" && typeof now === "number" && now - task.lastOutputAt >= STALL_MS)
     return `Worker 已 ${Math.floor((now - task.lastOutputAt) / 60_000)} 分钟无输出`;
   return null;
+}
+
+function fatalProviderReason(task, now) {
+  if (typeof task?.lastOutputAt !== "number" || typeof now !== "number") return null;
+  if (now - task.lastOutputAt < FATAL_QUIET_MS) return null;
+  const lines = String(task?.screen ?? "")
+    .split(/\r?\n/)
+    .map((line) => stripAnsi(line).trim())
+    .filter(Boolean)
+    .slice(-8);
+  for (const line of lines) {
+    const authCode = /\b(40[13])\b/i.exec(line);
+    if (authCode !== null) {
+      const phrase = ["invalid api key", "invalid_api_key", "incorrect api key", "authentication_error"]
+        .find((candidate) => line.toLowerCase().includes(candidate));
+      if (phrase !== undefined) {
+        return `Worker 遇到厂商认证错误（${authCode[1]} ${normalizeProviderErrorPhrase(phrase)}），请检查该 Route 的 key`;
+      }
+    }
+    const balancePhrase = ["insufficient balance", "insufficient_balance", "insufficient_quota", "余额不足"]
+      .find((candidate) => line.toLowerCase().includes(candidate));
+    if (balancePhrase !== undefined) {
+      const detail = balancePhrase;
+      return `Worker 遇到厂商余额错误（${detail}），请检查该 Route 的账户余额`;
+    }
+  }
+  return null;
+}
+
+function stripAnsi(text) {
+  return String(text ?? "").replace(/\u001B\[[0-9;?]*[A-Za-z]/g, "");
+}
+
+function normalizeProviderErrorPhrase(phrase) {
+  return phrase.replaceAll("_", " ");
 }
 
 export function skipCascade(tickets, ticket) {
@@ -1323,14 +1361,25 @@ function failureGateOptions(tickets, ticket) {
   );
 }
 
-function failureGate(snapshot, unit, last, reason, quota) {
+function failureGate(snapshot, unit, last, reason, quota, fatal = false) {
   const ticket = unit.dispatch.ticket, pending = snapshot.pendingGate;
-  const advice = quota ? "等一会儿再重试" : /^flow 分支上最近的提交：$/m.test(reason) ? "再试一次，先看证据" : "再试一次";
+  const advice = fatal
+    ? `修好 key 后用 /flow resume ${snapshot.flow.id} 继续`
+    : quota
+      ? "等一会儿再重试"
+      : /^flow 分支上最近的提交：$/m.test(reason) ? "再试一次，先看证据" : "再试一次";
+  const question = fatal
+    ? `${unit.label} 第 ${last.attempt} 次失败（厂商错误，需人工处理）\n` +
+      `Stage：${unit.dispatch.stage}\n` +
+      `Route：${formatRoute(snapshot.routes.routes[unit.routeKey])}\n` +
+      `原因：${reason}\n` +
+      `系统建议：${advice}`
+    : `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}\n系统建议：${advice}`;
   return {
     type: pending ? "await_gate" : "open_gate",
     ...(pending ? { gateId: pending.id } : {}),
     kind: "failure",
-    question: `${unit.label} 第 ${last.attempt} 次失败${quota ? "（额度用尽，未自动重试）" : ""}：${reason}\n系统建议：${advice}`,
+    question,
     options: failureGateOptions(snapshot.tickets, ticket),
     routeKey: unit.routeKey,
     ...(ticket !== undefined ? { ticket } : {}),
@@ -1368,8 +1417,10 @@ function settleUnit(snapshot, tasks, unit) {
   const success = last.status === "done" ? (unit.done?.(snapshot) ?? null) : null;
   if (success) return success;
   const reason = last.status === "failed" ? (last.result ?? `${unit.label} Worker 任务失败`) : unit.failure;
+  const fatal = /^fatal-provider：/i.test(reason);
   const quota = QUOTA_RE.test(reason);
   const retryAttempt = Number(last.attempt) + 1;
+  if (fatal) return failureGate(snapshot, unit, last, reason, false, true);
   if (!quota && Number(last.attempt) < 2) return unitDispatch(snapshot, unit, retryAttempt, reason);
   if (hasRetryIntent(snapshot, unit, retryAttempt)) return unitDispatch(snapshot, unit, retryAttempt, reason);
   return failureGate(snapshot, unit, last, reason, quota);
@@ -4561,7 +4612,9 @@ async function execStopWorker(flowId, action) {
     worktree === null ? null : callOrca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
   const state = withWorkerState([{ id: String(action.taskId), status: "active" }], workers, terminals)[0];
-  const reason = stalledReason(state, Date.now());
+  const now = Date.now();
+  const fatal = fatalProviderReason(state, now) !== null;
+  const reason = stalledReason(state, now);
   if (reason === null) return { say: "Worker 又有输出了，继续等待" };
   const dispatchId = action.dispatchId ?? state.dispatchId;
   if (!dispatchId) throw new Error(`task ${action.taskId} has no dispatchId`);
@@ -4571,6 +4624,7 @@ async function execStopWorker(flowId, action) {
     .split(/\r?\n/)
     .slice(-5)
     .join("\n");
+  const safeScreen = redactLongTokens(screen);
   await callOrca("orchestration", [
     "task-update",
     "--id",
@@ -4578,10 +4632,14 @@ async function execStopWorker(flowId, action) {
     "--status",
     "failed",
     "--result",
-    `stalled：${reason}；屏幕末尾：${screen}`,
+    `${fatal ? "fatal-provider" : "stalled"}：${reason}；屏幕末尾：${safeScreen}`,
     "--json",
   ]);
-  return { say: `任务 ${action.taskId} 判定 stalled（${reason}），已停止，按失败处理` };
+  return { say: `任务 ${action.taskId} 判定 ${fatal ? "fatal-provider" : "stalled"}（${reason}），已停止，按失败处理` };
+}
+
+function redactLongTokens(text) {
+  return String(text ?? "").replace(/[A-Za-z0-9_-]{24,}/g, "***");
 }
 
 function pickId(result, kind) {

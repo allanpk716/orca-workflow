@@ -108,7 +108,7 @@
     {
       "id": "minimax",
       "name": "MiniMax",
-      "keyUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
+      "keyUrl": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
       "modelsDocUrl": "https://platform.minimax.io/docs/guides/text-generation",
       "judgmentRank": 7,
       "codingRank": 5,
@@ -125,7 +125,15 @@
           "models": { "strong": null, "coding": null, "cheap": null },
           "status": "docs-only"
         },
-        "pi": { "provider": "minimax", "models": null, "status": "docs-only" }
+        "pi": {
+          "provider": "minimax-cn",
+          "models": {
+            "strong": "minimax-cn/MiniMax-M4",
+            "coding": "minimax-cn/MiniMax-M4",
+            "cheap": "minimax-cn/MiniMax-M3.1-Flash"
+          },
+          "status": "docs-only"
+        }
       }
     },
     {
@@ -180,8 +188,23 @@
           },
           "status": "docs-only"
         },
-        "pi": { "provider": "deepseek", "models": null, "status": "docs-only" },
-        "dsh": { "status": "docs-only" }
+        "pi": {
+          "provider": "deepseek",
+          "models": {
+            "strong": "deepseek/deepseek-v4-pro",
+            "coding": "deepseek/deepseek-v4-pro",
+            "cheap": "deepseek/deepseek-flash"
+          },
+          "status": "verified"
+        },
+        "dsh": {
+          "models": {
+            "strong": "deepseek-v4-pro",
+            "coding": "deepseek-v4-pro",
+            "cheap": "deepseek-v4-flash"
+          },
+          "status": "docs-only"
+        }
       }
     },
     {

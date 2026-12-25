@@ -5,12 +5,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const humanStepFields = ["Agent tells the human:", "Human does:", "Confirm with:"];
+const manualInstallPath = "docs/setup/manual-install.md";
+const humanStepFields = ["Agent 告诉用户：", "用户做：", "确认："];
 
-function installSection(readme) {
-  const section = readme.match(/## Install\n\n([\s\S]*?)\n### Uninstall/)?.[1];
-  assert.ok(section, "README must have an Install section before Uninstall");
-  return section;
+function installSection(manual) {
+  assert.ok(manual.includes("## 逐项安装清单"), "manual install must have a checklist section");
+  return manual;
 }
 
 function checklist(section) {
@@ -39,6 +39,10 @@ function stepNumber(section, stepTitle) {
 
 async function readFile(relativePath) {
   return fsp.readFile(path.join(repoRoot, relativePath), "utf8");
+}
+
+async function readManual() {
+  return readFile(manualInstallPath);
 }
 
 async function readFileTrackerSection() {
@@ -94,108 +98,107 @@ test("README documents the user commands that refuse an unsafe Tracker switch", 
   );
 });
 
-test("README marks gh as a GitHub-mode prerequisite only", async () => {
-  const readme = await readFile("README.md");
-  const ghStep = readme
+test("manual install marks gh as a GitHub-mode prerequisite only", async () => {
+  const manual = await readManual();
+  const ghStep = manual
     .split("\n")
-    .find((line) => line === "### Step 8. [人工] Authenticate GitHub CLI with the device code");
+    .find((line) => line === "### Step 8. [人工] 用设备码登录 GitHub CLI");
 
-  assert.ok(ghStep, "README must document the GitHub CLI authentication step");
-  assert.match(readme, /repository uses the GitHub Tracker/);
-  assert.match(readme, /In File mode, skip this step/);
-  assert.match(readme, /In File mode, skip this step/);
+  assert.ok(ghStep, "manual install must document the GitHub CLI authentication step");
+  assert.match(manual, /使用 GitHub Tracker 时才需要 GitHub 登录/);
+  assert.match(manual, /File mode 跳过本步/);
+  assert.match(manual, /File mode 跳过本步/);
 });
 
-test("README install checklist pins the UPSTREAM sha", async () => {
+test("manual install checklist pins the UPSTREAM sha", async () => {
   const upstream = await readFile("UPSTREAM");
   const expectedSha = upstream.match(/^gitCommitSha=(.+)$/m)?.[1];
   assert.ok(expectedSha, "UPSTREAM must pin a mattpocock-skills gitCommitSha");
 
-  const section = installSection(await readFile("README.md"));
+  const section = installSection(await readManual());
   const checkoutSha = section.match(/git -C ~\/\.agents\/mattpocock-skills checkout ([0-9a-f]{40})/)?.[1];
 
   assert.equal(checkoutSha, expectedSha);
 });
 
-test("README requires Node 22, recommends nvm in WSL, and rejects apt Node 18", async () => {
-  const readme = await readFile("README.md");
-  const section = installSection(readme);
+test("manual install requires Node 22, recommends nvm in WSL, and rejects apt Node 18", async () => {
+  const section = installSection(await readManual());
   const nodeRows = section
     .split("\n")
-    .filter((line) => line.startsWith("### Step 4. [agent] Install Node 22"));
+    .filter((line) => line.startsWith("### Step 4. [agent] 安装 Node 22"));
 
   assert.equal(nodeRows.length, 1);
-  assert.match(nodeRows[0], /Install Node 22 \(macOS and WSL\)/);
-  assert.match(section, /Do not use Ubuntu's\s+apt `nodejs`/);
+  assert.match(nodeRows[0], /安装 Node 22（macOS 和 WSL）/);
+  assert.match(section, /不要使用 Ubuntu apt 的 `nodejs`/);
   assert.match(section, /nvm\/v0\.40\.3\/install\.sh \| bash/);
-  assert.match(stepBlock(section, "[agent] Install Node 22 (macOS and WSL)"), /Use nvm on macOS and WSL/);
+  assert.match(stepBlock(section, "[agent] 安装 Node 22（macOS 和 WSL）"), /macOS 和 WSL 都使用 nvm/);
   assert.doesNotMatch(section, /official Node\.js installer/);
   assert.ok(section.includes("node --version"));
   assert.ok(section.includes("must print v22 or later"));
 });
 
-test("README has a Bootstrap order section with the human-first handoff", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = section.match(/#### Bootstrap order\n\n([\s\S]*?)\n### Step /)?.[1];
-  assert.ok(block, "README must have a Bootstrap order subsection");
-  assert.match(block, /step-0 group of `\[人工\]`/);
-  assert.match(block, /install and\s+start the Orca app/);
+test("manual install has a Bootstrap order section with the human-first handoff", async () => {
+  const section = installSection(await readManual());
+  const block = section.match(/#### 启动顺序\n\n([\s\S]*?)\n### Step /)?.[1];
+  assert.ok(block, "manual install must have a Bootstrap order subsection");
+  assert.match(block, /第 0 组 `\[人工\]`/);
+  assert.match(block, /安装并启动 Orca/);
   assert.match(block, /wsl --install -d Ubuntu-24\.04/);
-  assert.match(block, /add\s+this distribution as the WSL2 host in Orca for Windows/);
-  assert.match(block, /bootstrap one\s+working agent CLI in the WSL host/);
-  assert.match(block, /plain WSL shell/);
-  assert.match(block, /Step 4's commands/);
+  assert.match(block, /把这个发行版加入 Orca for Windows 的 WSL2 host/);
+  assert.match(block, /先准备一个能用的 agent CLI/);
+  assert.match(block, /普通 WSL shell/);
+  assert.match(block, /Step 4 的命令/);
   assert.match(block, /npm install -g @openai\/codex/);
-  assert.match(block, /Step 12 config and key/);
-  assert.match(block, /agent takes over\s+from Step 3/);
+  assert.match(block, /Step 12 手工完成配置和 key/);
+  assert.match(block, /agent 从 Step 3 接手/);
 });
 
-test("README gives platform-specific confirmation for installing Orca", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = humanBlocks(section, "Install and start the Orca app")[0];
+test("manual install gives platform-specific confirmation for installing Orca", async () => {
+  const section = installSection(await readManual());
+  const block = humanBlocks(section, "安装并启动 Orca App")[0];
 
-  assert.ok(block, "README must have an Orca installation step");
-  assert.match(block, /macOS: `orca --version` prints a version/);
-  assert.match(block, /Windows: the Orca app window is open and signed in/);
-  assert.match(block, /recheck `orca --version`\s+after Step 2/);
+  assert.ok(block, "manual install must have an Orca installation step");
+  assert.match(block, /macOS 在新 terminal 运行 `orca --version`/);
+  assert.match(block, /Windows 先确认 Orca 窗口已打开并登录/);
+  assert.match(block, /Step 2 之后在属于 WSL2 host 的 terminal 里再运行 `orca --version`/);
   assert.doesNotMatch(block, /in a new terminal, `orca --version` prints a version\./);
 });
 
-test("README sets the git identity before confirming it", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = humanBlocks(section, "Provide git name and email")[0];
+test("manual install sets the git identity before confirming it", async () => {
+  const section = installSection(await readManual());
+  const block = humanBlocks(section, "提供 git name 和 email")[0];
 
-  assert.ok(block, "README must have a git identity step");
-  const confirmIndex = block.indexOf("Confirm with:");
+  assert.ok(block, "manual install must have a git identity step");
+  const confirmIndex = block.indexOf("确认：");
   const setNameIndex = block.indexOf("git config --global user.name <name>");
   assert.ok(confirmIndex >= 0, "git identity step must have a confirmation");
   assert.ok(setNameIndex >= 0, "git identity step must show the set command");
   assert.ok(setNameIndex < confirmIndex, "the agent must set the identity before confirming it");
 });
 
-test("README labels every install step as agent or human", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install labels every install step as agent or human", async () => {
+  const section = installSection(await readManual());
   const steps = checklist(section);
   const stepNumbers = steps.map((title) => Number(title.match(/^### Step ([0-9]+)/)?.[1]));
 
-  assert.ok(stepNumbers.length >= 10, "README must have an ordered install checklist");
+  assert.ok(stepNumbers.length >= 10, "manual install must have an ordered checklist");
   assert.deepEqual(stepNumbers, stepNumbers.map((_, index) => index + 1));
   for (const title of steps) {
     assert.match(title, /^### Step [0-9]+[.:] (?:\[agent\]|\[人工\])/);
   }
-  assert.ok(section.includes("macOS and WSL"));
-  assert.ok(section.includes("(WSL)"));
+  assert.ok(section.includes("macOS 和 WSL"));
+  assert.ok(section.includes("（WSL）"));
   assert.ok(!section.includes("### Windows (WSL2)"));
 });
 
-test("README human steps all have the agreed prompt, action, and confirmation fields", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install human steps all have the agreed prompt, action, and confirmation fields", async () => {
+  const section = installSection(await readManual());
   const blocks = section
     .split(/^### Step [0-9]+[.:] /m)
     .slice(1)
     .map((block) => block.split("\n### ")[0]);
   const humanBlocksList = blocks.filter((block) => block.startsWith("[人工]"));
-  assert.equal(humanBlocksList.length, 8, "README must cover the specified human steps");
+  assert.equal(humanBlocksList.length, 10, "manual install must cover the specified human steps");
 
   for (const block of humanBlocksList) {
     for (const field of humanStepFields) {
@@ -207,17 +210,19 @@ test("README human steps all have the agreed prompt, action, and confirmation fi
   }
 });
 
-test("README includes every human step named by Flow #84", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install includes every human step named by Flow #84", async () => {
+  const section = installSection(await readManual());
   const requiredSteps = [
-    "Install and start the Orca app",
-    "Create the Ubuntu-24.04 WSL2 distribution and add the WSL2 host (WSL)",
-    "Authenticate GitHub CLI with the device code",
-    "Provide git name and email",
-    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
-    "Install the Claude Code plugins (claude/mixed)",
-    "Pick the Route preset",
-    "Install and sign in to Claude Code (claude/mixed)",
+    "安装并启动 Orca App",
+    "创建 Ubuntu-24.04 WSL2 发行版并加入 WSL2 host（仅 WSL）",
+    "用设备码登录 GitHub CLI",
+    "提供 git name 和 email",
+    "配置 codex provider 并写入 API key（codex / mixed；macOS / WSL）",
+    "安装 Claude Code 插件（claude / mixed）",
+    "确定 Route 方案",
+    "安装并登录 Claude Code（claude / mixed）",
+    "安装真 Pi 并登录（方案 A / Pi Route）",
+    "claude 接第三方厂商（可选）",
   ];
 
   for (const step of requiredSteps) {
@@ -228,58 +233,58 @@ test("README includes every human step named by Flow #84", async () => {
   }
 });
 
-test("README chooses the Route preset before steps that depend on it", async () => {
-  const section = installSection(await readFile("README.md"));
-  const preset = stepNumber(section, "Pick the Route preset");
-  const tools = stepNumber(section, "Install the command-line tools");
+test("manual install chooses the Route plan before steps that depend on it", async () => {
+  const section = installSection(await readManual());
+  const preset = stepNumber(section, "确定 Route 方案");
+  const tools = stepNumber(section, "安装命令行工具");
   const codexProvider = stepNumber(
     section,
-    "Configure the codex provider and write the provider API key \\(codex/mixed; macOS/WSL\\)",
+    "配置 codex provider 并写入 API key（codex / mixed；macOS / WSL）",
   );
-  assert.ok(preset > 0, "README must have a Route preset step");
-  assert.ok(tools > 0, "README must have a command-line tools step");
-  assert.ok(codexProvider > 0, "README must have a codex provider step");
-  assert.ok(preset < tools, "the human must choose the Route preset before tool installation");
-  assert.ok(preset < codexProvider, "the human must choose the Route preset before provider configuration");
-  assert.match(stepBlock(section, "[agent] Install the command-line tools"), /chosen Route preset/);
+  assert.ok(preset > 0, "manual install must have a Route plan step");
+  assert.ok(tools > 0, "manual install must have a command-line tools step");
+  assert.ok(codexProvider > 0, "manual install must have a codex provider step");
+  assert.ok(preset < tools, "the human must choose the Route plan before tool installation");
+  assert.ok(preset < codexProvider, "the human must choose the Route plan before provider configuration");
+  assert.match(stepBlock(section, "[agent] 安装命令行工具"), /所选方案使用 codex 时/);
   assert.match(
-    stepBlock(section, "[人工] Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)"),
-    /chosen Route preset uses codex/,
+    stepBlock(section, "[人工] 配置 codex provider 并写入 API key（codex / mixed；macOS / WSL）"),
+    /Step 5 选定的非敏感配置/,
   );
-  assert.doesNotMatch(stepBlock(section, "[agent] Install the command-line tools"), /claude-free/);
-  assert.match(stepBlock(section, "[agent] Install the command-line tools"), /npm install -g @openai\/codex/);
+  assert.doesNotMatch(stepBlock(section, "[agent] 安装命令行工具"), /claude-free/);
+  assert.match(stepBlock(section, "[agent] 安装命令行工具"), /npm install -g @openai\/codex/);
 });
 
-test("README installs gh on WSL without sudo", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = stepBlock(section, "[agent] Install the command-line tools");
+test("manual install installs gh on WSL without sudo", async () => {
+  const section = installSection(await readManual());
+  const block = stepBlock(section, "[agent] 安装命令行工具");
 
-  assert.ok(block, "README must have a command-line tools step");
-  assert.match(block, /On WSL, install `gh` into\s+`~\/\.local\/bin` without `sudo`/);
+  assert.ok(block, "manual install must have a command-line tools step");
+  assert.match(block, /WSL 把 `gh` 安装到 `~\/\.local\/bin`，不用 sudo/);
   assert.match(block, /cli\/cli\/releases\/download/);
   assert.match(block, /tar -xzf/);
   assert.doesNotMatch(block, /sudo apt/);
 });
 
-test("README confirms gh on PATH in a fresh login shell", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = stepBlock(section, "[agent] Install the command-line tools");
+test("manual install confirms gh on PATH in a fresh login shell", async () => {
+  const section = installSection(await readManual());
+  const block = stepBlock(section, "[agent] 安装命令行工具");
 
-  assert.ok(block, "README must have a command-line tools step");
+  assert.ok(block, "manual install must have a command-line tools step");
   assert.match(block, /zsh -lc 'command -v gh && gh --version'/);
   assert.match(block, /bash -lc 'command -v gh && gh --version'/);
   assert.doesNotMatch(block, /~\/\.local\/bin\/gh --version/);
   assert.match(
     block,
-    /PATH was fixed before `~\/\.local\/bin` existed[\s\S]*?restart the agent session or run[\s\S]*?`export PATH="\$HOME\/\.local\/bin:\$PATH"`[\s\S]*?before each later command/,
+    /PATH 在 `~\/\.local\/bin` 存在前已被固定[\s\S]*?重启 agent 会话[\s\S]*?命令前运行 `export PATH="\$HOME\/\.local\/bin:\$PATH"`/,
   );
 });
 
-test("README labels the WSL-only gh tarball and covers macOS without Homebrew", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = stepBlock(section, "[agent] Install the command-line tools");
+test("manual install labels the WSL-only gh tarball and covers macOS without Homebrew", async () => {
+  const section = installSection(await readManual());
+  const block = stepBlock(section, "[agent] 安装命令行工具");
 
-  assert.ok(block, "README must have a command-line tools step");
+  assert.ok(block, "manual install must have a command-line tools step");
   assert.match(block, /# WSL only/);
   assert.match(block, /brew install gh/);
   assert.match(block, /macOS without Homebrew/);
@@ -290,49 +295,49 @@ test("README labels the WSL-only gh tarball and covers macOS without Homebrew", 
   assert.doesNotMatch(block, /sudo apt/);
 });
 
-test("README includes a human Claude Code install and sign-in step", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = humanBlocks(section, "Install and sign in to Claude Code (claude/mixed)")[0];
-  assert.ok(block, "README must have a Claude Code human step");
-  assert.match(block, /claude\/mixed/);
-  assert.match(block, /I cannot\s+complete the browser sign-in/);
+test("manual install includes a human Claude Code install and sign-in step", async () => {
+  const section = installSection(await readManual());
+  const block = humanBlocks(section, "安装并登录 Claude Code（claude / mixed）")[0];
+  assert.ok(block, "manual install must have a Claude Code human step");
+  assert.match(block, /claude \/ mixed/);
+  assert.match(block, /我无法替你完成浏览器登录/);
   assert.match(block, /claude --version/);
   assert.match(block, /orca agent models --agent claude --json/);
 });
 
-test("README writes the codex placeholder config before the human edits it", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install writes the codex placeholder config before the human edits it", async () => {
+  const section = installSection(await readManual());
   const block = humanBlocks(
     section,
-    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
+    "配置 codex provider 并写入 API key（codex / mixed；macOS / WSL）",
   )[0];
-  assert.ok(block, "README must have a codex provider human step");
-  const agentDoes = block.indexOf("Agent does:");
-  const humanDoes = block.indexOf("Human does:");
-  const confirm = block.indexOf("Confirm with:");
+  assert.ok(block, "manual install must have a codex provider human step");
+  const agentDoes = block.indexOf("Agent 先做：");
+  const humanDoes = block.indexOf("用户做：");
+  const confirm = block.indexOf("确认：");
   assert.ok(agentDoes >= 0, "codex provider step must show what the agent writes first");
   assert.ok(agentDoes < humanDoes, "the agent must create the placeholder before the human edits it");
   assert.ok(humanDoes < confirm, "the human must edit the key before confirmation");
-  assert.match(block.slice(agentDoes, humanDoes), /~\/\.codex\/config\.toml/);
-  assert.match(block.slice(agentDoes, humanDoes), /<ZAI_API_KEY>/);
+  assert.match(block.slice(agentDoes, humanDoes), /setup codex --provider <id> --yes/);
+  assert.match(block.slice(agentDoes, humanDoes), /<API_KEY>/);
   assert.match(block.slice(agentDoes, humanDoes), /~\/\.codex\/models\.json/);
-  assert.match(block.slice(humanDoes, confirm), /replace `<ZAI_API_KEY>`/);
+  assert.match(block.slice(humanDoes, confirm), /把 `~\/\.codex\/config\.toml` 里的 `<API_KEY>` 换成真实 key/);
 });
 
-test("README documents the generic codex provider configuration and key check", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install documents the generic codex provider configuration and key check", async () => {
+  const section = installSection(await readManual());
 
   for (const text of [
     "model_provider",
     "model_catalog_json",
     "check_for_update_on_startup = false",
-    "first `[table]`",
+    "第一个 `[table]`",
     "[model_providers.<id>]",
     "base_url",
     'wire_api = "responses"',
     "env_key",
     "experimental_bearer_token",
-    "not started from a login shell",
+    "不是从 login shell 启动",
     "https://open.bigmodel.cn/api/v1",
     "chmod 600 ~/.codex/config.toml",
     "orca agent models --agent codex --json",
@@ -342,7 +347,7 @@ test("README documents the generic codex provider configuration and key check", 
   assert.doesNotMatch(section, /printenv ZAI_API_KEY/);
 
   const modelsJson = section.match(/```json\n(.*?)\n```/s)?.[1];
-  assert.ok(modelsJson, "README must show a models.json example");
+  assert.ok(modelsJson, "manual install must show a models.json example");
   const parsedModels = JSON.parse(modelsJson);
   const model = parsedModels.models.find((entry) => entry.slug === "glm-5.3");
   assert.ok(model, "models.json example must include glm-5.3");
@@ -358,12 +363,12 @@ test("README documents the generic codex provider configuration and key check", 
   assert.doesNotMatch(
     section,
     /(?:api[-_ ]?key|token)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["']/i,
-    "README must not contain a real-looking API key",
+    "manual install must not contain a real-looking API key",
   );
 });
 
-test("README keeps the verification prerequisites without the old default-table model check", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install keeps the verification prerequisites without the old default-table model check", async () => {
+  const section = installSection(await readManual());
   for (const text of [
     "gh auth setup-git",
     "~/.orca/cli/bin",
@@ -377,15 +382,15 @@ test("README keeps the verification prerequisites without the old default-table 
   assert.ok(!section.includes("lists `glm-5.3`"));
 });
 
-test("README's Route step separates the human choice from the agent command", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = humanBlocks(section, "Pick the Route preset")[0];
-  assert.ok(block, "README must have a human Route preset step");
-  assert.match(block, /Route preset: claude/);
-  assert.match(block, /codex or mixed/);
-  assert.match(block, /codex provider and model id/);
+test("manual install Route step separates the human choice from the agent command", async () => {
+  const section = installSection(await readManual());
+  const block = humanBlocks(section, "确定 Route 方案")[0];
+  assert.ok(block, "manual install must have a human Route plan step");
+  assert.match(block, /setup plan --accounts <ids> --json/);
+  assert.match(block, /`claude`、`codex` 或 `mixed`/);
+  assert.match(block, /codex provider 和 model id/);
   const agentRun = section.match(/node [^\n]+routes init (?:<preset>|claude\|codex\|mixed)/);
-  assert.ok(agentRun, "README must show the agent-run routes init command");
+  assert.ok(agentRun, "manual install must show the agent-run routes init command");
   assert.ok(!section.includes("routes set coordinator codex glm-5.3-flash low"));
   assert.ok(!section.includes("routes set design codex glm-5.3 high"));
   assert.ok(!section.includes("routes set review codex glm-5.3 high"));
@@ -393,48 +398,48 @@ test("README's Route step separates the human choice from the agent command", as
   assert.ok(!section.includes("routes set implement codex glm-5.3 high"));
 });
 
-test("README asks for the codex provider and model once, before writing provider config", async () => {
-  const section = installSection(await readFile("README.md"));
-  const presetBlock = humanBlocks(section, "Pick the Route preset")[0];
+test("manual install asks for the codex provider and model once, before writing provider config", async () => {
+  const section = installSection(await readManual());
+  const presetBlock = humanBlocks(section, "确定 Route 方案")[0];
   const providerBlock = humanBlocks(
     section,
-    "Configure the codex provider and write the provider API key (codex/mixed; macOS/WSL)",
+    "配置 codex provider 并写入 API key（codex / mixed；macOS / WSL）",
   )[0];
-  assert.ok(presetBlock, "README must have a Route preset step");
-  assert.ok(providerBlock, "README must have a codex provider step");
+  assert.ok(presetBlock, "manual install must have a Route plan step");
+  assert.ok(providerBlock, "manual install must have a codex provider step");
 
-  assert.match(presetBlock, /codex provider and model id/);
-  assert.match(presetBlock, /catalog default applies when\s+only one model is configured/);
+  assert.match(presetBlock, /codex provider 和 model id/);
+  assert.match(presetBlock, /只有一个已配置模型时可以使用目录默认模型/);
   assert.doesNotMatch(presetBlock, /model id from your catalog/);
-  assert.match(providerBlock, /provider and model chosen in Step 5/);
+  assert.match(providerBlock, /Step 5 选定的非敏感配置/);
   assert.doesNotMatch(
     providerBlock,
-    /Human does:[\s\S]*?choose the provider and model/,
+    /用户做：[\s\S]*?选择 provider 和 model/,
   );
 });
 
-test("README's install step points to its own routes init command", async () => {
-  const section = installSection(await readFile("README.md"));
-  const block = stepBlock(section, "[agent] Install the workflow");
-  assert.ok(block, "README must have an install workflow step");
-  assert.match(block, /decision from Step 5/);
-  assert.match(block, /command\s+shown above/);
+test("manual install step points to its own routes init command", async () => {
+  const section = installSection(await readManual());
+  const block = stepBlock(section, "[agent] 安装 workflow");
+  assert.ok(block, "manual install must have an install workflow step");
+  assert.match(block, /Step 5 没有生成写入方案/);
+  assert.match(block, /后备命令/);
   assert.doesNotMatch(block, /command shown in Step 5/);
 });
 
-test("README's troubleshooting table carries the three ADR 0006 external pitfalls", async () => {
-  const section = installSection(await readFile("README.md"));
-  const table = section.match(/#### Troubleshooting\n\n\|[^|]+\|[^|]+\|\n\|---\|---\|\n([\s\S]*?)(?=\n\n|$)/)?.[1];
-  assert.ok(table, "README must have an install troubleshooting table");
+test("troubleshooting table carries the three ADR 0006 external pitfalls", async () => {
+  const troubleshooting = await readFile("docs/setup/troubleshooting.md");
+  const table = troubleshooting.match(/# 安装与配置排障\n\n[^\n]+\n\n\|[^|]+\|[^|]+\|\n\|---\|---\|\n([\s\S]*?)(?=\n返回：|$)/)?.[1];
+  assert.ok(table, "setup docs must have a troubleshooting table");
   const rows = table.split("\n").filter((line) => line.startsWith("|"));
 
-  assert.ok(rows.some((row) => row.includes("Orca for Windows upgrades") && row.includes("WSL")));
+  assert.ok(rows.some((row) => row.includes("Orca for Windows 升级了") && row.includes("WSL")));
   assert.ok(rows.some((row) => row.includes("/S") && row.includes("orca-sidecar.exe")));
-  assert.ok(rows.some((row) => row.includes("non-interactive shell") && row.includes("~/.orca/cli/bin")));
+  assert.ok(rows.some((row) => row.includes("非交互 shell 找不到 `orca`") && row.includes("~/.orca/cli/bin")));
 });
 
-test("README's WSL verification line is reusable across retests", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install WSL verification line is reusable across retests", async () => {
+  const section = installSection(await readManual());
   const lastVerified = section
     .split("\n")
     .find((line) => line.startsWith("Last verified:"));
@@ -444,11 +449,11 @@ test("README's WSL verification line is reusable across retests", async () => {
   assert.match(lastVerified, /\b[0-9a-f]{7,40}\b/);
 });
 
-test("README's install checklist supports fresh WSL and the UPSTREAM checkout", async () => {
-  const section = installSection(await readFile("README.md"));
+test("manual install checklist supports fresh WSL and the UPSTREAM checkout", async () => {
+  const section = installSection(await readManual());
 
   for (const text of [
-    "create the default Linux user",
+    "创建默认 Linux 用户",
     "wsl --set-default Ubuntu-24.04",
     "UPSTREAM",
     "git clone https://github.com/mattpocock/skills ~/.agents/mattpocock-skills",

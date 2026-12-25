@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  FATAL_QUIET_MS,
   FAILURE_OPTIONS_STAGE,
   STALL_MS,
   decideNext,
@@ -184,6 +185,116 @@ test("stalled：无输出 16 分钟或 Worker 已退出则停止，14 分钟或�
     tickets: [ticket(5)], tasks: [task({ ...active, liveness: "exited", dispatchId: "dispatch_1" })],
   })), { type: "stop_worker", taskId: "task_1", dispatchId: "dispatch_1", reason: "Worker 进程已退出但任务仍是 active" });
   assert.deepEqual(decideNext(snapshot({ tickets: [ticket(5)], tasks: [task(active)] })), { type: "wait" });
+});
+
+test("fatal provider errors stop the worker only after a quiet minute", () => {
+  const authScreen = [
+    "Pi worker started",
+    "",
+    '\u001B[31m401 {"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}\u001B[0m',
+    "",
+  ].join("\n");
+  const quietFor = FATAL_QUIET_MS + 1_000;
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - quietFor,
+      dispatchId: "dispatch_1",
+      screen: authScreen,
+    })],
+  })), {
+    type: "stop_worker",
+    taskId: "task_1",
+    dispatchId: "dispatch_1",
+    reason: "Worker 遇到厂商认证错误（401 invalid api key），请检查该 Route 的 key",
+  });
+
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - 10_000,
+      dispatchId: "dispatch_1",
+      screen: authScreen,
+    })],
+  })), { type: "wait" });
+
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      dispatchId: "dispatch_1",
+      screen: authScreen,
+    })],
+  })), { type: "wait" });
+
+  const noisyScreen = [
+    "request took 402ms",
+    "PR #402",
+    "expect(res.status).toBe(401) // unauthorized",
+  ].join("\n");
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - quietFor,
+      dispatchId: "dispatch_1",
+      screen: noisyScreen,
+    })],
+  })), { type: "wait" });
+
+  const balanceScreen =
+    '402 {"type":"error","error":{"type":"insufficient_balance_error","message":"insufficient balance (1008)"}}';
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - quietFor,
+      dispatchId: "dispatch_1",
+      screen: balanceScreen,
+    })],
+  })), {
+    type: "stop_worker",
+    taskId: "task_1",
+    dispatchId: "dispatch_1",
+    reason: "Worker 遇到厂商余额错误（insufficient balance），请检查该 Route 的账户余额",
+  });
+
+  const outsideWindow = [
+    "401 authentication_error",
+    ...Array.from({ length: 8 }, (_, index) => `normal output ${index}`),
+  ].join("\n");
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - quietFor,
+      dispatchId: "dispatch_1",
+      screen: outsideWindow,
+    })],
+  })), { type: "wait" });
+
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({ status: "active", lastOutputAt: now - 14 * 60_000, screen: "normal output" })],
+  })), { type: "wait" });
+});
+
+test("fatal provider failures open a human Gate instead of auto retrying", () => {
+  const result = [
+    "fatal-provider：Worker 遇到厂商认证错误（401 invalid api key），请检查该 Route 的 key",
+    "屏幕末尾：401 invalid api key",
+  ].join("；");
+  const action = decideNext(snapshot({ tickets: [ticket(5)], tasks: [task({ result })] }));
+
+  assert.equal(action.type, "open_gate");
+  assert.equal(action.kind, "failure");
+  assert.match(action.question, /票 #5 实现 第 1 次失败（厂商错误，需人工处理）/);
+  assert.match(action.question, /Stage：implement/);
+  assert.match(action.question, /Route：claude \/ opus \/ high/);
+  assert.match(action.question, /原因：fatal-provider：Worker 遇到厂商认证错误（401 invalid api key）/);
+  assert.match(action.question, /系统建议：修好 key 后用 \/flow resume 7 继续/);
 });
 
 test("产出不合约定按失败处理：各工作单元第 1 次重派", () => {

@@ -263,7 +263,7 @@ test("fatal provider errors stop the worker only after a quiet minute", () => {
 
   const outsideWindow = [
     "401 authentication_error",
-    ...Array.from({ length: 8 }, (_, index) => `normal output ${index}`),
+    ...Array.from({ length: 14 }, (_, index) => `normal output ${index}`),
   ].join("\n");
   assert.deepEqual(decideNext(snapshot({
     tickets: [ticket(5)],
@@ -278,6 +278,69 @@ test("fatal provider errors stop the worker only after a quiet minute", () => {
   assert.deepEqual(decideNext(snapshot({
     tickets: [ticket(5)],
     tasks: [task({ status: "active", lastOutputAt: now - 14 * 60_000, screen: "normal output" })],
+  })), { type: "wait" });
+});
+
+test("fatal provider errors match folded lines in terminal tail and prefer tail over preview", () => {
+  const realPiTail = [
+    "只回复 OK",
+    "",
+    '\u001B[31mError: 401 {"type":"error","error":{"type":"authentication_error",' +
+      '"message":"invalid api ',
+    'key"},"request_id":"077d1fed11684b440d08a1fb92b9126a"}\u001B[0m',
+    " If this looks like a pi bug, use /bug to send a report to the developers.",
+    "──────────────",
+    "──────────────",
+    "/private/tmp",
+    "1 0.2%/1.0M (auto)            (minimax) MiniMax-M4 • medium",
+  ].join("\n");
+  const preview = [
+    "1 0.2%/1.0M (auto)            (minimax) MiniMax-M4 • medium",
+    "/private/tmp",
+    "──────────────",
+    "──────────────",
+  ].join("\n");
+
+  const action = decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - 61_000,
+      dispatchId: "dispatch_1",
+      screen: preview,
+      tail: realPiTail,
+    })],
+  }));
+  assert.equal(action.type, "stop_worker");
+  assert.match(action.reason, /401/);
+
+  const foldedTail = [
+    'Error: 401 {"message":"invalid api ',
+    'key"}',
+  ].join("\n");
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - 61_000,
+      dispatchId: "dispatch_1",
+      tail: foldedTail,
+    })],
+  })), {
+    type: "stop_worker",
+    taskId: "task_1",
+    dispatchId: "dispatch_1",
+    reason: "Worker 遇到厂商认证错误（401 invalid api key），请检查该 Route 的 key",
+  });
+
+  assert.deepEqual(decideNext(snapshot({
+    tickets: [ticket(5)],
+    tasks: [task({
+      status: "active",
+      lastOutputAt: now - 61_000,
+      dispatchId: "dispatch_1",
+      tail: "request took 402ms",
+    })],
   })), { type: "wait" });
 });
 

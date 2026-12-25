@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { collectSnapshot } from "../skills/flow/flowctl.mjs";
+import { collectSnapshot, decideNext } from "../skills/flow/flowctl.mjs";
 import { githubTracker } from "../skills/flow/tracker-github.mjs";
 import { fakeGithub } from "./helpers/fake-github.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
@@ -63,6 +63,89 @@ test("collectSnapshot：git log 出错时经自身 rejection 抛出，不产生�
     assert.deepEqual(rejections, []);
   } finally {
     process.off("unhandledRejection", onUnhandled);
+    if (previousRoutes === undefined) delete process.env.FLOW_ROUTES_FILE;
+    else process.env.FLOW_ROUTES_FILE = previousRoutes;
+    await fs.rm(routesFile, { force: true });
+  }
+});
+
+test("collectSnapshot：静默 worker 读取 terminal tail，未静默时不读取", async () => {
+  const routesFile = path.join(os.tmpdir(), `flow-snapshot-terminal-tail-${process.pid}-${Date.now()}`);
+  await fs.writeFile(routesFile, ROUTE_TABLE_TEXT, "utf8");
+  const previousRoutes = process.env.FLOW_ROUTES_FILE;
+  process.env.FLOW_ROUTES_FILE = routesFile;
+  const issue = flowIssue();
+  issue.labels = ["flow:fix", "flow:active", "stage:implement"];
+  const { tracker } = makeGithub([issue]);
+  const piTail = [
+    "只回复 OK",
+    "",
+    '\u001B[31mError: 401 {"type":"error","error":{"type":"authentication_error",' +
+      '"message":"invalid api ',
+    'key"},"request_id":"077d1fed11684b440d08a1fb92b9126a"}\u001B[0m',
+    " If this looks like a pi bug, use /bug to send a report to the developers.",
+    "──────────────",
+    "──────────────",
+    "/private/tmp",
+    "1 0.2%/1.0M (auto)            (minimax) MiniMax-M4 • medium",
+  ];
+  const piPreview = [
+    "1 0.2%/1.0M (auto)            (minimax) MiniMax-M4 • medium",
+    "/private/tmp",
+    "──────────────",
+    "──────────────",
+  ].join("\n");
+  let terminalList = {
+    terminals: [{ handle: "term_1", lastOutputAt: Date.now() - 61_000, preview: piPreview }],
+  };
+  const terminalReads = [];
+  const orca = async (command, args) => {
+    if (command === "orchestration" && args[0] === "run-current") return { runId: "run_1" };
+    if (command === "orchestration" && args[0] === "task-list") {
+      return { tasks: [{ id: "task_1", task_title: "flow-7 implement attempt=1", status: "active" }] };
+    }
+    if (command === "orchestration" && args[0] === "worker-list") {
+      return {
+        workers: [{
+          dispatchId: "dispatch_1", taskId: "task_1", liveness: "running", terminal: "term_1",
+        }],
+      };
+    }
+    if (command === "terminal" && args[0] === "list") return terminalList;
+    if (command === "terminal" && args[0] === "read") {
+      terminalReads.push([...args]);
+      return { terminal: { handle: "term_1", tail: piTail, status: "active" } };
+    }
+    if (command === "orchestration" && args[0] === "gate-list") return { gates: [] };
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const git = async (args) => {
+    if (args[0] === "worktree" && args[1] === "list") {
+      return "worktree /worktrees/flow-7\nbranch refs/heads/flow-7\n";
+    }
+    if (args[0] === "log") return "";
+    throw new Error(`unexpected git call: ${args.join(" ")}`);
+  };
+
+  try {
+    const snapshot = await collectSnapshot(7, { tracker, orca, git });
+    assert.equal(snapshot.tasks[0].screen, piPreview);
+    assert.equal(snapshot.tasks[0].tail, piTail.join("\n"));
+    const action = decideNext(snapshot);
+    assert.equal(action.type, "stop_worker");
+    assert.equal(action.taskId, "task_1");
+    assert.equal(action.dispatchId, "dispatch_1");
+    assert.match(action.reason, /401/);
+    assert.deepEqual(terminalReads, [["read", "--terminal", "term_1", "--json"]]);
+
+    terminalReads.length = 0;
+    terminalList = {
+      terminals: [{ handle: "term_1", lastOutputAt: Date.now() - 10_000, preview: piPreview }],
+    };
+    const freshSnapshot = await collectSnapshot(7, { tracker, orca, git });
+    assert.deepEqual(decideNext(freshSnapshot), { type: "wait" });
+    assert.deepEqual(terminalReads, []);
+  } finally {
     if (previousRoutes === undefined) delete process.env.FLOW_ROUTES_FILE;
     else process.env.FLOW_ROUTES_FILE = previousRoutes;
     await fs.rm(routesFile, { force: true });

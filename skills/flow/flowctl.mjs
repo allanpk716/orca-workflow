@@ -572,6 +572,34 @@ export function withWorkerState(tasks, workerList, terminalList) {
   });
 }
 
+async function withQuietTerminalTails(tasks, workerList, { orca = callOrca, now = Date.now() } = {}) {
+  const workers = new Map((workerList?.workers ?? []).map((worker) => [String(worker.taskId), worker]));
+  return Promise.all(
+    (tasks ?? []).map(async (task) => {
+      const handle = workers.get(String(task?.id))?.terminal;
+      if (
+        task?.status !== "active" ||
+        typeof task?.lastOutputAt !== "number" ||
+        typeof now !== "number" ||
+        now - task.lastOutputAt < FATAL_QUIET_MS ||
+        handle === undefined ||
+        handle === null ||
+        handle === ""
+      ) {
+        return task;
+      }
+      try {
+        const result = await orca("terminal", ["read", "--terminal", String(handle), "--json"]);
+        const tail = result?.terminal?.tail;
+        if (!Array.isArray(tail)) return task;
+        return { ...task, tail: tail.map((line) => String(line)).join("\n") };
+      } catch {
+        return task;
+      }
+    }),
+  );
+}
+
 function stalledReason(task, now) {
   const fatalReason = fatalProviderReason(task, now);
   if (fatalReason !== null) return fatalReason;
@@ -581,31 +609,39 @@ function stalledReason(task, now) {
   return null;
 }
 
-function fatalProviderReason(task, now) {
-  if (typeof task?.lastOutputAt !== "number" || typeof now !== "number") return null;
-  if (now - task.lastOutputAt < FATAL_QUIET_MS) return null;
-  const lines = String(task?.screen ?? "")
+function fatalProviderMatch(text) {
+  const lines = String(text ?? "")
     .split(/\r?\n/)
-    .map((line) => stripAnsi(line).trim())
-    .filter(Boolean)
-    .slice(-8);
-  for (const line of lines) {
-    const authCode = /\b(40[13])\b/i.exec(line);
-    if (authCode !== null) {
-      const phrase = ["invalid api key", "invalid_api_key", "incorrect api key", "authentication_error"]
-        .find((candidate) => line.toLowerCase().includes(candidate));
-      if (phrase !== undefined) {
-        return `Worker 遇到厂商认证错误（${authCode[1]} ${normalizeProviderErrorPhrase(phrase)}），请检查该 Route 的 key`;
+    .map((line) => stripAnsi(line))
+    .filter((line) => line.trim() !== "")
+    .slice(-14);
+  for (let index = 0; index < lines.length; index += 1) {
+    const next = index + 1 < lines.length ? lines[index] + lines[index + 1] : null;
+    for (const line of [lines[index], next]) {
+      if (line === null) continue;
+      const authCode = /\b(40[13])\b/i.exec(line);
+      if (authCode !== null) {
+        const phrase = ["invalid api key", "invalid_api_key", "incorrect api key", "authentication_error"]
+          .find((candidate) => line.toLowerCase().includes(candidate));
+        if (phrase !== undefined) {
+          return `Worker 遇到厂商认证错误（${authCode[1]} ${normalizeProviderErrorPhrase(phrase)}），请检查该 Route 的 key`;
+        }
       }
-    }
-    const balancePhrase = ["insufficient balance", "insufficient_balance", "insufficient_quota", "余额不足"]
-      .find((candidate) => line.toLowerCase().includes(candidate));
-    if (balancePhrase !== undefined) {
-      const detail = balancePhrase;
-      return `Worker 遇到厂商余额错误（${detail}），请检查该 Route 的账户余额`;
+      const balancePhrase = ["insufficient balance", "insufficient_balance", "insufficient_quota", "余额不足"]
+        .find((candidate) => line.toLowerCase().includes(candidate));
+      if (balancePhrase !== undefined) {
+        const detail = balancePhrase;
+        return `Worker 遇到厂商余额错误（${detail}），请检查该 Route 的账户余额`;
+      }
     }
   }
   return null;
+}
+
+function fatalProviderReason(task, now) {
+  if (typeof task?.lastOutputAt !== "number" || typeof now !== "number") return null;
+  if (now - task.lastOutputAt < FATAL_QUIET_MS) return null;
+  return fatalProviderMatch(task?.tail || task?.screen);
 }
 
 function stripAnsi(text) {
@@ -3168,7 +3204,15 @@ export async function collectSnapshot(
     run === null ? null : orca("orchestration", ["worker-list", "--run", run.id, "--json"]),
     worktree === null ? null : orca("terminal", ["list", "--worktree", `path:${worktree}`, "--json"]),
   ]);
-  const tasks = run === null ? [] : withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList);
+  const now = Date.now();
+  const tasks =
+    run === null
+      ? []
+      : await withQuietTerminalTails(
+          withWorkerState(flowTasks(flowId, taskResult), workerList, terminalList),
+          workerList,
+          { orca, now },
+        );
   const workerCommits = parseWorkerCommits(log, flow.id);
   return {
     flow,
@@ -3192,7 +3236,7 @@ export async function collectSnapshot(
     tasks,
     worktree,
     baseBranch,
-    now: Date.now(),
+    now,
   };
 }
 
@@ -4613,29 +4657,40 @@ async function execStopWorker(flowId, action) {
   ]);
   const state = withWorkerState([{ id: String(action.taskId), status: "active" }], workers, terminals)[0];
   const now = Date.now();
-  const fatal = fatalProviderReason(state, now) !== null;
-  const reason = stalledReason(state, now);
+  const [stateWithTail] = await withQuietTerminalTails([state], workers, { now });
+  const fatal = fatalProviderReason(stateWithTail, now) !== null;
+  const reason = stalledReason(stateWithTail, now);
   if (reason === null) return { say: "Worker 又有输出了，继续等待" };
   const dispatchId = action.dispatchId ?? state.dispatchId;
   if (!dispatchId) throw new Error(`task ${action.taskId} has no dispatchId`);
-  await callOrca("orchestration", ["worker-stop", "--dispatch", String(dispatchId), "--json"]).catch(() => {});
-  const screen = String(state.screen ?? "")
+  const screen = String((stateWithTail.tail || stateWithTail.screen) ?? "")
     .trimEnd()
     .split(/\r?\n/)
     .slice(-5)
     .join("\n");
+  await stopAndFailTask({
+    taskId: String(action.taskId),
+    dispatchId: String(dispatchId),
+    reason,
+    fatal,
+    screen,
+  });
+  return { say: `任务 ${action.taskId} 判定 ${fatal ? "fatal-provider" : "stalled"}（${reason}），已停止，按失败处理` };
+}
+
+async function stopAndFailTask({ taskId, dispatchId, reason, fatal, screen, orca = callOrca }) {
+  await orca("orchestration", ["worker-stop", "--dispatch", String(dispatchId), "--json"]).catch(() => {});
   const safeScreen = redactLongTokens(screen);
-  await callOrca("orchestration", [
+  await orca("orchestration", [
     "task-update",
     "--id",
-    String(action.taskId),
+    String(taskId),
     "--status",
     "failed",
     "--result",
     `${fatal ? "fatal-provider" : "stalled"}：${reason}；屏幕末尾：${safeScreen}`,
     "--json",
   ]);
-  return { say: `任务 ${action.taskId} 判定 ${fatal ? "fatal-provider" : "stalled"}（${reason}），已停止，按失败处理` };
 }
 
 function redactLongTokens(text) {
@@ -4915,6 +4970,49 @@ async function runExec(flowId, actionJson) {
   }
 }
 
+const WORKER_DONE_ESCALATION_RE =
+  /ended its turn without sending worker_done for task "[^"\n]+"\s*\((task_[A-Za-z0-9]+)\)/;
+const DISPATCH_ID_RE = /dispatch:(ctx_[A-Za-z0-9]+)/;
+// Orca 的 escalation：「Last output:」后先是一行反引号，内容之后可能有收尾反引号或「Full output: …」行。
+function escalationLastOutput(text) {
+  const start = text.indexOf("Last output:");
+  if (start === -1) return "";
+  const body = text.slice(start + "Last output:".length).split(/\r?\nFull output:/)[0];
+  return body.split(/\r?\n/).filter((line) => !/^\s*`{1,3}\s*$/.test(line)).join("\n").trim();
+}
+
+async function currentFlowTasks(flowId, orca) {
+  const runId = (await orca("orchestration", ["run-current", "--json"]))?.runId;
+  if (!runId) return null;
+  return flowTasks(flowId, await orca("orchestration", ["task-list", "--run", runId, "--full", "--json"]));
+}
+
+async function suppressFatalEscalations(flowId, messages, { orca = callOrca } = {}) {
+  if (!messages.some((message) => message?.type === "escalation")) return messages;
+  let tasks;
+  try {
+    tasks = await currentFlowTasks(flowId, orca);
+  } catch {
+    return messages;
+  }
+  const owned = new Set((tasks ?? []).map((task) => String(task.id)));
+  const kept = [];
+  for (const message of messages) {
+    const text = String(message?.text ?? "");
+    const match = message?.type === "escalation" ? WORKER_DONE_ESCALATION_RE.exec(text) : null;
+    const taskId = match?.[1];
+    const dispatchId = match === null ? null : DISPATCH_ID_RE.exec(text)?.[1] ?? null;
+    const lastOutput = match === null ? "" : escalationLastOutput(text);
+    const reason = lastOutput === "" ? null : fatalProviderMatch(lastOutput);
+    if (taskId === undefined || !owned.has(taskId) || dispatchId === null || reason === null) {
+      kept.push(message);
+      continue;
+    }
+    await stopAndFailTask({ taskId, dispatchId, reason, fatal: true, screen: lastOutput, orca });
+  }
+  return kept;
+}
+
 export async function runWait(
   flowId,
   {
@@ -4933,6 +5031,7 @@ export async function runWait(
     random = Math.random,
     sleep = delay,
     waitMs = null,
+    orca = callOrca,
   } = {},
 ) {
   flowIdArgument(flowId);
@@ -4955,7 +5054,9 @@ export async function runWait(
   if (cooldown !== null) {
     const result = await waitCheck(Math.min(cooldown.until - timestamp, waitLimitMs));
     if (result.type === "messages") {
-      return print(JSON.stringify({ type: "messages", messages: result.messages }));
+      const messages = await suppressFatalEscalations(flowId, result.messages, { orca });
+      if (messages.length === 0) return print(JSON.stringify({ type: "timeout" }));
+      return print(JSON.stringify({ type: "messages", messages }));
     }
     if (result.type === "interrupted") return print(JSON.stringify(result));
     return print(JSON.stringify({ type: "timeout" }));
@@ -5009,8 +5110,10 @@ export async function runWait(
         sleep,
       });
   if (result.type === "messages") {
+    const messages = await suppressFatalEscalations(flowId, result.messages, { orca });
+    if (messages.length === 0) return print(JSON.stringify({ type: "timeout" }));
     return print(
-      JSON.stringify({ type: "messages", messages: result.messages, report: await progress(flowId) }),
+      JSON.stringify({ type: "messages", messages, report: await progress(flowId) }),
     );
   }
   if (result.type === "interrupted" || result.reason === "human_ticket_closed") {

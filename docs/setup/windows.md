@@ -204,6 +204,6 @@ orca plugin install allanpk716/flow-orca-plugin --json
 
 把 `<…>` 换掉，发给 Windows 上的任意 agent：
 
-> 请在这台 Windows 电脑上从零安装并配置 orca-workflow。先读 https://raw.githubusercontent.com/allanpk716/orca-workflow/main/docs/setup/windows.md ，再按里面的步骤逐步执行，每步都做检查。我的账号：<GLM Coding Plan 国内版、DeepSeek>。分工：<GLM 负责讨论和审查，DeepSeek 写代码>。git 名字 <名字>，邮箱 <邮箱>。用文件 Tracker。项目：<没有，先建 demo>。也请安装 Flow 进度插件，我同意它的权限。能自己做的直接做；需要我操作时停下来，告诉我具体点哪里、填什么；不要让我把 API key 贴进对话。
+> 请在这台 Windows 电脑上从零安装并配置 orca-workflow。先读 https://raw.githubusercontent.com/allanpk716/orca-workflow/main/docs/setup/windows.md （打不开就先 `git clone https://github.com/allanpk716/orca-workflow` 到临时目录再读），然后按里面的步骤逐步执行，每步都做检查。我的账号：<GLM Coding Plan 国内版、DeepSeek>。分工：<GLM 负责讨论和审查，DeepSeek 写代码>。git 名字 <名字>，邮箱 <邮箱>。用文件 Tracker。项目：<没有，先建 demo>。也请安装 Flow 进度插件，我同意它的权限。能自己做的直接做；需要我操作时停下来，告诉我具体点哪里、填什么；不要让我把 API key 贴进对话。
 
 返回：[安装与配置总览](README.md) / [项目 README](../../README.md)。

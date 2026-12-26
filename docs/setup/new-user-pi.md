@@ -15,6 +15,8 @@
 
 ## 第 0 步：人做准备
 
+Windows 用户不要照这一节做，改看 [windows.md](windows.md)。
+
 1. 安装并登录 Orca 桌面 App。
 2. 用 nvm 安装 Node 22：
 
@@ -48,13 +50,19 @@
 | Kimi | `kimi-coding` 或 `moonshotai` / `moonshotai-cn` | Coding Plan 用 `kimi-coding`；API key 用 `moonshotai(-cn)` |
 | Qwen | `qwen-token-plan-*` | `-cn` 后缀为国内 |
 
+5. 调高 Pi 遇到限速（429）时的重试次数。国产 key 常限制并发，Pi 默认只重试 3 次就停下，Flow 会卡住。在 `~/.pi/agent/settings.json` 里合并这一项：
+
+   ```json
+   { "retry": { "enabled": true, "maxRetries": 10, "baseDelayMs": 5000 } }
+   ```
+
 更多 provider id 和环境变量见 [providers.md](providers.md)。
 
 ## 第 1 步：把 prompt 贴给 Orca 里的 Pi
 
 在 Orca 里打开 Pi 插槽，贴入下面这段，替换 `<…>`：
 
-> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和 docs/setup/new-user-pi.md，然后照做。我只用 pi 这一个 agent，已在 pi 里登录 <provider-id>。clone 后运行 `./install.sh`；先 `setup detect --json`，再 `setup plan --accounts <我的账号> --json`，然后逐条执行其中的步骤，最后 `setup routes --accounts <我的账号> --write`。规则：你能做的直接做；需要我登录、输入 key、在 Orca 设置里操作的步骤，停下来告诉我具体做什么，等我说“好了”再验证、继续；不要让我把 key 贴进对话。最后跑 `node skills/flow/doctor.mjs`、`setup verify --smoke`，并在我的项目 <路径> 里跑 preflight。
+> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和 docs/setup/new-user-pi.md，然后照做。我只用 pi 这一个 agent，已在 pi 里登录 <provider-id>。clone 后运行 `./install.sh`；先 `setup detect --json`，再 `setup plan --accounts <我的账号> --json`，然后逐条执行其中的步骤，最后 `setup routes --accounts <我的账号> --write`。git 名字 <…>，邮箱 <…>。Tracker 用文件模式：`git config --global flow.tracker files`，不需要 gh。规则：你能做的直接做；需要我登录、输入 key、在 Orca 设置里操作的步骤，停下来告诉我具体做什么，等我说“好了”再验证、继续；不要让我把 key 贴进对话。最后跑 `node skills/flow/doctor.mjs`、`setup verify --smoke`，并在我的项目 <路径> 里跑 preflight。
 
 账号 id 写 `providers.json` 里的厂商 id，例如 `glm,minimax,deepseek`；Pi 登录 provider id 写 `zai-coding-cn`、`deepseek` 等。
 
@@ -94,6 +102,8 @@ diagnose    = pi / zai-coding-cn/glm-5.4 / high
 - 国内 key 必须选带 `-cn` 的 provider；选错国内 / 国际服务常见结果是 401。
 - `pi auth check` 只说明 key 已经填过，不说明 key 有效、有余额或模型可用；必须跑 `setup verify --smoke`。
 - Orca 后台进程不读登录 shell 的环境变量。用 `pi auth login` 把 key 存进 Pi 自己的认证文件，不要依赖 `export`。
+
+- `./install.sh` 会自动下载固定版本的 mattpocock-skills；网络不通时按它打印的命令手工 clone。
 
 ## 日常使用
 

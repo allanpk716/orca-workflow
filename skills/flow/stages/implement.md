@@ -10,7 +10,7 @@ instructions:
 
 {{SKILLS_DIR}}/tdd/SKILL.md
 
-Input: the body and comments of {{ISSUE_URL}} — use the diagnosis report that
+Input: run `{{FLOWCTL}} issue show {{FLOW_ID}}` — use the diagnosis report that
 follows the `<!-- flow:diagnosis -->` marker.
 
 If you need information you cannot obtain yourself, ask the Coordinator with

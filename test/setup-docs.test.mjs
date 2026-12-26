@@ -42,6 +42,7 @@ test("all relative links in setup docs point to existing files", async () => {
       "slots.md",
       "subscriptions.md",
       "troubleshooting.md",
+      "windows.md",
     ],
   );
 

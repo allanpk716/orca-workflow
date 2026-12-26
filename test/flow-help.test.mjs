@@ -4,13 +4,27 @@ import test from "node:test";
 
 const skill = readFileSync(new URL("../skills/flow/SKILL.md", import.meta.url), "utf8");
 
+// Command names as help.md spells them; each must own a `- `/flow …`:` entry under SKILL.md's Commands.
+const COMMANDS = [
+  "/flow", "/flow setup", "/flow help", "/flow routes", "/flow tracker", "/flow version",
+  "/flow upgrade", "/flow upgrade workflow", "/flow upgrade plugin", "/flow plugin install",
+  "/flow <description>", "/flow #<issue>", "/flow fix", "/flow issue new", "/flow issue list",
+  "/flow issue show", "/flow issue comment", "/flow issue close", "/flow merge", "/flow resume",
+  "/flow stop", "/flow stop watch", "/flow switch <handle>", "/flow watch",
+];
+
 function implementedCommands() {
-  const list = skill.match(/Only ([\s\S]*?) are implemented\./)?.[1];
-  assert.ok(list, "SKILL.md must keep its implemented-commands sentence");
-  const commands = [...list.matchAll(/`([^`]+)`/g)].map((match) => match[1]);
-  assert.ok(commands.length > 0, "the implemented-commands sentence must list commands");
-  return commands;
+  return COMMANDS;
 }
+
+test("SKILL.md documents every command and routes free text to start feature", () => {
+  const entries = [...skill.matchAll(/^- `(\/flow[^`]*)`/gm)].map((match) => match[1]);
+  for (const command of COMMANDS.filter((name) => name !== "/flow switch <handle>")) {
+    const found = entries.some((entry) => entry === command || entry.startsWith(`${command} `));
+    assert.ok(found, `SKILL.md has no entry for ${command}`);
+  }
+  assert.match(skill, /command router[\s\S]*never a request to do that work here[\s\S]*run `start feature`/);
+});
 
 function readHelp() {
   return readFileSync(new URL("../skills/flow/help.md", import.meta.url), "utf8");

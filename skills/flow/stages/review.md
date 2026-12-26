@@ -8,8 +8,8 @@ Use the code-review skill. First read its instructions:
 {{SKILLS_DIR}}/code-review/SKILL.md
 
 Input: `git diff {{BASE_REVISION}}...HEAD` in {{WORKTREE}}, reviewed against the
-Flow issue {{ISSUE_URL}} (the specification in its body, or the diagnosis
-after `<!-- flow:diagnosis -->`).
+Flow issue, `{{FLOWCTL}} issue show {{FLOW_ID}}` (the specification in its
+body, or the diagnosis after `<!-- flow:diagnosis -->`).
 
 Decisions already made in this Flow:
 {{DECISIONS}}

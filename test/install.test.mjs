@@ -719,16 +719,159 @@ test("uninstall removes only checkout-owned mattpocock links", async () => {
   }
 });
 
-test("install names both fixes when neither source exists", async () => {
+test("install clones and pins mattpocock-skills when neither source exists", async () => {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-missing-"));
   const home = path.join(root, "home");
   const config = path.join(root, "config");
+  const routes = path.join(config, "orca-workflow", "routes");
+  const previous = ["HOME", "XDG_CONFIG_HOME", "FLOW_ROUTES_FILE"].map((key) => [key, process.env[key]]);
+  const calls = [];
+  const output = [];
   try {
-    const result = await run(["install"], { HOME: home, XDG_CONFIG_HOME: config });
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /no mattpocock-skills source: Claude plugin registry and .*\.agents\/mattpocock-skills are both missing/);
-    assert.match(result.stderr, /install the Claude plugin, or run: git clone https:\/\/github\.com\/mattpocock\/skills .*\.agents\/mattpocock-skills.* && git -C .*\.agents\/mattpocock-skills.* checkout /);
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = config;
+    process.env.FLOW_ROUTES_FILE = routes;
+    const git = async (args, options = {}) => {
+      calls.push({ args, options });
+      if (args[0] === "clone") {
+        const checkout = args[2];
+        for (const name of MATTPCCOCK_SKILLS) {
+          await fs.mkdir(path.join(checkout, "skills", "mattpocock", name), { recursive: true });
+        }
+        return "";
+      }
+      if (args[0] === "checkout") return "";
+      throw new Error(`unexpected git call: ${args.join(" ")}`);
+    };
+    await runInstall([], {
+      stdin: { isTTY: false },
+      stdout: { write: (text) => output.push(text) },
+      git,
+      platform: "linux",
+    });
+
+    const checkout = path.join(home, ".agents", "mattpocock-skills");
+    const temporary = path.join(home, ".agents", `mattpocock-skills.tmp-${process.pid}`);
+    const upstream = await fs.readFile(path.resolve("UPSTREAM"), "utf8");
+    const sha = upstream.match(/^gitCommitSha=(.+)$/m)?.[1];
+    assert.ok(sha);
+    assert.deepEqual(calls.map(({ args }) => args[0]), ["clone", "checkout"]);
+    assert.deepEqual(calls[0].args, ["clone", "https://github.com/mattpocock/skills", temporary]);
+    assert.deepEqual(calls[1].args, ["checkout", sha]);
+    assert.ok(calls[0].options.timeout >= 300_000);
+    assert.ok(calls[1].options.timeout >= 300_000);
+    assert.match(output.join(""), new RegExp(`create: ${checkout}（mattpocock-skills @ ${sha.slice(0, 7)}）`));
+    for (const name of MATTPCCOCK_SKILLS) {
+      assert.equal(
+        await fs.readlink(path.join(home, ".agents", "skills", name)),
+        path.join(checkout, "skills", "mattpocock", name),
+      );
+    }
+    await assert.rejects(fs.stat(temporary));
   } finally {
-    await fs.rm(root, { recursive: true });
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("install cleans its temporary clone and reports the git failure when cloning fails", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-clone-failure-"));
+  const home = path.join(root, "home");
+  const config = path.join(root, "config");
+  const routes = path.join(config, "orca-workflow", "routes");
+  const previous = ["HOME", "XDG_CONFIG_HOME", "FLOW_ROUTES_FILE"].map((key) => [key, process.env[key]]);
+  try {
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = config;
+    process.env.FLOW_ROUTES_FILE = routes;
+    const git = async (args) => {
+      if (args[0] !== "clone") throw new Error(`unexpected git call: ${args.join(" ")}`);
+      await fs.mkdir(path.join(args[2], "partial"), { recursive: true });
+      throw new Error("offline fixture");
+    };
+    await assert.rejects(
+      runInstall([], { stdin: { isTTY: false }, stdout: { write: () => {} }, git, platform: "linux" }),
+      (error) => {
+        assert.match(error.message, /no mattpocock-skills source: .* are both missing: offline fixture/);
+        assert.match(
+          error.fix,
+          /install the Claude plugin, or run: git clone https:\/\/github\.com\/mattpocock\/skills/,
+        );
+        assert.match(error.fix, /checkout /);
+        return true;
+      },
+    );
+    await assert.rejects(fs.stat(path.join(home, ".agents", `mattpocock-skills.tmp-${process.pid}`)));
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("install refuses to clone mattpocock-skills without an UPSTREAM sha", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-no-sha-"));
+  const home = path.join(root, "home");
+  const config = path.join(root, "config");
+  const routes = path.join(config, "orca-workflow", "routes");
+  const previous = ["HOME", "XDG_CONFIG_HOME", "FLOW_ROUTES_FILE"].map((key) => [key, process.env[key]]);
+  try {
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = config;
+    process.env.FLOW_ROUTES_FILE = routes;
+    await assert.rejects(
+      runInstall([], {
+        stdin: { isTTY: false },
+        stdout: { write: () => {} },
+        git: async (args) => {
+          throw new Error(`unexpected git call: ${args.join(" ")}`);
+        },
+        platform: "linux",
+        upstreamSha: null,
+      }),
+      (error) => {
+        assert.match(error.message, /are both missing: UPSTREAM has no gitCommitSha/);
+        assert.match(error.fix, /checkout unknown/);
+        return true;
+      },
+    );
+    await assert.rejects(fs.stat(path.join(home, ".agents", `mattpocock-skills.tmp-${process.pid}`)));
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("install refuses to run on native Windows and points to the WSL guide", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-install-win32-"));
+  const home = path.join(root, "home");
+  const previous = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    await assert.rejects(
+      runInstall([], {
+        git: async (args) => {
+          throw new Error(`unexpected git call: ${args.join(" ")}`);
+        },
+        platform: "win32",
+      }),
+      (error) => {
+        assert.match(error.message, /native Windows is not supported: run install inside a WSL2 distribution/);
+        assert.match(error.message, /docs\/setup\/windows\.md/);
+        return true;
+      },
+    );
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

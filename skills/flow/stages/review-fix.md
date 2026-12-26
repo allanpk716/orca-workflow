@@ -10,7 +10,7 @@ instructions:
 
 {{SKILLS_DIR}}/tdd/SKILL.md
 
-Input: the body and comments of {{ISSUE_URL}}. Fix only the findings under the
+Input: run `{{FLOWCTL}} issue show {{FLOW_ID}}`. Fix only the findings under the
 `<!-- flow:review round={{FINDINGS_ROUND}} ... -->` comment, and add tests.
 
 Decisions already made in this Flow:

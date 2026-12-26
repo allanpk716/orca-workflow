@@ -9,6 +9,7 @@
 | 第 1 层 | 本文 | 选方案、通用前置、给 agent 的 prompt、验收标准 |
 | 第 2 层 | [new-user-pi.md](new-user-pi.md) | 方案 A：新用户只安装真 Pi，用国产模型 key |
 | 第 2 层 | [subscriptions.md](subscriptions.md) | 方案 B：已有 Claude Code / Codex 官方订阅，可再加 GLM 等 key |
+| 第 2 层 | [windows.md](windows.md) | Windows 从零安装：在 Windows 侧的 agent 准备 WSL2、Orca 主机和插件 |
 | 第 3 层 | [providers.md](providers.md) | 每家厂商在 claude、codex、pi 上的接入方式和实测状态 |
 | 第 3 层 | [slots.md](slots.md) | Orca 插槽规划、flow 使用的插槽、个人插槽示例 |
 | 第 3 层 | [manual-install.md](manual-install.md) | 逐步人工清单，覆盖 macOS 与 Windows + WSL2 |
@@ -20,7 +21,8 @@
 |---|---|
 | 只想装一个 agent，手上有 GLM / MiniMax / DeepSeek / Kimi / Qwen 等国产模型 key | 方案 A：只装 Pi（[new-user-pi.md](new-user-pi.md)） |
 | 有 Claude Code 或 Codex 官方订阅（可以再加 GLM 等 key） | 方案 B（[subscriptions.md](subscriptions.md)） |
-| 不想让 agent 代劳、要逐步自己做，或在 Windows + WSL | 逐步清单（[manual-install.md](manual-install.md)） |
+| 用 Windows | 先按 [windows.md](windows.md) 做，它已包含方案 A 的全部步骤 |
+| 不想让 agent 代劳、要逐步自己做 | 逐步清单（[manual-install.md](manual-install.md)） |
 
 不确定厂商细节时，先看 [providers.md](providers.md)；想知道某个 Orca 插槽能不能给 flow 用，看 [slots.md](slots.md)。
 
@@ -37,7 +39,7 @@ API key 绝不贴进对话、仓库或日志。agent 只能写非敏感配置和
 
 ## 通用前置
 
-- 已安装并登录 Orca 桌面 App。
+- 已安装并登录 Orca 桌面 App。Windows 用户的 agent 和仓库都要在 WSL2 里，见 [windows.md](windows.md)。
 - Node 22 或更高版本；推荐用 nvm 安装。
 - 一个能正常打开的 agent 会话作为「安装员」。方案 A 用 Pi，方案 B 用 Claude Code、Codex 或 Pi。
 
@@ -45,9 +47,9 @@ API key 绝不贴进对话、仓库或日志。agent 只能写非敏感配置和
 
 ## 给 agent 的通用 prompt 模板
 
-把下面的模板贴给 Orca 里的安装员，替换 `<…>`：
+把下面的模板贴给 Orca 里的安装员，替换 `<…>`；文件 Tracker 不需要 GitHub 账号和 `gh`。Windows 用 [windows.md](windows.md) 末尾的 prompt。
 
-> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和与我情况对应的方案文档，然后照做。clone 后运行 `./install.sh`；配置 agent 和模型用 `flowctl setup` 的子命令：先 `setup plan --accounts <我的账号> --json`，再逐条执行其中的步骤。我的账号：<…>。规则：你能做的直接做；需要我登录、输入 key、在 Orca 设置里操作的步骤，停下来告诉我具体做什么，等我说“好了”再验证、继续；不要让我把 key 贴进对话。最后跑 `node skills/flow/doctor.mjs`、`setup verify --smoke`，并在我的项目 <路径> 里跑 preflight。
+> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和与我情况对应的方案文档，然后照做。clone 后运行 `./install.sh`；配置 agent 和模型用 `flowctl setup` 的子命令：先 `setup plan --accounts <我的账号> --json`，再逐条执行其中的步骤。我的账号：<…>。git 名字 <…>，邮箱 <…>。Tracker：<文件 / GitHub>。规则：你能做的直接做；需要我登录、输入 key、在 Orca 设置里操作的步骤，停下来告诉我具体做什么，等我说“好了”再验证、继续；不要让我把 key 贴进对话。最后跑 `node skills/flow/doctor.mjs`、`setup verify --smoke`，并在我的项目 <路径> 里跑 preflight。
 
 在仓库根目录执行命令时，完整写法是 `node skills/flow/flowctl.mjs setup …`。后文为了简短，只写 `setup …`。
 

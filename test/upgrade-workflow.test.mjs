@@ -648,7 +648,7 @@ test("SKILL.md and help.md document /flow upgrade workflow", async () => {
   const skill = await fs.readFile(new URL("../skills/flow/SKILL.md", import.meta.url), "utf8");
   const help = await fs.readFile(new URL("../skills/flow/help.md", import.meta.url), "utf8");
 
-  assert.match(skill, /`\/flow upgrade workflow`/);
+  assert.match(skill, /`\/flow upgrade workflow \[vX\.Y\.Z\]`/);
   const lines = skill.split("\n");
   const index = lines.findIndex((line) => line.startsWith("- `/flow upgrade workflow"));
   const entry = index === -1 ? "" : lines.slice(index, index + 5).join("\n");

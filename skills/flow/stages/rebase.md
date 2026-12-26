@@ -3,7 +3,7 @@
 You are the rebase Worker for Flow #{{FLOW_ID}} in {{REPO}}. Work only in
 your working directory, the Flow worktree {{WORKTREE}}; do not switch branches.
 
-Input: the body and comments of {{ISSUE_URL}} — the specification or
+Input: run `{{FLOWCTL}} issue show {{FLOW_ID}}` — the specification or
 diagnosis. The Flow branch conflicts with `{{BASE_REVISION}}`.
 
 Rebase the Flow branch onto the latest base branch, in the Flow worktree:

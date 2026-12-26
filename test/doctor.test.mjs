@@ -22,8 +22,10 @@ import {
   judgeRoutes,
   judgeRouteModels,
   judgeCredentialHelper,
+  judgeGh,
   judgeTracker,
   judgeUpstream,
+  wslPathCommands,
   doctorExitCode,
   renderResults,
 } from "../skills/flow/doctor.mjs";
@@ -45,9 +47,15 @@ async function doctorFixture() {
   const config = path.join(root, "config");
   const bin = path.join(root, "bin");
   const routes = path.join(config, "routes");
+  const ghLog = path.join(root, "gh.log");
   await fs.mkdir(bin, { recursive: true });
   await fs.mkdir(config, { recursive: true });
-  await fs.writeFile(path.join(bin, "gh"), '#!/bin/sh\ncase "$*" in "auth status") ;; *) exit 2 ;; esac\n');
+  await fs.writeFile(path.join(bin, "gh"), [
+    "#!/bin/sh",
+    `echo "$*" >> ${JSON.stringify(ghLog)}`,
+    'case "$*" in "auth status") ;; *) exit 2 ;; esac',
+    "",
+  ].join("\n"));
   await fs.writeFile(path.join(bin, "orca"), [
     "#!/bin/sh",
     'case "$*" in',
@@ -64,6 +72,7 @@ async function doctorFixture() {
   ]);
   return {
     root,
+    ghLog,
     env: {
       HOME: home,
       XDG_CONFIG_HOME: config,
@@ -109,18 +118,40 @@ test("judgeWslCommandPaths warns only for WSL commands under /mnt", () => {
     codex: "/mnt/c/Users/example/npm/codex",
     node: "/usr/bin/node",
     gh: null,
+    pi: "/mnt/c/Users/example/npm/pi",
     git: "/mnt/c/Program Files/Git/cmd/git",
   };
   const warnings = judgeWslCommandPaths("linux", "5.15.167.4-microsoft-standard-WSL2", paths);
 
-  assert.deepEqual(warnings.map((result) => result.id), ["wsl-path-codex", "wsl-path-git"]);
+  assert.deepEqual(warnings.map((result) => result.id), ["wsl-path-codex", "wsl-path-pi", "wsl-path-git"]);
   assert.equal(warnings[0].status, "warn");
   assert.match(warnings[0].summary, /codex 解析到 Windows 版 \/mnt\/c\//);
   assert.match(warnings[0].fix, /appendWindowsPath=false/);
+  assert.match(warnings[0].fix, /agent CLI 要在 WSL 里单独安装/);
+  assert.match(warnings[0].fix, /npm install -g @earendil-works\/pi-coding-agent/);
   assert.deepEqual(judgeWslCommandPaths("darwin", "24.1.0", paths), []);
   assert.deepEqual(
     judgeWslCommandPaths("linux", "5.15.167.4-microsoft-standard-WSL2", { codex: "/usr/bin/codex" }),
     [],
+  );
+});
+
+test("wslPathCommands follows Tracker and actually used Route agents", () => {
+  assert.deepEqual(wslPathCommands({ trackerKind: "files", routes: null }), ["node", "git"]);
+  assert.deepEqual(wslPathCommands({ trackerKind: "github", routes: null }), ["node", "git", "gh"]);
+  assert.deepEqual(
+    wslPathCommands({
+      trackerKind: "files",
+      routes: { routes: { coordinator: { agent: "pi" }, design: { agent: "dsh" } } },
+    }),
+    ["node", "git", "pi", "dsh"],
+  );
+  assert.deepEqual(
+    wslPathCommands({
+      trackerKind: "github",
+      routes: { routes: { coordinator: { agent: "codex" } } },
+    }),
+    ["node", "git", "gh", "codex"],
   );
 });
 
@@ -340,6 +371,24 @@ test("judgeCredentialHelper mirrors preflight for https origins only", () => {
   assert.equal(judgeCredentialHelper({ origin: "https://github.com/o/r.git", helper: "gh  \n" }).status, "ok");
 });
 
+test("judgeGh is GitHub-only and keeps GitHub's three outcomes", () => {
+  assert.deepEqual(judgeGh({ kind: "files", installed: false, loggedIn: false }), {
+    id: "gh", status: "skip", summary: "文件 Tracker 不需要 gh",
+  });
+  assert.deepEqual(judgeGh({ kind: null, installed: true, loggedIn: true }), {
+    id: "gh", status: "skip", summary: "先选 Tracker；只有 GitHub Tracker 需要 gh",
+  });
+  assert.deepEqual(judgeGh({ kind: "github", installed: false, loggedIn: false }), {
+    id: "gh", status: "fail", summary: "gh CLI 不可用（未安装或查询超时）", fix: "安装 GitHub CLI 后 gh auth login",
+  });
+  assert.deepEqual(judgeGh({ kind: "github", installed: true, loggedIn: false }), {
+    id: "gh", status: "fail", summary: "gh 已安装但未登录", fix: "gh auth login，然后 gh auth setup-git",
+  });
+  assert.deepEqual(judgeGh({ kind: "github", installed: true, loggedIn: true }), {
+    id: "gh", status: "ok", summary: "gh 已安装且已登录",
+  });
+});
+
 test("judgeTracker reports the selected kind and source, and fails when unset", () => {
   assert.deepEqual(judgeTracker({ kind: "github", scope: "global" }), {
     id: "tracker", status: "ok", summary: "Tracker：GitHub（全局）",
@@ -374,6 +423,34 @@ test("doctor CLI reads the repository Tracker setting and fails when unset", asy
         id: "tracker", status: "ok", summary: "Tracker：文件 Tracker（本仓库）",
       });
     }
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("doctor skips gh and credential helper for file Tracker", async () => {
+  const fixture = await doctorFixture();
+  const repository = path.join(fixture.root, "repo");
+  const runGit = (args) => new Promise((resolve) => {
+    const child = spawn("git", args, { cwd: repository });
+    child.on("close", (code) => resolve(code));
+  });
+  try {
+    await fs.mkdir(repository);
+    await runGit(["init", "--initial-branch=main"]);
+    await runGit(["remote", "add", "origin", "https://github.com/example/x.git"]);
+    await runGit(["config", "flow.tracker", "files"]);
+    const selected = JSON.parse((await runDoctor(fixture.env, repository)).stdout);
+    const ids = selected.results.map((result) => result.id);
+
+    assert.ok(ids.includes("git"));
+    assert.ok(ids.includes("tracker"));
+    assert.ok(!ids.includes("credential-helper"));
+    assert.deepEqual(selected.results.find((result) => result.id === "gh"), {
+      id: "gh", status: "skip", summary: "文件 Tracker 不需要 gh",
+    });
+    assert.ok(ids.indexOf("git") < ids.indexOf("tracker") && ids.indexOf("tracker") < ids.indexOf("gh"));
+    assert.equal(await fs.readFile(fixture.ghLog, "utf8").catch(() => ""), "");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }

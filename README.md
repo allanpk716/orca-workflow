@@ -14,7 +14,8 @@ Gates. The vocabulary is in `GLOSSARY.md`; the design decisions are in
 |---|---|
 | 只想装一个 agent，手上有 GLM / MiniMax / DeepSeek / Kimi / Qwen 等国产模型 key | 方案 A：只装 Pi（[docs/setup/new-user-pi.md](docs/setup/new-user-pi.md)） |
 | 有 Claude Code 或 Codex 官方订阅（可以再加 GLM 等 key） | 方案 B（[docs/setup/subscriptions.md](docs/setup/subscriptions.md)） |
-| 不想让 agent 代劳、要逐步自己做，或在 Windows + WSL | 逐步清单（[docs/setup/manual-install.md](docs/setup/manual-install.md)） |
+| 用 **Windows**（不管账号是哪种，先看这篇） | Windows 从零安装（[docs/setup/windows.md](docs/setup/windows.md)），文末有可直接粘贴给 agent 的 prompt |
+| 不想让 agent 代劳、要逐步自己做 | 逐步清单（[docs/setup/manual-install.md](docs/setup/manual-install.md)） |
 
 ## Uninstall
 

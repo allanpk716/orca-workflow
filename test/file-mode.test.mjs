@@ -1488,7 +1488,11 @@ test("file mode rebase and review templates use the local base and never push", 
   });
   const designValues = dispatchTemplateValues(1, issue, { stage: "design" }, common);
   assert.match(await render("design.md", designValues), /\/flow issue show 1/);
-  assert.match(await render("ticket.md", ticketValues), /ticket \/flow issue show 2/);
+  // Worker 必须拿到能直接执行的命令；`/flow issue show` 不是 shell 命令，模型会满盘去找它。
+  const ticket = await render("ticket.md", ticketValues);
+  assert.match(ticket, /flowctl\.mjs" issue show 2`/);
+  assert.match(ticket, /flowctl\.mjs" issue show 1`/);
+  for (const text of [ticket, review, rebase]) assert.doesNotMatch(text, /\/flow issue show/);
 });
 
 test("file mode rebase dispatch fetches the base branch with an origin and never pushes", async () => {

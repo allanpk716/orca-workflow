@@ -5,12 +5,10 @@ description: Start and manage an orca workflow from any agent session.
 
 # flow
 
-Only `/flow`, `/flow setup`, `/flow help`, `/flow routes`, `/flow tracker`, `/flow version`,
-`/flow upgrade`, `/flow upgrade workflow`, `/flow upgrade plugin`, `/flow plugin install`,
-`/flow <description>`, `/flow #<issue>`, `/flow fix`, `/flow issue new`, `/flow issue list`,
-`/flow issue show`, `/flow issue comment`, `/flow issue close`, `/flow merge`, `/flow resume`,
-`/flow stop`, `/flow stop watch`, `/flow switch <handle>`, and `/flow watch` are implemented.
-Every other command below must answer: "not implemented yet".
+This skill is a command router. Text after this file (`/flow …`, `$flow …`, `/skill:flow …`) is the
+command's argument, never a request to do that work here: do not read or edit project code yourself.
+Your first tool call is the matching `flowctl.mjs` command below. Text that names no listed
+subcommand, such as "add a multiply function", is `/flow <description>`: run `start feature`.
 
 ## Commands
 

@@ -1,6 +1,6 @@
 # 逐步人工安装清单
 
-这篇给不想让 agent 代劳的用户，以及 Windows + WSL2 用户：从 Orca、Node、agent CLI 到 Route 和验收逐步完成安装；macOS 与 Ubuntu 24.04 WSL2 都适用，原生 PowerShell/cmd 不支持。
+这篇给不想让 agent 代劳的用户，以及想逐步核对的 Windows + WSL2 用户（Windows 首次安装优先看 [windows.md](windows.md)，更短，有脚本）：从 Orca、Node、agent CLI 到 Route 和验收逐步完成安装；macOS 与 Ubuntu 24.04 WSL2 都适用，原生 PowerShell/cmd 不支持。
 
 ## 逐项安装清单
 
@@ -49,6 +49,8 @@ curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bas
 nvm install 22
 node --version    # must print v22 or later
 ```
+
+WSL 可以改为运行 `bash scripts/wsl-bootstrap.sh --tracker files`：它装 Node 22 和 Pi，并写好非交互 shell 的 PATH。nvm 官方脚本只写 `~/.bashrc`，Ubuntu 的非交互 shell 会提前退出，仍然可能用到 `/mnt/c` 下的 Windows 版 `node` / `pi`。
 
 ### Step 5. [人工] 确定 Route 方案
 
@@ -152,6 +154,8 @@ Agent 先做：未设置时运行 `git config --global user.name <name>` 和 `gi
 确认：`git config --global user.name` 与 `git config --global user.email` 输出提供的值。
 
 ### Step 10. [agent] 选择并安装 mattpocock skills 源
+
+`./install.sh` 找不到任何来源时会自动 clone 下面的固定 commit，所以本步通常可以跳过；只有自动 clone 失败或想先手工准备时才执行。
 
 若 `~/.claude/plugins/installed_plugins.json` 存在，它必须包含 `mattpocock-skills@mattpocock`；否则使用 git checkout。`UPSTREAM` 固定已测试 commit。`install.sh` 接受两种来源，且拒绝覆盖 symlink target 上的真实文件；先把该文件移走再重跑。
 

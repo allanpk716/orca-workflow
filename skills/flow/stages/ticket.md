@@ -1,6 +1,6 @@
 # Ticket Worker — Flow #{{FLOW_ID}} / #{{TICKET}}
 
-You are the implement Worker for ticket {{TICKET_URL}} in {{REPO}}. Work only
+You are the implement Worker for ticket #{{TICKET}} in {{REPO}}. Work only
 in your working directory, the Flow worktree {{WORKTREE}}; do not switch
 branches.
 
@@ -11,8 +11,9 @@ instructions:
 
 {{SKILLS_DIR}}/tdd/SKILL.md
 
-Input: the body and comments of {{TICKET_URL}}, plus the specification in the
-body of Flow issue {{ISSUE_URL}}. Implement only this ticket.
+Input: the ticket, `{{FLOWCTL}} issue show {{TICKET}}`, plus the specification
+in the body of the Flow issue, `{{FLOWCTL}} issue show {{FLOW_ID}}`. Implement
+only this ticket.
 
 If you need information you cannot obtain yourself, ask the Coordinator with
 orchestration `ask` (the Orca preamble in your terminal shows the exact

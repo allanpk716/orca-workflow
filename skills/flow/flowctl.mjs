@@ -5287,11 +5287,50 @@ async function mattpocockSource({ includeSha = true } = {}) {
   }
   const upstream =
     (await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8")).match(/^gitCommitSha=(.+)$/m)?.[1] ?? "unknown";
-  throw preflightFailure(
+  throw missingMattpocockSourceFailure(checkout, upstream, null);
+}
+
+const MATTPCCOCK_SOURCE_URL = "https://github.com/mattpocock/skills";
+const MATTPCCOCK_CLONE_TIMEOUT_MS = 300_000;
+
+async function mattpocockUpstreamSha() {
+  return (await fs.readFile(path.join(REPO_ROOT, "UPSTREAM"), "utf8")).match(/^gitCommitSha=(.+)$/m)?.[1] ?? null;
+}
+
+function missingMattpocockSourceFailure(checkout, upstream, reason) {
+  const error = preflightFailure(
     `no mattpocock-skills source: Claude plugin registry and ${checkout} are both missing`,
-    `install the Claude plugin, or run: git clone https://github.com/mattpocock/skills "${checkout}" ` +
+    `install the Claude plugin, or run: git clone ${MATTPCCOCK_SOURCE_URL} "${checkout}" ` +
       `&& git -C "${checkout}" checkout ${upstream}`,
   );
+  if (reason !== null) error.message = `${error.message}: ${reason}`;
+  return error;
+}
+
+async function cloneMattpocockSource({ git, stdout, upstreamSha }) {
+  const home = process.env.HOME ?? "";
+  const checkout = path.join(home, ".agents", "mattpocock-skills");
+  const temporary = path.join(home, ".agents", `mattpocock-skills.tmp-${process.pid}`);
+  const upstream = upstreamSha === undefined ? await mattpocockUpstreamSha() : upstreamSha;
+  try {
+    if (!upstream) throw new Error("UPSTREAM has no gitCommitSha");
+    await fs.mkdir(path.dirname(temporary), { recursive: true });
+    await git(["clone", MATTPCCOCK_SOURCE_URL, temporary], {
+      env: gitEnvironment(),
+      timeout: MATTPCCOCK_CLONE_TIMEOUT_MS,
+    });
+    await git(["checkout", upstream], {
+      cwd: temporary,
+      env: gitEnvironment(),
+      timeout: MATTPCCOCK_CLONE_TIMEOUT_MS,
+    });
+    await fs.rename(temporary, checkout);
+    stdout.write(`create: ${checkout}（mattpocock-skills @ ${upstream.slice(0, 7)}）\n`);
+    return { installPath: checkout, gitCommitSha: upstream, source: "checkout" };
+  } catch (error) {
+    await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
+    throw missingMattpocockSourceFailure(checkout, upstream ?? "unknown", error.message);
+  }
 }
 
 async function installSymlink(source, target) {
@@ -5335,12 +5374,23 @@ async function configureInstallTracker({ stdin = process.stdin, stdout = process
 
 export async function runInstall(
   args = [],
-  { stdin = process.stdin, stdout = process.stdout, git = callGit } = {},
+  { stdin = process.stdin, stdout = process.stdout, git = callGit, platform = process.platform, upstreamSha } = {},
 ) {
   if (args.length > 0) throw new Error("usage: flowctl install");
+  if (platform === "win32")
+    throw preflightFailure(
+      "native Windows is not supported: run install inside a WSL2 distribution (see docs/setup/windows.md)",
+      "follow docs/setup/windows.md",
+    );
   const flowSource = path.join(REPO_ROOT, "skills", "flow");
   if (!(await isDirectory(flowSource))) throw new Error(`missing skill directory: ${flowSource}`);
-  const source = await mattpocockSource({ includeSha: false });
+  let source;
+  try {
+    source = await mattpocockSource({ includeSha: false });
+  } catch (error) {
+    if (!String(error.message).startsWith("no mattpocock-skills source:")) throw error;
+    source = await cloneMattpocockSource({ git, stdout, upstreamSha });
+  }
   if (!(await directoryExists(source.installPath))) {
     throw new Error(`mattpocock-skills source directory does not exist: ${source.installPath}`);
   }

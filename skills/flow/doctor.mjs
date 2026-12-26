@@ -60,7 +60,7 @@ export function judgePlatform(platform, release = "") {
     return warn(
       "platform",
       "原生 Windows 环境",
-      "官方支持路线是 WSL2（README “Windows (WSL2)”）；原生复制安装可用，但 flowctl preflight 会因非软链而失败",
+      "官方支持路线是 WSL2（docs/setup/windows.md）；原生复制安装可用，但 flowctl preflight 会因非软链而失败",
     );
   return ok("platform", `${platform} ${release}`.trim());
 }
@@ -77,10 +77,21 @@ export function judgeWslCommandPaths(platform, release, paths = {}) {
       warn(
         `wsl-path-${command}`,
         `WSL 里 ${command} 解析到 Windows 版 ${resolvedPath}`,
-        "请把 WSL 原生安装的目录放到 PATH 前面，或在 /etc/wsl.conf 设 [interop] appendWindowsPath=false",
+        "请把 WSL 原生安装的目录放到 PATH 前面，或在 /etc/wsl.conf 设 [interop] appendWindowsPath=false；" +
+          "agent CLI 要在 WSL 里单独安装（例如 pi：npm install -g @earendil-works/pi-coding-agent），然后再调 PATH",
       ),
     ];
   });
+}
+
+export function wslPathCommands({ trackerKind, routes }) {
+  const commands = ["node", "git"];
+  if (trackerKind === "github") commands.push("gh");
+  if (routes !== null && routes !== undefined) {
+    const used = new Set(Object.values(routes.routes ?? {}).map((route) => route?.agent).filter(Boolean));
+    for (const agent of SUPPORTED_AGENTS) if (used.has(agent)) commands.push(agent);
+  }
+  return commands;
 }
 
 // flowctl 全程只认 HOME（routesFilePath、install、技能目录），Windows 的 USERPROFILE 不被识别；
@@ -220,6 +231,19 @@ export function judgeCredentialHelper({ origin, helper } = {}) {
   return String(helper ?? "").trim()
     ? ok("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 有 credential helper`)
     : warn("credential-helper", `git 对 ${trimmed.replace(/^https:\/\/[^/@]+@/, "https://")} 没有 credential helper`, "run: gh auth setup-git");
+}
+
+export function judgeGh({ kind, installed, loggedIn } = {}) {
+  if (kind !== "github") {
+    const summary = kind === undefined || kind === null
+      ? "先选 Tracker；只有 GitHub Tracker 需要 gh"
+      : "文件 Tracker 不需要 gh";
+    return skip("gh", summary);
+  }
+  if (!installed) return fail("gh", "gh CLI 不可用（未安装或查询超时）", "安装 GitHub CLI 后 gh auth login");
+  return loggedIn
+    ? ok("gh", "gh 已安装且已登录")
+    : fail("gh", "gh 已安装但未登录", "gh auth login，然后 gh auth setup-git");
 }
 
 export function judgeTracker(setting) {
@@ -364,13 +388,28 @@ async function mattpocockSource() {
 
 async function collectResults() {
   const results = [];
+  let routes = null;
+  let routeResult;
+  try {
+    const text = await fs.readFile(routesPath(), "utf8");
+    routes = parseRoutes(text);
+    routeResult = judgeRoutes({ routes });
+  } catch (error) {
+    routeResult = judgeRoutes({ error: error.message });
+  }
+  const trackerSetting = await readTrackerSetting({
+    cwd: process.cwd(),
+    git: async (args, options = {}) => run("git", args, options)?.stdout ?? "",
+  });
   results.push(judgePlatform(process.platform, os.release()));
   results.push(judgeNodeVersion(process.version));
   const homeWarning = judgeHomeEnv(process.platform, Boolean(process.env.HOME));
   if (homeWarning !== null) results.push(homeWarning);
   if (isWsl(process.platform, os.release())) {
     const paths = {};
-    for (const command of ["codex", "node", "gh", "git"]) paths[command] = commandPath(command);
+    for (const command of wslPathCommands({ trackerKind: trackerSetting?.kind, routes })) {
+      paths[command] = commandPath(command);
+    }
     results.push(...judgeWslCommandPaths(process.platform, os.release(), paths));
   }
 
@@ -384,30 +423,27 @@ async function collectResults() {
     if (missing.length > 0)
       results.push(fail("git", `git 身份未配置：缺 ${missing.join("、")}`, "git config --global user.name <名字>；user.email 同理"));
     else results.push(ok("git", `身份 ${name} <${email}>`));
-    const origin = run("git", ["remote", "get-url", "origin"], { cwd: REPO_ROOT })?.stdout ?? "";
-    const helper =
-      origin.trim() === ""
-        ? ""
-        : run("git", ["config", "--get-urlmatch", "credential.helper", origin.trim()], { cwd: REPO_ROOT })?.stdout ?? "";
-    const credential = judgeCredentialHelper({ origin, helper });
-    if (credential !== null) results.push(credential);
+    if (trackerSetting?.kind === "github") {
+      const origin = run("git", ["remote", "get-url", "origin"], { cwd: REPO_ROOT })?.stdout ?? "";
+      const helper =
+        origin.trim() === ""
+          ? ""
+          : run("git", ["config", "--get-urlmatch", "credential.helper", origin.trim()], {
+              cwd: REPO_ROOT,
+            })?.stdout ?? "";
+      const credential = judgeCredentialHelper({ origin, helper });
+      if (credential !== null) results.push(credential);
+    }
   }
 
-  results.push(judgeTracker(await readTrackerSetting({
-    cwd: process.cwd(),
-    git: async (args, options = {}) => run("git", args, options)?.stdout ?? "",
-  })));
-
-  if (run("gh", ["--version"]) === null)
-    results.push(fail("gh", "gh CLI 不可用（未安装或查询超时）", "安装 GitHub CLI 后 gh auth login"));
-  else {
-    const auth = run("gh", ["auth", "status"]);
-    results.push(
-      auth !== null && auth.code === 0
-        ? ok("gh", "gh 已安装且已登录")
-        : fail("gh", "gh 已安装但未登录", "gh auth login，然后 gh auth setup-git"),
-    );
+  results.push(judgeTracker(trackerSetting));
+  let ghInstalled = false;
+  let ghLoggedIn = false;
+  if (trackerSetting?.kind === "github") {
+    ghInstalled = run("gh", ["--version"]) !== null;
+    if (ghInstalled) ghLoggedIn = run("gh", ["auth", "status"])?.code === 0;
   }
+  results.push(judgeGh({ kind: trackerSetting?.kind, installed: ghInstalled, loggedIn: ghLoggedIn }));
 
   const orcaProbe = run("orca", ["agent", "installed", "--json"]);
   const orcaOk = orcaProbe !== null && orcaProbe.code === 0;
@@ -415,7 +451,7 @@ async function collectResults() {
   else {
     const wslHint = existsSync(path.join(flowctlHome(), ".orca", "cli", "bin", "orca"))
       ? "检测到 ~/.orca/cli/bin/orca：export PATH=\"$HOME/.orca/cli/bin:$PATH\" 后重试"
-      : "安装 Orca 应用并启动（WSL 路线见 README “Windows (WSL2)”）";
+      : "安装 Orca 应用并启动（WSL 路线见 docs/setup/windows.md）";
     results.push(warn("orca", "orca 不在 PATH 或未运行", wslHint));
   }
 
@@ -430,14 +466,7 @@ async function collectResults() {
     results.push(fail("mattpocock", `缺 mattpocock 技能：${missingSkills.join("、")}`, "在 orca-workflow 仓库根目录运行 ./install.sh"));
   else results.push(ok("mattpocock", `${MATTPCCOCK_SKILLS.length} 个 mattpocock 技能都在位`));
 
-  let routes = null;
-  try {
-    const text = await fs.readFile(routesPath(), "utf8");
-    routes = parseRoutes(text);
-    results.push(judgeRoutes({ routes }));
-  } catch (error) {
-    results.push(judgeRoutes({ error: error.message }));
-  }
+  results.push(routeResult);
 
   if (routes === null) {
     // Route 表读不到时无法知道要核对哪些模型和接入。

@@ -193,6 +193,7 @@ orca plugin install allanpk716/flow-orca-plugin --json
 | 症状 | 处理 |
 |---|---|
 | 反复出现 429 或「已达到速率限制」 | 同一个 key 的并发太高。运行 `routes set max_workers 1`，或把部分 Stage 换到另一家厂商；停住的会话里输入「继续」 |
+| 安装员自己因 429 中断退出 | 过一会儿在同一个会话里输入「继续」；每一步都可以重复执行 |
 | 找不到 `orca` | 第 3 步还没完成，或主机没有连接 |
 | Orca 显示 WSL 主机未连接 | 设置 → 远程主机，点「连接」；提示版本过旧时点「立即更新」 |
 | 下载 Node 或 npm 包失败 | bootstrap 会自动换 npmmirror 重试；仍失败就检查代理 |

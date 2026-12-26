@@ -149,3 +149,22 @@ CRLF、路径分隔符、测试里的 POSIX 假二进制，以及文件 Tracker 
 `An orcad (pid …) is running in this distro but is not the recorded one`。原因是 12-21 手工部署的
 `orcad-1.4.316` 与 Orca 记录的 `orcad-active.json`（0.1.0）不一致；需要结束该 orcad 后在设置→远程主机里
 重新连接。
+
+### 2026-12-26（从零安装：GLM 讨论、DeepSeek 实现，由 agent 自动完成）
+
+两台机器先卸载旧的 flow、技能、Route table 和插件，再把 Orca for Windows 从 1.4.316 升到 1.4.323，在新建的 `Ubuntu-flow`（Ubuntu 24.04）发行版里从零安装。支持范围不变。
+
+| 机器 | Windows | 文档 | 安装员 | 结论 |
+|---|---|---|---|---|
+| NUC10 | Windows 11 | v1.6.1 的方案 A | 人工准备 WSL 后，由 WSL 里的 Pi（glm-5.3）执行 | 能装完，但暴露下列问题；修 Pi 重试后 Flow 从启动跑到本地合并 |
+| train3060 | Windows 10 22H2 | 新的 `docs/setup/windows.md` | Windows 侧的 codex（glm-5.3），只给文末那段 prompt | 没有返工地装完，约 10 分钟，只在输入 key 时停下；doctor 0 fail，冒烟全过，插件 running。安装员自己 3 次因智谱 429 退出，每次发「继续」后接着做（不计入时间的前两次发生在动手之前） |
+
+NUC10 上发现、本次修掉的问题：
+
+- 旧文档没有 Windows 从零路线：建 WSL 用户、加 Orca 主机、非交互 shell 的 PATH 都没写清。全新 WSL 里 `pi`、`npm`、`codex` 会命中 `/mnt/c` 下的 Windows 版。现在由 `scripts/wsl-bootstrap.sh` 处理。
+- Pi 里的 GLM 常把 `/skill:flow <需求>` 当成直接写代码的指令。同一段需求各跑 8 次，旧 SKILL.md 有 2 次启动 Flow、5 次直接改代码；改写开头后 7 次启动、0 次改代码。
+- 文件 Tracker 的 Worker 收到的是 `/flow issue show N`，它不是 shell 命令。DeepSeek 用 `find / -name flow` 去找，在 WSL 里扫 `/mnt/c`，卡了 4 分钟以上，由人结束该进程后才继续。模板改为给出完整的 flowctl 命令。
+- 智谱 429（code 1302）时 Pi 默认重试 3 次就停，Coordinator 静默卡住。bootstrap 把重试调到 10 次。
+- `./install.sh` 缺 mattpocock-skills 会失败；文件 Tracker 下 doctor 仍因 gh 未登录而报 fail。
+
+仍然需要人做：装好并登录 Orca、首次安装 WSL 时的 UAC 与重启、输入 API key。Orca 里添加 WSL 主机没有 CLI；train3060 上 agent 用 `orca computer` 代点成功。首次安装 WSL 的提权与重启路径没有实测，两台机器都已有 WSL。

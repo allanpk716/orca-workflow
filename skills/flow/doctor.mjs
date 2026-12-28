@@ -265,9 +265,9 @@ export function judgeUpstream(upstream, source) {
     return warn("upstream", "UPSTREAM 文件缺失或没有 gitCommitSha", "从完整的 orca-workflow 仓库运行 doctor；不影响其他检查");
   const pin = `${upstream.sha.slice(0, 7)}${upstream.version ? ` / ${upstream.version}` : ""}`;
   if (source === null)
-    return warn("upstream", "找不到 mattpocock-skills 来源（插件注册表与 checkout 均无）", "参照 README 安装 mattpocock 来源；不影响其他检查");
+    return warn("upstream", "找不到 mattpocock-skills 来源（插件注册表与 checkout 均无）", "参照 docs/setup/manual-install.md 第 10 步安装 mattpocock 来源；不影响其他检查");
   if (source.sha === null)
-    return warn("upstream", `mattpocock-skills（${source.kind}）取不到版本号`, "不影响使用；参照 README 重装 mattpocock 来源");
+    return warn("upstream", `mattpocock-skills（${source.kind}）取不到版本号`, "不影响使用；参照 docs/setup/manual-install.md 第 10 步重装");
   const shaOk = source.sha === upstream.sha;
   const versionOk = source.version === null || source.version === upstream.version;
   if (shaOk && versionOk) return ok("upstream", `mattpocock-skills（${source.kind}）与 UPSTREAM 一致（${pin}）`);
@@ -275,7 +275,7 @@ export function judgeUpstream(upstream, source) {
     shaOk ? null : `在 ${source.sha.slice(0, 7)}`,
     versionOk ? null : `version ${source.version} ≠ ${upstream.version ?? "?"}`,
   ].filter(Boolean).join("，");
-  return warn("upstream", `mattpocock-skills（${source.kind}）${detail}，UPSTREAM 固定 ${pin}`, "按 README 对齐 UPSTREAM；不一致仅警告");
+  return warn("upstream", `mattpocock-skills（${source.kind}）${detail}，UPSTREAM 固定 ${pin}`, "按 docs/setup/manual-install.md 第 10 步对齐 UPSTREAM；不一致仅警告");
 }
 
 export function doctorExitCode(results) {

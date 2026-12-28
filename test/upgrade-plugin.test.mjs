@@ -642,10 +642,10 @@ test("flowctl plugin rejects wrong subcommands and flags", async () => {
   }
 });
 
-test("SKILL.md, help.md and README document the plugin commands and approval rule", async () => {
+test("SKILL.md, help.md and usage.md document the plugin commands and approval rule", async () => {
   const skill = await fs.readFile(new URL("../skills/flow/SKILL.md", import.meta.url), "utf8");
   const help = await fs.readFile(new URL("../skills/flow/help.md", import.meta.url), "utf8");
-  const readme = await fs.readFile(new URL("../README.md", import.meta.url), "utf8");
+  const readme = await fs.readFile(new URL("../docs/usage.md", import.meta.url), "utf8");
 
   const entry = (prefix) => {
     const lines = skill.split("\n");

@@ -960,9 +960,9 @@ test("collectStatus still cleans up a merged Flow and reports the result", async
   ]);
 });
 
-test("skill and README document numbered execution and the recommended workflow", () => {
+test("skill and usage.md document numbered execution and the recommended workflow", () => {
   const skill = readFileSync(new URL("../skills/flow/SKILL.md", import.meta.url), "utf8");
-  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const readme = readFileSync(new URL("../docs/usage.md", import.meta.url), "utf8");
   assert.match(skill, /show the Next steps list/);
   assert.match(skill, /execute the\s+command shown on that exact numbered line/);
   assert.match(skill, /flowctl\.mjs switch <handle>/);

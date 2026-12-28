@@ -50,7 +50,7 @@ nvm install 22
 node --version    # must print v22 or later
 ```
 
-WSL 可以改为运行 `bash scripts/wsl-bootstrap.sh --tracker files`：它装 Node 22 和 Pi，并写好非交互 shell 的 PATH。nvm 官方脚本只写 `~/.bashrc`，Ubuntu 的非交互 shell 会提前退出，仍然可能用到 `/mnt/c` 下的 Windows 版 `node` / `pi`。
+macOS 和 WSL 都可以改为运行 `bash scripts/bootstrap.sh --tracker files --agents pi`：它装 Node 22 和所选 agent（`pi`、`claude`、`codex`），并写好非交互 shell 的 PATH。nvm 官方脚本只写 `~/.bashrc`，Ubuntu 的非交互 shell 会提前退出，仍然可能用到 `/mnt/c` 下的 Windows 版 `node` / `pi`。
 
 ### Step 5. [人工] 确定 Route 方案
 
@@ -285,7 +285,7 @@ git config core.hooksPath .githooks
 node skills/flow/flowctl.mjs routes init <preset> [--codex-model <id>]
 ```
 
-`install.sh` 幂等，会创建 `~/.claude/skills/flow`、`~/.agents/skills/flow` 和选定 mattpocock-skills 源的用户级 symlink。它不创建 Route table；缺失时打印 Step 5 的决策和 `routes init` 后备命令。`routes show` 已有表时跳过。TTY 下它还会询问默认 Tracker：推荐 File tracker，也可选 GitHub 或跳过；详见 README 的「File tracker (no GitHub)」。
+`install.sh` 幂等，会创建 `~/.claude/skills/flow`、`~/.agents/skills/flow` 和选定 mattpocock-skills 源的用户级 symlink。它不创建 Route table；缺失时打印 Step 5 的决策和 `routes init` 后备命令。`routes show` 已有表时跳过。TTY 下它还会询问默认 Tracker：推荐 File tracker，也可选 GitHub 或跳过；详见[使用手册](../usage.md)的「File tracker (no GitHub)」。
 
 ### Step 16. [agent] 运行环境检查与真实冒烟
 

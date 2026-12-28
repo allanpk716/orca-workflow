@@ -14,15 +14,14 @@ function markdownLinks(text) {
     .filter((target) => target !== "" && target !== "#");
 }
 
-test("README setup table links to existing files", async () => {
+test("README links to existing files", async () => {
   const readme = await fs.readFile(path.join(repoRoot, "README.md"), "utf8");
-  const section = readme.match(/## 开始使用\n\n([\s\S]*?)\n## /)?.[1];
-  assert.ok(section, "README must have a 开始使用 section");
-  const links = markdownLinks(section);
+  assert.match(readme, /raw\.githubusercontent\.com\/allanpk716\/orca-workflow\/main\/docs\/setup\/agent-install\.md/);
+  const links = markdownLinks(readme);
 
-  assert.ok(links.length >= 3, "README setup table must contain file links");
+  assert.ok(links.length >= 3, "README must contain file links");
   for (const link of links) {
-    const target = path.resolve(repoRoot, link);
+    const target = path.resolve(repoRoot, link.split("#")[0]);
     await assert.doesNotReject(fs.stat(target), `README setup link must exist: ${link}`);
   }
 });
@@ -36,6 +35,7 @@ test("all relative links in setup docs point to existing files", async () => {
     documents.sort(),
     [
       "README.md",
+      "agent-install.md",
       "manual-install.md",
       "new-user-pi.md",
       "providers.md",
@@ -49,7 +49,7 @@ test("all relative links in setup docs point to existing files", async () => {
   for (const name of documents) {
     const text = await fs.readFile(path.join(setupDirectory, name), "utf8");
     for (const link of markdownLinks(text)) {
-      const target = path.resolve(setupDirectory, link);
+      const target = path.resolve(setupDirectory, link.split("#")[0]);
       await assert.doesNotReject(fs.stat(target), `${name} link must exist: ${link}`);
     }
   }

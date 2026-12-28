@@ -1661,11 +1661,11 @@ test("runWait still returns orchestration messages while globally queued", async
   ]);
 });
 
-test("Coordinator, help, and README document the Worker limit and its limitations", async () => {
+test("Coordinator, help, and usage.md document the Worker limit and its limitations", async () => {
   const read = (file) => fs.readFile(new URL(`../${file}`, import.meta.url), "utf8");
   const coordinator = await read("skills/flow/coordinator.md");
   const help = await read("skills/flow/help.md");
-  const readme = await read("README.md");
+  const readme = await read("docs/usage.md");
 
   assert.match(coordinator, /global_worker_limit/);
   assert.match(coordinator, /returns `queued`/);

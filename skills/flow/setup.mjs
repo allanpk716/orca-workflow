@@ -1016,6 +1016,7 @@ export async function verifySetup({
   smoke = false,
   orca = callOrca,
   run = runProcess,
+  env = process.env,
 } = {}) {
   const text = await fs.readFile(routesFile, "utf8");
   const routes = parseRoutes(text);
@@ -1049,7 +1050,7 @@ export async function verifySetup({
     );
   }
   if (usedAgents.includes("dsh")) backends.push(judgeDshBackend(true));
-  const smokeResults = smoke ? await smokeChecks(usedAgents, routes, catalog, run) : [];
+  const smokeResults = smoke ? await smokeChecks(routes, catalog, run, env) : [];
   const ok = checks.every((check) => check.status === "ok") && smokeResults.every((check) => check.status === "ok");
   return { ok, routesFile, routes: routes.routes, checks, backends, smoke: smokeResults };
 }
@@ -1087,12 +1088,14 @@ function claudeRecipeChecks(models) {
   });
 }
 
-async function smokeChecks(usedAgents, routes, catalog, run) {
+async function smokeChecks(routes, catalog, run, env) {
   const unique = new Map();
   for (const stage of ROUTE_STAGES) {
     const route = routes.routes[stage];
-    if (route.agent === "codex" || route.agent === "pi") unique.set(`${route.agent}/${route.model}`, route);
+    unique.set(`${route.agent}/${route.model}`, route);
   }
+  const claudeModels = catalog.agents.find((agent) => agent.id === "claude")?.models ?? [];
+  const mappings = claudeAliasMappings(claudeModels);
   const checks = [];
   for (const route of unique.values()) {
     if (route.agent === "codex") {
@@ -1102,14 +1105,155 @@ async function smokeChecks(usedAgents, routes, catalog, run) {
         { timeoutMs: 120_000 },
       );
       checks.push(smokeCheck(route, result, "运行 flowctl setup codex --provider <id> 后把 key 填好"));
-    } else {
+    } else if (route.agent === "pi") {
       const result = await run("pi", ["-p", "--no-session", "--no-tools", "--model", route.model, "只回复 ok"], {
         timeoutMs: 120_000,
       });
       checks.push(smokeCheck(route, result, "运行 flowctl setup pi --provider <id>，按提示登录"));
+    } else if (route.agent === "claude") {
+      checks.push(await smokeClaudeCheck(route, mappings, run, env));
+    } else {
+      checks.push({
+        stage: "smoke",
+        route,
+        status: "untested",
+        summary: `${route.agent}/${route.model} 未测：flow 未驱动 dsh`,
+        fix: "在 Orca 里新开一个 dsh 会话，选该模型并发一句话确认",
+      });
     }
   }
   return checks;
+}
+
+async function smokeClaudeCheck(route, mappings, run, env) {
+  const result = await run(
+    "claude",
+    [
+      "-p",
+      "只回复 ok",
+      "--model",
+      route.model,
+      "--output-format",
+      "json",
+      "--no-session-persistence",
+      "--safe-mode",
+      "--tools",
+      "",
+    ],
+    { timeoutMs: 120_000, env: claudeSmokeEnv(mappings, env) },
+  );
+  const json = claudeResultJson(result);
+  const success =
+    result.error === null && result.code === 0 && json !== null && json.is_error === false;
+  const usedModels = Object.keys(json?.modelUsage ?? {});
+  if (Object.keys(mappings).length === 0) return officialClaudeCheck(route, result, json, success, usedModels);
+  return thirdPartyClaudeCheck(route, mappings, result, json, success, usedModels, env);
+}
+
+function officialClaudeCheck(route, result, json, success, usedModels) {
+  if (!success)
+    return claudeSmokeResult(route, "fail", claudeFailureReason(result, json), "在终端运行 claude 并执行 /login 重新登录，再重跑");
+  if (usedModels.some((model) => model.toLowerCase().startsWith("claude-")))
+    return claudeSmokeResult(route, "ok");
+  const models = usedModels.join(", ") || "无";
+  return claudeSmokeResult(
+    route,
+    "untested",
+    `modelUsage 不含 claude-* 模型（实际：${models}）`,
+    claudeManualFix(route),
+  );
+}
+
+function thirdPartyClaudeCheck(route, mappings, result, json, success, usedModels, env) {
+  const expected = mappings[route.model] ?? route.model;
+  if (success) {
+    const matched = usedModels.some((model) => normalizeClaudeModel(model) === normalizeClaudeModel(expected));
+    if (matched) return claudeSmokeResult(route, "ok");
+    const models = usedModels.join(", ") || "无";
+    return claudeSmokeResult(route, "untested", `modelUsage 不含 ${expected}（实际：${models}）`, claudeManualFix(route));
+  }
+  const envKey = `ANTHROPIC_DEFAULT_${route.model.toUpperCase()}_MODEL`;
+  const sameEnv = normalizeClaudeModel(env?.[envKey]) === normalizeClaudeModel(expected);
+  if (!sameEnv)
+    return claudeSmokeResult(route, "untested", claudeFailureReason(result, json), claudeManualFix(route));
+  return claudeSmokeResult(
+    route,
+    "fail",
+    claudeFailureReason(result, json),
+    "检查 Orca 设置 → Agents → Claude 的环境变量（地址、key、模型）",
+  );
+}
+
+function claudeSmokeResult(route, status, reason = "", fix) {
+  const safeReason = reason === "" ? "" : `：${smokeText(reason)}`;
+  const summary =
+    status === "ok"
+      ? `${route.agent}/${route.model} 冒烟通过`
+      : status === "fail"
+        ? `${route.agent}/${route.model} 冒烟失败${safeReason}`
+        : `${route.agent}/${route.model} 未测${safeReason}`;
+  return { stage: "smoke", route, status, summary, fix };
+}
+
+function claudeManualFix(route) {
+  return `当前终端没有 Orca 设置里的 Claude 环境变量，请在 Orca 里新开一个 Claude Code 会话，用 /model ${route.model} 选中该模型并发一句话，能正常回复才算通过`;
+}
+
+function claudeFailureReason(result, json) {
+  if (result?.error !== null && result?.error !== undefined) return smokeText(result.error.message);
+  if (typeof json?.result === "string" && json.result !== "") return smokeText(json.result);
+  return smokeFailureDetail({
+    ...result,
+    stdout: withoutJsonLines(result?.stdout),
+    stderr: withoutJsonLines(result?.stderr),
+  });
+}
+
+function withoutJsonLines(text) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("{"))
+    .join("\n");
+}
+
+function claudeResultJson(result) {
+  const lines = `${result?.stdout ?? ""}\n${result?.stderr ?? ""}`.split(/\r?\n/);
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed !== null && typeof parsed === "object" && ("is_error" in parsed || "modelUsage" in parsed))
+        return parsed;
+    } catch {
+      // JSON 前后可能混有非 JSON 行；继续找结果行。
+    }
+  }
+  return null;
+}
+
+function claudeSmokeEnv(mappings, env) {
+  if (Object.keys(mappings).length !== 0) return env;
+  if (String(env?.ANTHROPIC_BASE_URL ?? "").trim() === "") return env;
+  const childEnv = { ...env };
+  for (const key of Object.keys(childEnv)) if (isOfficialClaudeEnv(key)) delete childEnv[key];
+  return childEnv;
+}
+
+function isOfficialClaudeEnv(key) {
+  return key === "ANTHROPIC_BASE_URL" ||
+    key === "ANTHROPIC_AUTH_TOKEN" ||
+    key === "ANTHROPIC_API_KEY" ||
+    key === "ANTHROPIC_MODEL" ||
+    (key.startsWith("ANTHROPIC_DEFAULT_") && key.endsWith("_MODEL"));
+}
+
+function normalizeClaudeModel(model) {
+  return String(model ?? "").trim().toLowerCase().replace(/\[[^\]]*\]$/, "");
+}
+
+function smokeText(text) {
+  return truncate(redactLongTokens(text), 160);
 }
 
 function smokeCheck(route, result, fix) {
@@ -1467,14 +1611,19 @@ function renderPlan(plan) {
   return lines.join("\n");
 }
 
-function renderVerify(result) {
+export function renderVerify(result) {
   const lines = result.checks.map((check) => {
     const status = check.status === "ok" ? "ok" : "fail";
     const fix = check.fix ? `；修法：${check.fix}` : "";
     return `${status} ${check.summary}${fix}`;
   });
   for (const backend of result.backends) lines.push(backend.summary);
-  for (const check of result.smoke) lines.push(`${check.status === "ok" ? "ok" : "fail"} ${check.summary}`);
+  for (const check of result.smoke) {
+    const status = check.status === "ok" ? "ok" : check.status === "fail" ? "fail" : "未测";
+    const summary = check.status === "untested" ? check.summary.replace(" 未测：", "：") : check.summary;
+    const fix = check.fix ? `；修法：${check.fix}` : "";
+    lines.push(`${status} ${summary}${fix}`);
+  }
   return lines.join("\n");
 }
 

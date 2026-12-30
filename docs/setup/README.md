@@ -28,7 +28,7 @@
 | `setup claude --provider <id> [--json]` | agent | 只打印要粘贴到 Orca 设置的环境变量，不直接修改 Orca |
 | `setup pi --provider <id> [--json]` | agent | 打印 Pi 登录步骤；真实 key 由人在终端输入 |
 | `setup routes --accounts <ids> [--write] [--json]` | agent | 生成推荐 Route table；`--write` 前会校验 |
-| `setup verify [--smoke] [--json]` | agent | 检查配置；`--smoke` 对每条 Route 发真实请求 |
+| `setup verify [--smoke] [--json]` | agent | 检查配置；`--smoke` 对 Route 用到的每个模型发真实请求，测不到的显示「未测」 |
 
 命令要在 orca-workflow 仓库目录运行，表里省略了前面的 `node skills/flow/flowctl.mjs`。
 

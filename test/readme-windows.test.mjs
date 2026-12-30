@@ -46,7 +46,7 @@ async function readManual() {
 }
 
 async function readFileTrackerSection() {
-  const readme = await readFile("README.md");
+  const readme = await readFile("docs/usage.md");
   const fileTrackerSection = readme.match(/## File tracker \(no GitHub\)\n\n([\s\S]*?)\n## Recommended workflow/)?.[1];
   assert.ok(fileTrackerSection, "README must have a File tracker section");
   return fileTrackerSection;

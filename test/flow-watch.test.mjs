@@ -829,9 +829,9 @@ test("stop watch closes every fixed-title tab, or says when there is none", asyn
   assert.deepEqual(await stopWatch(empty), ["没有 Watch 标签页"]);
 });
 
-test("SKILL.md and README document Watch", () => {
+test("SKILL.md and usage.md document Watch", () => {
   const skill = readFileSync(new URL("../skills/flow/SKILL.md", import.meta.url), "utf8");
-  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const readme = readFileSync(new URL("../docs/usage.md", import.meta.url), "utf8");
   assert.match(skill, /\/flow watch/);
   assert.match(skill, /\/flow stop watch/);
   assert.match(skill, /watch_interval/);

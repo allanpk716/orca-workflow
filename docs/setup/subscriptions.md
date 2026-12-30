@@ -2,6 +2,10 @@
 
 这篇给已有 Claude Code 或 Codex 官方订阅的用户：让订阅承担判断或实现，把 GLM 等第三方 key 交给 Pi 或另一个插槽，避免把订阅额度浪费在低价值 Stage。
 
+## 怎么装
+
+照[项目 README](../../README.md#安装)做，账号里写清有哪些订阅和 key，例如「Claude Code 订阅、GLM Coding Plan 国内版」。下面说明各种组合怎么分工，以及你要亲自做的事。
+
 ## 关键限制
 
 claude 和 codex 各自整个插槽只能接一家厂商：
@@ -43,10 +47,6 @@ diagnose    = claude / opus / high
 4. 如果把 GLM 接到 codex：让 agent 运行 `setup codex --provider glm`，然后人把 `~/.codex/config.toml` 里的 `<API_KEY>` 换成真实 key。
 5. 如果把 GLM 接到 Pi：人在终端运行 `pi auth login zai-coding-cn --api-key`。
 
-可直接粘贴的 prompt：
-
-> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和 docs/setup/subscriptions.md 的 B1 方案。我有 Claude Code 官方订阅，另有 GLM key；claude 必须保持官方订阅。clone 后运行 `./install.sh`，先 `setup plan --accounts anthropic,glm --json`，再逐条执行。第三方 key 由我自己输入，不要让我贴进对话。最后跑 doctor、`setup verify --smoke`，并在 <目标仓库> 跑 preflight。
-
 ## B2：Claude Code 订阅 + Codex（ChatGPT）订阅 + GLM key
 
 claude 保持官方；codex 用 ChatGPT 订阅，运行 `codex login` 登录；Pi 接 GLM。setup 对 `--accounts anthropic,openai,glm` 的推荐：
@@ -70,10 +70,6 @@ diagnose    = claude / opus / high
 5. Pi：在终端运行 `pi auth login zai-coding-cn --api-key` 输入 GLM key。
 
 注意：codex 原来接 GLM 时，`setup codex --provider openai` 会把顶层 `model_provider` 切到 `openai`，并注释掉指向 GLM 目录的 `model_catalog_json`（该目录会整体替换 codex 内置目录）。改前先备份；原 `[model_providers.zhipu]` 表会保留，之后可以改回。
-
-可直接粘贴的 prompt：
-
-> 请安装并配置 orca-workflow：https://github.com/allanpk716/orca-workflow 。先读 docs/setup/README.md 和 docs/setup/subscriptions.md 的 B2 方案。我有 Claude Code 官方订阅、Codex ChatGPT 订阅和 GLM key；claude、codex 都必须保持官方订阅，GLM 交给 pi。codex 如仍接着 GLM，请先用 `setup codex --provider openai` 切回官方并保留备份，然后提示我用 `codex login` 登录。clone 后运行 `./install.sh`，先 `setup plan --accounts anthropic,openai,glm --json`，再逐条执行。key 由我自己输入。最后跑 doctor、`setup verify --smoke`，并在 <目标仓库> 跑 preflight。
 
 ## B3：只有 Claude Code 和 Codex 订阅
 

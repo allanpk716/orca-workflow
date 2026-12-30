@@ -156,7 +156,7 @@ Start-Process wsl -ArgumentList "-d $D --cd ~ --exec bash -lic `"claude`""      
 Start-Process wsl -ArgumentList "-d $D --cd ~ --exec bash -lic `"codex login; read -p done`""     # Codex 订阅
 ```
 
-然后运行 `setup plan`。先看输出的 `assignment`：用户的每个账号都要分到 agent，少了一个说明对应的 agent 没装上，回到第 2 步。再执行里面 `actor` 为 `flow` 的步骤（写入 Route 的那一步留到第 5 步）：
+然后运行 `setup plan`。先看输出的 `warnings`：应为空数组；有内容，说明某个账号缺对应的 agent，按里面的 `command` 回到第 2 步装好，再重跑。再执行里面 `actor` 为 `flow` 的步骤（写入 Route 的那一步留到第 5 步）：
 
 ```powershell
 wsl -d $D --cd ~/orca-workflow --exec bash -lc "node skills/flow/flowctl.mjs setup plan --accounts $ACC --json"

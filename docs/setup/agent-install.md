@@ -97,7 +97,7 @@ node skills/flow/flowctl.mjs setup plan --accounts <anthropic,glm> --json
 
 按 `steps` 的顺序做。`actor` 是 `flow` 的你执行，`human` 的请用户做，`done` 的跳过。写入 Route 的那一步留到第 4 步。
 
-检查：输出的 `assignment` 里，用户的每个账号都分到了 agent。少了一个，说明对应的 agent 没装上，回到第 2 步。不处理的话，它会被别的模型悄悄顶替。
+检查：输出的 `warnings` 是空数组。有内容，说明某个账号没用上：每条写明是哪个账号（`provider`）、缺哪个 agent（`agent`）和安装命令（`command`）。回到第 2 步装好，再重跑本命令。不处理的话，这个账号的模型不会出现在 Route 里，各阶段由其他账号承担。
 
 请用户做的时候，让用户**打开一个新的终端窗口**，运行对应的命令：
 

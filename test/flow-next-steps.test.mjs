@@ -29,6 +29,7 @@ const runList = json("orca-run-list-flow.json"), runShow = json("orca-run-show-f
 const terminalList = json("orca-terminal-list-flow.json");
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-next-steps-state-"));
 process.env.XDG_STATE_HOME = testState;
+process.env.FLOW_TEMP_ROOT = path.join(testState, "flow-temp");
 
 function issue(number, overrides = {}) {
   return {

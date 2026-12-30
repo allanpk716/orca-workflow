@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 
 import { filesTracker } from "../skills/flow/tracker-files.mjs";
 import { createTracker } from "../skills/flow/tracker.mjs";
+import { flowTempPaths } from "../skills/flow/state.mjs";
 import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 import {
   MATTPCCOCK_SKILLS,
@@ -36,6 +37,7 @@ const flowctlPath = fileURLToPath(new URL("../skills/flow/flowctl.mjs", import.m
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-file-state-"));
 process.env.XDG_STATE_HOME = testState;
+process.env.FLOW_TEMP_ROOT = path.join(testState, "flow-temp");
 
 async function git(args, cwd) {
   // statusModel 的版本检查不走网络（#161）：ls-remote 一律返回空 tag 列表。
@@ -1521,6 +1523,15 @@ test("file mode rebase dispatch fetches the base branch with an origin and never
     assert.match(spec, /git fetch origin main/);
     assert.match(spec, /git rebase main/);
     assert.doesNotMatch(spec, /git rebase origin\/main/);
+    assert.match(spec, /Temporary directory rules:/);
+    assert.match(spec, /Do not delete any temporary file or directory/);
+    const { dispatchDir } = flowTempPaths({
+      checkout: realpathSync(root),
+      flowId: 1,
+      dispatchName: "pr attempt=1 rebase",
+    });
+    assert.match(spec, new RegExp(dispatchDir.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal((await fs.stat(dispatchDir)).mode & 0o777, 0o700);
     assert.equal(calls.some((call) => call.startsWith("push")), false);
     assert.doesNotMatch(stderr, /unexpected gh call/);
   } finally {

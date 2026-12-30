@@ -15,6 +15,7 @@ import {
   mergeModelsCatalog,
   piStatus,
   planSetup,
+  renderPlan,
   renderDetect,
   renderVerify,
   verifySetup,
@@ -228,6 +229,106 @@ test("plan uses Claude for every Stage when Anthropic is the only account", () =
   for (const stage of ["design", "implement", "review", "diagnose"]) {
     assert.deepEqual(plan.routes[stage], { agent: "claude", model: "opus", effort: "high" });
   }
+});
+
+test("plan warns when an Anthropic or OpenAI account has no matching agent", () => {
+  const providers = loadProviders();
+  const anthropic = planSetup({
+    accounts: ["anthropic", "glm"],
+    detection: { installedAgents: ["pi"], piReal: true },
+    providers,
+    catalog,
+  });
+  assert.deepEqual(anthropic.unassigned, ["anthropic"]);
+  assert.deepEqual(anthropic.warnings, [{
+    provider: "anthropic",
+    agent: "claude",
+    message: "Anthropic 账号没用上：Orca 没检测到 claude，推荐 Route 里不会有它的模型。装好 claude 后重跑 setup plan",
+    command: "npm install -g @anthropic-ai/claude-code@latest",
+  }]);
+  assert.deepEqual(anthropic.assignment.pi, [{ provider: "glm" }]);
+  assert.equal(anthropic.routes.design.agent, "pi");
+  assert.deepEqual(anthropic.steps.find((step) => step.provider === "anthropic"), {
+    actor: "human",
+    agent: null,
+    provider: "anthropic",
+    summary: "Anthropic 账号没用上：Orca 没检测到 claude，推荐 Route 里不会有它的模型。装好 claude 后重跑 setup plan",
+    command: "npm install -g @anthropic-ai/claude-code@latest",
+  });
+  const anthropicPlanText = renderPlan(anthropic);
+  assert.match(anthropicPlanText, /^警告：$/m);
+  assert.match(anthropicPlanText, /^- Anthropic 账号没用上：Orca 没检测到 claude[^\n]*$/m);
+  assert.match(anthropicPlanText, /npm install -g @anthropic-ai\/claude-code@latest/);
+
+  const openai = planSetup({
+    accounts: ["openai", "glm"],
+    detection: { installedAgents: ["pi"], piReal: true },
+    providers,
+    catalog,
+  });
+  assert.deepEqual(openai.unassigned, ["openai"]);
+  assert.deepEqual(openai.warnings, [{
+    provider: "openai",
+    agent: "codex",
+    message: "OpenAI 账号没用上：Orca 没检测到 codex，推荐 Route 里不会有它的模型。装好 codex 后重跑 setup plan",
+    command: "npm install -g @openai/codex",
+  }]);
+  assert.equal(openai.routes.design.agent, "pi");
+  assert.match(renderPlan(openai), /^警告：\n- OpenAI 账号没用上[^\n]*codex[^\n]*npm install -g @openai\/codex$/m);
+
+  const complete = planSetup({
+    accounts: ["anthropic", "openai", "glm"],
+    detection: { installedAgents: ["claude", "codex", "pi"], piReal: true },
+    providers,
+    catalog,
+  });
+  assert.deepEqual(complete.unassigned, []);
+  assert.deepEqual(complete.warnings, []);
+  assert.ok(!renderPlan(complete).includes("警告"));
+});
+
+test("plan throws with install commands when no account can be assigned", () => {
+  let error;
+  try {
+    planSetup({
+      accounts: ["anthropic"],
+      detection: { installedAgents: [], piReal: false },
+      providers: loadProviders(),
+      catalog,
+    });
+  } catch (thrown) {
+    error = thrown;
+  }
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /^no provider can be assigned to an installed agent[^\n]*\n/);
+  assert.match(error.message, /Orca 没检测到 claude/);
+  assert.match(error.message, /npm install -g @anthropic-ai\/claude-code@latest/);
+});
+
+test("plan warns for an unassigned third-party account and preserves the account order", () => {
+  const plan = planSetup({
+    accounts: ["kimi", "anthropic", "glm"],
+    detection: { installedAgents: ["codex"], piReal: false },
+    providers: loadProviders(),
+    catalog,
+  });
+
+  assert.deepEqual(plan.assignment.codex, { provider: "glm" });
+  assert.deepEqual(plan.unassigned, ["kimi", "anthropic"]);
+  assert.deepEqual(plan.warnings.map((warning) => warning.provider), ["kimi", "anthropic"]);
+  assert.deepEqual(plan.warnings[0], {
+    provider: "kimi",
+    agent: "pi",
+    message: "Kimi 账号没用上：没检测到真 Pi，推荐 Route 里不会有它的模型。装好真 Pi 后重跑 setup plan",
+    command: "npm install -g @earendil-works/pi-coding-agent",
+  });
+  assert.deepEqual(plan.steps.find((step) => step.provider === "kimi"), {
+    actor: "human",
+    agent: null,
+    provider: "kimi",
+    summary: "Kimi 账号没用上：没检测到真 Pi，推荐 Route 里不会有它的模型。装好真 Pi 后重跑 setup plan",
+    command: "npm install -g @earendil-works/pi-coding-agent",
+  });
 });
 
 test("plan includes the dsh setup step only when a recommended Route uses dsh", () => {
@@ -1895,6 +1996,70 @@ test("setup routes writes only after validation and backs up an existing table",
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /does not have model/);
   assert.equal(readFileSync(routes, "utf8"), unchanged);
+});
+
+test("setup routes reports missing-agent warnings without polluting the Route table", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-setup-routes-warning-"));
+  const routes = path.join(root, "routes");
+  const bin = path.join(root, "bin");
+  const pi = path.join(bin, "pi");
+  const piJson = path.join(root, "pi.json");
+  await mkdir(bin, { recursive: true });
+  const warningPiCatalog = {
+    ...models.pi,
+    models: [...models.pi.models, { id: "zai-coding-cn/glm-5.4", efforts: [{ value: "low" }, { value: "high" }] }],
+  };
+  await writeFile(piJson, JSON.stringify({ ok: true, result: warningPiCatalog }), "utf8");
+  await writeFile(pi, [
+    "#!/bin/sh",
+    'case "$*" in',
+    "  --version) echo 1.11.0 ;;",
+    '  "auth check --provider zai-coding-cn") echo ready ;;',
+    "  *) exit 1 ;;",
+    "esac",
+  ].join("\n"), "utf8");
+  await writeFile(path.join(bin, "orca"), [
+    "#!/bin/sh",
+    'case "$*" in',
+    '  "agent installed --json") echo \'{"ok":true,"result":{"agents":[{"id":"pi"}]}}\' ;;',
+    '  "agent models --agent pi --json") cat "$FLOW_SETUP_PI" ;;',
+    "  *) exit 2 ;;",
+    "esac",
+  ].join("\n"), "utf8");
+  await Promise.all([chmod(path.join(bin, "orca"), 0o755), chmod(pi, 0o755)]);
+  const env = {
+    ...process.env,
+    FLOW_ROUTES_FILE: routes,
+    FLOW_SETUP_PI: piJson,
+    CODEX_HOME: path.join(root, "codex-home"),
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  };
+
+  const shown = spawnSync(process.execPath, [flowctl, "setup", "routes", "--accounts", "anthropic,glm"], {
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.match(shown.stdout, /^coordinator = pi \/ zai-coding-cn\/glm-5\.3-flash \/ low$/m);
+  assert.ok(!shown.stdout.includes("警告"));
+  assert.match(shown.stderr, /Anthropic 账号没用上：Orca 没检测到 claude/);
+  assert.match(shown.stderr, /npm install -g @anthropic-ai\/claude-code@latest/);
+
+  const json = spawnSync(process.execPath, [
+    flowctl, "setup", "routes", "--accounts", "anthropic,glm", "--json",
+  ], { encoding: "utf8", env });
+  assert.equal(json.status, 0, json.stderr);
+  const result = JSON.parse(json.stdout);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.warnings.map((warning) => warning.provider), ["anthropic"]);
+  assert.equal(result.warnings[0].agent, "claude");
+
+  const written = spawnSync(process.execPath, [
+    flowctl, "setup", "routes", "--accounts", "anthropic,glm", "--write",
+  ], { encoding: "utf8", env });
+  assert.equal(written.status, 0, written.stderr);
+  assert.match(await readFile(routes, "utf8"), /^design = pi \/ zai-coding-cn\/glm-5\.4 \/ high$/m);
+  assert.match(written.stderr, /Anthropic 账号没用上/);
 });
 
 test("setup without a subcommand refuses a non-TTY and lists subcommands", () => {

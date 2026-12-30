@@ -23,7 +23,7 @@
 | 命令 | 谁执行 | 作用 |
 |---|---|---|
 | `setup detect [--json]` | agent | 探测已安装 agent、当前 backend、模型目录、Pi 版本和登录状态 |
-| `setup plan --accounts <ids> [--json]` | agent | 生成配置计划；每步标出 `flow 自动做`、`需要你做` 或 `无需操作`，需要时给出命令 |
+| `setup plan --accounts <ids> [--json]` | agent | 生成配置计划；每步标出 `flow 自动做`、`需要你做` 或 `无需操作`，需要时给出命令；账号因为没装对应的 agent 而用不上时，在 `warnings` 里警告并给出安装命令 |
 | `setup codex --provider <id> [--model …] [--yes] [--json]` | agent | 写 codex 非敏感配置；第三方 key 留占位符，人自己替换 |
 | `setup claude --provider <id> [--json]` | agent | 只打印要粘贴到 Orca 设置的环境变量，不直接修改 Orca |
 | `setup pi --provider <id> [--json]` | agent | 打印 Pi 登录步骤；真实 key 由人在终端输入 |

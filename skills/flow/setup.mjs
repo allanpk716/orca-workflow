@@ -34,6 +34,11 @@ const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PROVIDERS_FILE = path.join(SKILL_DIR, "providers.json");
 const JUDGMENT_STAGES = ["design", "review", "diagnose"];
 const CODEX_MODELS_VALUE = () => (process.env.CODEX_HOME ? codexModelsPath() : "~/.codex/models.json");
+const PI_INSTALL_COMMAND = "npm install -g @earendil-works/pi-coding-agent";
+const MISSING_AGENT_INSTALL_COMMANDS = {
+  anthropic: "npm install -g @anthropic-ai/claude-code@latest",
+  openai: "npm install -g @openai/codex",
+};
 
 export function loadProviders(filePath = DEFAULT_PROVIDERS_FILE) {
   let data;
@@ -142,8 +147,14 @@ export function planSetup({
 
   for (const id of accountIds) {
     const provider = providerById(providers, id);
-    if (id === "anthropic" && installedAgents.includes("claude")) assignment.claude = { provider: id };
-    if (id === "openai" && installedAgents.includes("codex")) assignment.codex = { provider: id };
+    if (id === "anthropic") {
+      if (installedAgents.includes("claude")) assignment.claude = { provider: id };
+      else unassigned.push(id);
+    }
+    if (id === "openai") {
+      if (installedAgents.includes("codex")) assignment.codex = { provider: id };
+      else unassigned.push(id);
+    }
   }
 
   const thirdParties = accountIds
@@ -171,6 +182,8 @@ export function planSetup({
     }
     unassigned.push(provider.id);
   }
+  unassigned.sort((left, right) => accountIds.indexOf(left) - accountIds.indexOf(right));
+  const warnings = unassigned.map((id) => missingAgentWarning(providerById(providers, id)));
 
   const assigned = assignedProviders(assignment, providers);
   const judgment = assigned.slice().sort((left, right) => left.provider.judgmentRank - right.provider.judgmentRank)[0];
@@ -178,7 +191,7 @@ export function planSetup({
     .slice()
     .sort((left, right) => left.provider.codingRank - right.provider.codingRank)[0];
   if (judgment === undefined || implementation === undefined)
-    throw new Error("no provider can be assigned to an installed agent; install claude, codex, or real Pi");
+    throw new Error(missingAgentError(warnings));
   const reviewCandidates = assigned.filter((entry) =>
     entry.provider.id === "openai" ||
     hasStrongModel(entry, { catalog, detection, modelOverrides: overrides })
@@ -207,6 +220,7 @@ export function planSetup({
     accounts: accountIds,
     assignment,
     unassigned,
+    warnings,
     routes,
     routeText: Object.fromEntries(ROUTE_STAGES.map((stage) => [stage, formatRoute(routes[stage])])),
     missingModels: [...missingModels].map((id) => providerById(providers, id)),
@@ -215,7 +229,7 @@ export function planSetup({
     steps: setupSteps(
       assignment,
       routes,
-      unassigned,
+      warnings,
       accountIds,
       { ...detection, catalog },
       providers,
@@ -223,6 +237,21 @@ export function planSetup({
       [...missingModels].map((id) => providerById(providers, id)),
     ),
   };
+}
+
+function missingAgentWarning(provider) {
+  const agent = provider.id === "anthropic" ? "claude" : provider.id === "openai" ? "codex" : "pi";
+  const command = MISSING_AGENT_INSTALL_COMMANDS[provider.id] ?? PI_INSTALL_COMMAND;
+  const missing = agent === "pi" ? "没检测到真 Pi" : `Orca 没检测到 ${agent}`;
+  const message =
+    `${provider.name} 账号没用上：${missing}，推荐 Route 里不会有它的模型。` +
+    `装好${agent === "pi" ? "真 Pi " : ` ${agent} `}后重跑 setup plan`;
+  return { provider: provider.id, agent, message, command };
+}
+
+function missingAgentError(warnings) {
+  const details = warnings.map((warning) => `${warning.message}\n安装命令：${warning.command}`);
+  return `no provider can be assigned to an installed agent; install claude, codex, or real Pi\n${details.join("\n")}`;
 }
 
 function reviewProviderFor(assigned, judgment, implementation) {
@@ -433,7 +462,7 @@ function openAiCatalogDefaultModel(catalog, agent) {
   return (openAiModels.find((model) => model.isDefault) ?? openAiModels[0])?.id ?? null;
 }
 
-function setupSteps(assignment, routes, unassigned, accounts, detection, providers, modelOverrides, missingModels) {
+function setupSteps(assignment, routes, warnings, accounts, detection, providers, modelOverrides, missingModels) {
   const steps = [];
   if (assignment.codex !== null) {
     const id = assignment.codex.provider;
@@ -539,7 +568,7 @@ function setupSteps(assignment, routes, unassigned, accounts, detection, provide
         agent: "pi",
         provider: item.provider,
         summary: "安装真 Pi；flow 不会覆盖 PATH 上已有的 pi",
-        command: "npm install -g @earendil-works/pi-coding-agent",
+        command: PI_INSTALL_COMMAND,
       });
     steps.push({
       actor: "human",
@@ -551,8 +580,14 @@ function setupSteps(assignment, routes, unassigned, accounts, detection, provide
   }
   if (assignment.dsh !== null && Object.values(routes).some((route) => route.agent === "dsh"))
     steps.push({ actor: "human", agent: "dsh", provider: "deepseek", summary: "在 Orca 里把 dsh 设为 Chat 模式并登录 DeepSeek" });
-  for (const id of unassigned)
-    steps.push({ actor: "human", agent: null, provider: id, summary: "未分配：安装真 Pi 后重跑 setup plan" });
+  for (const warning of warnings)
+    steps.push({
+      actor: "human",
+      agent: null,
+      provider: warning.provider,
+      summary: warning.message,
+      command: warning.command,
+    });
   for (const provider of missingModels ?? []) {
     if (modelOverrides[provider.id] !== undefined) continue;
     steps.push({
@@ -1588,8 +1623,10 @@ function assertNoMissingModels(plan) {
   for (const provider of plan.missingModels ?? []) throw new Error(modelPrompt(provider, plan.accounts));
 }
 
-function renderPlan(plan) {
-  const lines = ["分配："];
+export function renderPlan(plan) {
+  const lines = [];
+  if (plan.warnings.length > 0) lines.push(renderWarnings(plan.warnings), "");
+  lines.push("分配：");
   if (plan.assignment.claude) lines.push(`- claude → ${plan.assignment.claude.provider}`);
   if (plan.assignment.codex) lines.push(`- codex → ${plan.assignment.codex.provider}`);
   for (const item of plan.assignment.pi) lines.push(`- pi → ${item.provider}`);
@@ -1779,12 +1816,16 @@ export async function runSetup(command, args = []) {
       const text = setupRoutesText(plan);
       if ((plan.missingModels ?? []).length === 0)
         for (const stage of ROUTE_STAGES) validateRoute(plan.routes[stage], detection.catalog);
-      const result = { file: routesFilePath(), text, written: false };
+      const result = { file: routesFilePath(), text, written: false, warnings: plan.warnings };
       if (options.write) {
         const written = await writeRoutesSetup({ ...plan, catalog: detection.catalog });
         Object.assign(result, written, { written: true });
       }
-      printResult(result, options.json, () => text);
+      if (options.json) printResult(result, options.json, () => text);
+      else {
+        console.log(text);
+        if (plan.warnings.length > 0) console.error(renderWarnings(plan.warnings));
+      }
       return;
     }
     throw new Error("usage: setup <detect|plan|codex|claude|pi|verify|routes> [args]");
@@ -1804,6 +1845,12 @@ function printResult(result, json, render) {
     return;
   }
   console.log(render(result));
+}
+
+function renderWarnings(warnings) {
+  const lines = ["警告："];
+  for (const warning of warnings) lines.push(`- ${warning.message}。安装命令：${warning.command}`);
+  return lines.join("\n");
 }
 
 export function renderDetect(detection) {

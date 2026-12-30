@@ -16,6 +16,7 @@ import {
   piStatus,
   planSetup,
   renderDetect,
+  renderVerify,
   verifySetup,
 } from "../skills/flow/setup.mjs";
 import { normalizeCatalog } from "../skills/flow/flowctl.mjs";
@@ -67,6 +68,60 @@ const models = {
 };
 const catalog = normalizeCatalog(installed, [models.codex, models.claude, models.pi]);
 const dshCatalog = normalizeCatalog({ agents: [{ id: "dsh" }] }, [models.dsh]);
+const thirdPartyClaudeCatalog = {
+  agent: "claude",
+  models: [
+    { id: "opus", label: "deepseek-v4-pro", isDefault: true, efforts: [{ value: "low" }, { value: "high" }] },
+  ],
+};
+
+function claudeJson(fields) {
+  return [
+    "warning before json",
+    JSON.stringify({ subtype: "success", ...fields }),
+    "warning after json",
+  ].join("\n");
+}
+
+function claudeRun({ code = 0, error = null, fields = {} } = {}) {
+  return { stdout: claudeJson(fields), stderr: "", code, signal: null, error };
+}
+
+async function writeClaudeRoutes(routesFile, model = "opus") {
+  const stages = ["coordinator", "design", "implement", "review", "diagnose"];
+  const lines = stages.map((stage) => `${stage} = claude / ${model} / high`);
+  await writeFile(routesFile, `${[...lines, "report_interval = 30m"].join("\n")}\n`, "utf8");
+}
+
+function expectedClaudeCommand(model) {
+  return [
+    "claude",
+    "-p",
+    "只回复 ok",
+    "--model",
+    model,
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--safe-mode",
+    "--tools",
+    "",
+  ];
+}
+
+async function verifyClaude({
+  routesFile,
+  claudeCatalog = models.claude,
+  run,
+  env = {},
+} = {}) {
+  const orca = async (command, args) => {
+    if (command === "agent" && args[0] === "installed") return { agents: [{ id: "claude" }] };
+    if (command === "agent" && args[0] === "models") return claudeCatalog;
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  return verifySetup({ routesFile, orca, run, smoke: true, env });
+}
 
 test("provider recipes load and reject broken or incomplete data", async () => {
   const providers = loadProviders();
@@ -1441,25 +1496,42 @@ test("verify checks routes and catalogs, and smoke uses injected executors only"
   ].join("\n");
   await writeFile(routesFile, `${validText}\n`, "utf8");
   const executions = [];
+  const env = { CODEX_HOME: path.join(root, "codex"), ANTHROPIC_API_KEY: "test-key" };
   const run = async (file, args, options) => {
     executions.push([file, args, options]);
+    if (file === "claude")
+      return claudeRun({
+        fields: { result: "ok", is_error: false, modelUsage: { [`claude-${args[3]}`]: {} } },
+      });
     return { stdout: "", stderr: "", code: 0, signal: null, error: null };
   };
   try {
-    const valid = await verifySetup({ routesFile, orca, run, smoke: true });
+    const valid = await verifySetup({ routesFile, orca, run, smoke: true, env });
     assert.equal(valid.ok, true, JSON.stringify(valid.checks));
     assert.equal(valid.checks.filter((check) => check.status === "fail").length, 0);
     assert.deepEqual(
       executions.map(([file, args]) => [file, ...args]),
       [
         ["pi", "--version"],
+        expectedClaudeCommand("haiku"),
+        expectedClaudeCommand("opus"),
         ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", "glm-5.3", "只回复 ok"],
         ["pi", "-p", "--no-session", "--no-tools", "--model", "zai-coding-cn/glm-5.3", "只回复 ok"],
       ],
     );
+    const claudeExecutions = executions.filter(([file]) => file === "claude");
+    assert.equal(claudeExecutions.filter(([, args]) => args.includes("opus")).length, 1);
+    assert.deepEqual(
+      claudeExecutions.map(([, , options]) => options),
+      [
+        { timeoutMs: 120_000, env },
+        { timeoutMs: 120_000, env },
+      ],
+    );
+    assert.equal(env.ANTHROPIC_API_KEY, "test-key");
 
     await writeFile(routesFile, `${validText.replace("glm-5.3", "missing-model")}\n`, "utf8");
-    const invalid = await verifySetup({ routesFile, orca, run, smoke: false });
+    const invalid = await verifySetup({ routesFile, orca, run, env, smoke: false });
     assert.equal(invalid.ok, false);
     assert.equal(invalid.checks.find((check) => check.stage === "implement").status, "fail");
   } finally {
@@ -1499,11 +1571,187 @@ test("verify smoke failure reports the first provider error without leaking toke
     throw new Error(`unexpected process call: ${file} ${args.join(" ")}`);
   };
 
-  const result = await verifySetup({ routesFile, orca, run, smoke: true });
+  const result = await verifySetup({ routesFile, orca, run, env: {}, smoke: true });
   const smoke = result.smoke.find((check) => check.stage === "smoke");
   assert.equal(smoke.status, "fail");
   assert.match(smoke.summary, /冒烟失败：401 invalid api key \(\*\*\*\)/);
   assert.ok(!smoke.summary.includes(token));
+});
+
+test("verify claude smoke reports login, timeout, and invalid json failures", async () => {
+  const cases = [
+    {
+      result: claudeRun({
+        code: 1,
+        fields: { result: "Not logged in · Please run /login", is_error: true, modelUsage: {} },
+      }),
+      summary: /Not logged in/,
+      fix: /\/login/,
+    },
+    {
+      result: { ...claudeRun(), code: null, error: new Error("timed out after 120000 ms") },
+      summary: /timed out after 120000 ms/,
+      fix: /\/login/,
+    },
+    {
+      result: { stdout: "warning\nnot json", stderr: "", code: 0, signal: null, error: null },
+      summary: /warning/,
+      fix: /\/login/,
+    },
+    {
+      result: claudeRun({ code: 1, fields: { is_error: true, modelUsage: {} } }),
+      summary: /warning before json/,
+      fix: /\/login/,
+    },
+  ];
+  for (const testCase of cases) {
+    const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-claude-smoke-fail-"));
+    const routesFile = path.join(root, "routes");
+    await writeClaudeRoutes(routesFile);
+    const result = await verifyClaude({ routesFile, run: async () => testCase.result });
+    const smoke = result.smoke[0];
+    assert.equal(smoke.status, "fail");
+    assert.match(smoke.summary, testCase.summary);
+    assert.ok(!smoke.summary.includes("modelUsage"));
+    assert.match(smoke.fix, testCase.fix);
+    assert.equal(result.ok, false);
+  }
+});
+
+test("verify claude smoke strips session overrides for the official backend", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-claude-env-"));
+  const routesFile = path.join(root, "routes");
+  await writeClaudeRoutes(routesFile);
+  const env = {
+    ANTHROPIC_BASE_URL: "https://third-party.example",
+    ANTHROPIC_AUTH_TOKEN: "session-token",
+    ANTHROPIC_API_KEY: "session-key",
+    ANTHROPIC_MODEL: "session-model",
+    ANTHROPIC_DEFAULT_OPUS_MODEL: "session-opus",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "session-sonnet",
+    OTHER: "keep",
+  };
+  const original = { ...env };
+  let childEnv = null;
+  const result = await verifyClaude({
+    routesFile,
+    env,
+    run: async (file, args, options) => {
+      childEnv = options.env;
+      return claudeRun({ fields: { result: "ok", is_error: false, modelUsage: { "claude-opus": {} } } });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.notEqual(childEnv, env);
+  assert.equal(childEnv.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(childEnv.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.equal(childEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(childEnv.ANTHROPIC_MODEL, undefined);
+  assert.equal(childEnv.ANTHROPIC_DEFAULT_OPUS_MODEL, undefined);
+  assert.equal(childEnv.ANTHROPIC_DEFAULT_SONNET_MODEL, undefined);
+  assert.equal(childEnv.OTHER, "keep");
+  assert.deepEqual(env, original);
+});
+
+test("verify claude smoke checks third-party model usage and environment", async () => {
+  const verify = async (result, env = {}) => {
+    const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-claude-third-party-"));
+    const routesFile = path.join(root, "routes");
+    await writeClaudeRoutes(routesFile);
+    return verifyClaude({
+      routesFile,
+      claudeCatalog: thirdPartyClaudeCatalog,
+      env,
+      run: async () => result,
+    });
+  };
+  const expectedEnv = { ANTHROPIC_DEFAULT_OPUS_MODEL: "deepseek-v4-pro" };
+
+  const matched = await verify(
+    claudeRun({ fields: { result: "ok", is_error: false, modelUsage: { "deepseek-v4-pro[1m]": {} } } }),
+    expectedEnv,
+  );
+  assert.equal(matched.smoke[0].status, "ok");
+  assert.equal(matched.ok, true);
+
+  const officialModel = await verify(
+    claudeRun({ fields: { result: "ok", is_error: false, modelUsage: { "claude-haiku-5-5": {} } } }),
+    expectedEnv,
+  );
+  assert.equal(officialModel.smoke[0].status, "untested");
+  assert.match(officialModel.smoke[0].summary, /claude-haiku-5-5/);
+  assert.match(officialModel.smoke[0].fix, /在 Orca 里新开一个 Claude Code 会话/);
+
+  const noEnv = await verify(
+    claudeRun({
+      code: 1,
+      fields: { result: "Not logged in · Please run /login", is_error: true, modelUsage: {} },
+    }),
+  );
+  assert.equal(noEnv.smoke[0].status, "untested");
+  assert.match(noEnv.smoke[0].summary, /Not logged in/);
+  assert.match(noEnv.smoke[0].fix, /\/model opus/);
+
+  const invalidKey = await verify(
+    claudeRun({ code: 1, fields: { result: "401 invalid api key", is_error: true, modelUsage: {} } }),
+    expectedEnv,
+  );
+  assert.equal(invalidKey.smoke[0].status, "fail");
+  assert.match(invalidKey.smoke[0].summary, /401 invalid api key/);
+  assert.match(invalidKey.smoke[0].fix, /Orca 设置 → Agents → Claude/);
+});
+
+test("verify smoke marks dsh routes untested without running dsh", async () => {
+  const root = await trackedMkdtemp(path.join(os.tmpdir(), "flow-dsh-smoke-"));
+  const routesFile = path.join(root, "routes");
+  const stages = ["coordinator", "design", "implement", "review", "diagnose"];
+  const lines = stages.map((stage) => `${stage} = dsh / deepseek-v4-pro / high`);
+  await writeFile(routesFile, `${[...lines, "report_interval = 30m"].join("\n")}\n`, "utf8");
+  const simpleDshCatalog = {
+    agent: "dsh",
+    models: [
+      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", isDefault: true, efforts: [{ value: "high" }] },
+    ],
+  };
+  const orca = async (command, args) => {
+    if (command === "agent" && args[0] === "installed") return { agents: [{ id: "dsh" }] };
+    if (command === "agent" && args[0] === "models") return simpleDshCatalog;
+    throw new Error(`unexpected orca call: ${command} ${args.join(" ")}`);
+  };
+  const run = async (file, args) => {
+    throw new Error(`unexpected process call: ${file} ${args.join(" ")}`);
+  };
+
+  const result = await verifySetup({ routesFile, orca, run, env: {}, smoke: true });
+  const smoke = result.smoke[0];
+  assert.equal(smoke.status, "untested");
+  assert.match(smoke.summary, /dsh\/deepseek-v4-pro 未测/);
+  assert.match(smoke.fix, /在 Orca 里新开一个 dsh 会话/);
+  assert.equal(result.ok, false);
+});
+
+test("render verify prints fixes for failed and untested smoke checks", () => {
+  const text = renderVerify({
+    checks: [],
+    backends: [],
+    smoke: [
+      {
+        status: "fail",
+        summary: "claude/opus 冒烟失败：Not logged in",
+        fix: "在终端运行 claude 并执行 /login 重新登录，再重跑",
+      },
+      {
+        status: "untested",
+        summary: "claude/opus 未测：当前终端没有 Orca 环境变量",
+        fix: "在 Orca 里新开一个 Claude Code 会话确认",
+      },
+    ],
+  });
+
+  assert.match(text, /^fail claude\/opus 冒烟失败：Not logged in；修法：.*\/login/m);
+  assert.match(text, /^未测 claude\/opus：当前终端没有 Orca 环境变量；修法：.*Orca/m);
+  assert.ok(!text.includes("未测 claude/opus 未测"));
 });
 
 test("setup routes refuses to write placeholder models and keeps the old table", async () => {

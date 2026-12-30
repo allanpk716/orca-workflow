@@ -268,7 +268,7 @@ node skills/flow/flowctl.mjs setup claude --provider <id>
 
 用户做：打开 Orca「设置 → Agents → Claude」，粘贴输出的 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 占位符和 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`，并把占位符换成真实 key。
 
-确认：新的 Orca claude 会话能读取模型目录，且 `setup verify --smoke` 中 claude Route 通过。
+确认：新的 Orca claude 会话能读取模型目录，且 `setup verify --smoke` 中 claude Route 通过；显示「未测」时，在这个会话里发一句话，能正常回复即可。
 
 ### Step 15. [agent] 安装 workflow
 
@@ -300,7 +300,7 @@ node skills/flow/flowctl.mjs routes show
 node --test 'test/*.test.mjs'
 ```
 
-`setup verify --smoke` 会对每条 Route 发真实请求；第一次开 Flow 前必跑。
+`setup verify --smoke` 会对 Route 用到的每个 claude、codex、pi 模型真实请求一次；第一次开 Flow 前必跑。显示「未测」的不算通过，按输出里的修法手动确认。
 
 ### Step 17. [agent] 在目标仓库运行 preflight
 

@@ -15,6 +15,7 @@
 | `check_for_update_on_startup` 不生效 | 这是 TOML 顶层键，必须放在第一个 `[table]` 之前 |
 | 请求返回 401 | key 无效、没有权限，或国内 / 国际 provider 选错；换正确 key 或带 / 不带 `-cn` 的 provider 后重跑 `setup verify --smoke` |
 | 请求返回 402 | 余额不足或套餐额度不可用；到厂商控制台充值 / 确认套餐，再重跑 `setup verify --smoke` |
+| `setup verify --smoke` 显示「未测」 | flow 没法替你测这一项（Claude 的第三方变量只在 Orca 设置里，或 Route 用到 dsh）。按该条的修法在 Orca 里新开会话发一句话，能正常回复才算通过 |
 | `setup verify --smoke` 某条失败 | 先看该条 `fix`；再检查 Route 的 agent、模型、effort、provider 区域、key 和余额。修完后必须整条重跑，不要只看 `pi auth check` |
 | Worker 因认证或余额错误被停 | 修好 key / 余额后运行 `/flow resume <ID>`；Coordinator 会从被停的位置继续 |
 | doctor 报「PATH 上的 pi 不是真 Pi」 | PATH 上的 `pi` 被其他程序占用。人自行改名或卸载该命令，再安装 `@earendil-works/pi-coding-agent`；flow 不会覆盖已有命令 |

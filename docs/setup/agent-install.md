@@ -136,13 +136,9 @@ node skills/flow/doctor.mjs
 node skills/flow/flowctl.mjs setup verify --smoke
 ```
 
-`--smoke` 只测 codex 和 pi。Route 里有 claude 时，再对用到的每个模型单独测一次（`opus` 换成 Route 里的模型）：
+`--smoke` 会对 Route 用到的每个 claude、codex、pi 模型真实请求一次。显示「未测」的不算通过：Claude 的第三方厂商变量只存在 Orca 设置里、当前终端读不到时，以及 Route 用到 dsh 时会出现。这时请用户按输出里的修法，在 Orca 里开一个对应会话发一句话，能正常回复才算这一项通过。
 
-```sh
-claude -p "只回复 ok" --model opus
-```
-
-检查：doctor 没有 `fail`（`warn`、`skip` 可以继续）；`--smoke` 的每一项都是 `ok`；claude 能正常回复。失败时先照输出里的修法改，再查[排障表](troubleshooting.md)，然后整条重跑。**没有全部通过，不要告诉用户装好了。**
+检查：doctor 没有 `fail`（`warn`、`skip` 可以继续）；`--smoke` 的每一项都是 `ok`，或者是「未测」但用户已在 Orca 里确认能正常回复（这时命令仍以退出码 1 结束，属正常）。失败时先照输出里的修法改，再查[排障表](troubleshooting.md)，然后整条重跑。**没有全部通过，不要告诉用户装好了。**
 
 ## 第 6 步：接入项目
 

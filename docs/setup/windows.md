@@ -177,12 +177,11 @@ wsl -d $D --cd ~/orca-workflow --exec bash -lc 'node skills/flow/flowctl.mjs rou
 wsl -d $D --cd ~/orca-workflow --exec bash -lc 'node skills/flow/flowctl.mjs routes set review pi zai-coding-cn/glm-5.4 high'
 ```
 
-然后验证。doctor 不能有 `fail`，`--smoke` 的每一项都要是 `ok`。`--smoke` 只测 codex 和 pi；Route 里有 claude 时加跑最后一条，要能正常回复：
+然后验证。doctor 不能有 `fail`，`--smoke` 的每一项都要是 `ok`。显示「未测」的，按输出里的修法请用户在 Orca 里开会话发一句话，能正常回复才算通过：
 
 ```powershell
 wsl -d $D --cd ~/orca-workflow --exec bash -lc 'node skills/flow/doctor.mjs'
 wsl -d $D --cd ~/orca-workflow --exec bash -lc 'node skills/flow/flowctl.mjs setup verify --smoke'
-wsl -d $D --cd ~ --exec bash -lc 'claude -p ok --model opus'
 ```
 
 ## 第 6 步：接入项目

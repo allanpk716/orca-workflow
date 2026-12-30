@@ -19,7 +19,12 @@ import {
 import { githubCooldownMessage, readGithubCooldown } from "./tracker-github.mjs";
 import { readGithubBudget, throttledInterval } from "./github-api.mjs";
 import { runPluginCommand, runUpgradeCommand, runVersionCommand, versionOverview } from "./upgrade.mjs";
-import { flowStateDir } from "./state.mjs";
+import {
+  ensureFlowTempDir,
+  flowStateDir,
+  flowTempRootExists,
+  removeFlowTempDir,
+} from "./state.mjs";
 
 export { flowStateDir };
 
@@ -2031,18 +2036,31 @@ async function waitGlobalQueue({
   return { type: "timeout" };
 }
 
+function messagePayload(message) {
+  const payload = message?.payload;
+  if (typeof payload !== "string") return payload ?? null;
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeCheckResult(result) {
   if (result?.timedOut === true) return { type: "report_due" };
   return {
     type: "messages",
     messages: (result?.messages ?? []).map((message) => {
       const type = typeof message?.type === "string" ? message.type : "other";
+      const payload = type === "escalation" ? messagePayload(message) : null;
+      const needsInput = type === "escalation" && payload?.stopReason === "needs-input";
       return {
         id: message?.id ?? null,
-        kind: type === "question" || type === "worker_done" ? type : "other",
+        kind: needsInput ? "needs_input" : type === "question" || type === "worker_done" ? type : "other",
         type,
         from: message?.from_handle ?? message?.from ?? null,
         text: message?.body ?? message?.subject ?? "",
+        ...(needsInput ? { payload } : {}),
       };
     }),
   };
@@ -2166,6 +2184,27 @@ export function dispatchTitle(flowId, action) {
   if (action.findingsRound !== undefined) return `${base} findings=${action.findingsRound}`;
   if (action.rebase) return `${base} rebase`;
   return base;
+}
+
+export function dispatchTempName(flowId, title) {
+  const prefix = `flow-${flowId} `;
+  return String(title).startsWith(prefix) ? String(title).slice(prefix.length) : String(title);
+}
+
+function tempDirSpecRules(tempDir) {
+  return [
+    "Temporary directory rules:",
+    `- Put every temporary file, repository copy, test database, and log in ${tempDir}. The directory already`,
+    "  exists. Do not put them in the worktree, and do not use the default location of `mktemp -d`.",
+    "- Do not delete any temporary file or directory; flowctl removes this Flow's directory after the merge. If you",
+    "  need a clean directory, create another subdirectory inside it with a different name.",
+    "- When you dispatch subagents, pass on these two rules together with the directory path.",
+  ].join("\n");
+}
+
+export async function withDispatchTempDir(flowId, dispatchName, spec, { checkout }) {
+  const tempDir = await ensureFlowTempDir({ checkout, flowId, dispatchName: dispatchTempName(flowId, dispatchName) });
+  return `${spec}\n\n${tempDirSpecRules(tempDir)}`;
 }
 
 export function verifyLayers(paths, flowctlDiff = "") {
@@ -3404,7 +3443,16 @@ async function createWorktree(
   );
 }
 
-async function cleanupMergedFlow(flow, worktree, { orca, tracker, git }) {
+async function cleanupFlowTempDir(flow, git, checkout) {
+  try {
+    if (checkout === undefined && !flowTempRootExists()) return;
+    await removeFlowTempDir({ checkout: checkout ?? await mainCheckout(git), flowId: flow.id });
+  } catch {
+    /* 临时目录清理尽力而为：失败不影响已完成的清理步骤。 */
+  }
+}
+
+export async function cleanupMergedFlow(flow, worktree, { orca, tracker, git, checkout }) {
   const branch = `flow-${flow.id}`;
   const steps = [
     [
@@ -3445,14 +3493,17 @@ async function cleanupMergedFlow(flow, worktree, { orca, tracker, git }) {
       },
     ],
   ];
+  let failure = null;
   for (const [step, run] of steps) {
     try {
       await run();
     } catch (error) {
-      return { error: `${step}：${String(error.message).split("\n")[0]}` };
+      failure = `${step}：${String(error.message).split("\n")[0]}`;
+      break;
     }
   }
-  return { ok: true };
+  await cleanupFlowTempDir(flow, git, checkout);
+  return failure === null ? { ok: true } : { error: failure };
 }
 
 function localMergeMessage(flow, tickets) {
@@ -3565,7 +3616,7 @@ async function mergeLocalFlow(flow, tracker, { orca, git }) {
     flowWorktree(flow.id, git),
     originExists(git, { cwd: root }),
   ]);
-  const cleanup = await cleanupMergedFlow(flow, worktree, { orca, tracker, git });
+  const cleanup = await cleanupMergedFlow(flow, worktree, { orca, tracker, git, checkout: root });
   return [
     remote
       ? `已合并到本地 ${baseBranch}，需要时自己 push：git push origin ${baseBranch}`
@@ -4481,7 +4532,8 @@ export async function resumeFlow(
 
 export async function execDispatch(flowId, action, { tracker = trackerFor() } = {}) {
   const { issue, flow } = await loadFlow(flowId, tracker);
-  const baseBranch = await resolveBaseBranch(flow, issue, { tracker });
+  const checkout = await mainCheckout();
+  const baseBranch = await resolveBaseBranch(flow, issue, { root: checkout, tracker });
   const mode = await trackerMode(tracker, { git: callGit });
   const baseRevision = mode.baseRevision(baseBranch);
   if (action.rebase === true && !mode.pullRequests && mode.origin)
@@ -4523,12 +4575,13 @@ export async function execDispatch(flowId, action, { tracker = trackerFor() } = 
     const retryPrefix =
       `这是第 ${action.attempt} 次尝试。上一次失败：${action.previous}。` +
       "工作区里可能留有上一次的改动，先看 git status / git log 再接着做。";
-    const spec =
+    const title = dispatchTitle(flowId, action);
+    const base =
       action.attempt > 1
         ? `${reminderPrefix}${retryPrefix}\n\n${rendered}`
         : `${reminderPrefix}${rendered}`;
+    const spec = await withDispatchTempDir(flowId, title, base, { checkout });
     const args = ["worker-start", "--run", runId, ...routeArgs(route)];
-    const title = dispatchTitle(flowId, action);
     args.push("--worktree", `path:${worktree}`, "--task-title", title, "--spec-file", "-", "--json");
     try {
       receipt = parseWorkerReceipt(await callOrca("orchestration", args, { input: spec, timeout: 120_000 }));
@@ -4607,13 +4660,15 @@ async function execLaunchDesign(flowId, action) {
   const issue = await viewIssue(flowId);
   const runId = await boundRunId();
   const worktree = await requiredFlowWorktree(flowId);
+  const checkout = await mainCheckout();
   const route = action.route ?? (await readAndParseRoutes()).routes.routes.design;
   const values = dispatchTemplateValues(flowId, issue, action, {
     repo: await repositoryReference(worktree),
     worktree,
   });
   Object.assign(values, { RUN_ID: runId, REASON: action.reason });
-  const spec = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", "design.md"), "utf8"), values);
+  const rendered = renderDispatchSpec(await fs.readFile(path.join(SKILL_DIR, "stages", "design.md"), "utf8"), values);
+  const spec = await withDispatchTempDir(flowId, "design", rendered, { checkout });
   const handle = (await launchTerminal(route, worktree, spec))?.outcome?.handle;
   if (!handle) throw new Error("agent launch receipt has no result.outcome.handle");
   await trackerFor().addComment(
@@ -4981,6 +5036,49 @@ function escalationLastOutput(text) {
   return body.split(/\r?\n/).filter((line) => !/^\s*`{1,3}\s*$/.test(line)).join("\n").trim();
 }
 
+const NEEDS_INPUT_BORDER_RE = /^[\s`═─━╌┄┅┉=_~*·-]+$/;
+function needsInputDialog(text) {
+  const start = text.indexOf("Last output:");
+  if (start === -1) return "";
+  const body = text.slice(start + "Last output:".length).split(/\r?\nFull output:/)[0];
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+$/, ""))
+    .filter((line) => line.trim() !== "" && !NEEDS_INPUT_BORDER_RE.test(line));
+  return lines.slice(-15).join("\n");
+}
+
+function needsInputNotice(flowId, message) {
+  const payload = messagePayload(message);
+  const text = String(message?.text ?? message?.body ?? "");
+  const task = /running task "([^"\n]+)"/.exec(text)?.[1];
+  const terminal = payload?.handle ?? message?.from_handle ?? message?.from ?? "未知";
+  const summary = payload?.approval?.summary;
+  const dialog = summary === undefined || summary === null
+    ? needsInputDialog(text)
+    : [summary.detail, summary.reason].filter(Boolean).join("\n");
+  return [
+    `Flow #${flowId} 的 Worker 卡在确认弹窗，等你处理。`,
+    `终端：${terminal}${task === undefined ? "" : `（任务 "${task}"）`}`,
+    "弹窗内容：",
+    dialog,
+    "请到该终端选择；处理后 Worker 会自动继续。",
+  ].join("\n");
+}
+
+function isNeedsInputMessage(message) {
+  return message?.kind === "needs_input" ||
+    (message?.type === "escalation" && messagePayload(message)?.stopReason === "needs-input");
+}
+
+function withNeedsInputNotices(flowId, messages) {
+  return messages.map((message) =>
+    isNeedsInputMessage(message)
+      ? { ...message, kind: "needs_input", notice: needsInputNotice(flowId, message) }
+      : message
+  );
+}
+
 async function currentFlowTasks(flowId, orca) {
   const runId = (await orca("orchestration", ["run-current", "--json"]))?.runId;
   if (!runId) return null;
@@ -5056,7 +5154,8 @@ export async function runWait(
     if (result.type === "messages") {
       const messages = await suppressFatalEscalations(flowId, result.messages, { orca });
       if (messages.length === 0) return print(JSON.stringify({ type: "timeout" }));
-      return print(JSON.stringify({ type: "messages", messages }));
+      const noticed = withNeedsInputNotices(flowId, messages);
+      return print(JSON.stringify({ type: "messages", messages: noticed }));
     }
     if (result.type === "interrupted") return print(JSON.stringify(result));
     return print(JSON.stringify({ type: "timeout" }));
@@ -5112,8 +5211,9 @@ export async function runWait(
   if (result.type === "messages") {
     const messages = await suppressFatalEscalations(flowId, result.messages, { orca });
     if (messages.length === 0) return print(JSON.stringify({ type: "timeout" }));
+    const noticed = withNeedsInputNotices(flowId, messages);
     return print(
-      JSON.stringify({ type: "messages", messages, report: await progress(flowId) }),
+      JSON.stringify({ type: "messages", messages: noticed, report: await progress(flowId) }),
     );
   }
   if (result.type === "interrupted" || result.reason === "human_ticket_closed") {

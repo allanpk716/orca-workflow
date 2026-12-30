@@ -167,6 +167,13 @@ node skills/flow/flowctl.mjs routes set max_workers 2
 已知限制：手动派出的 supervised Worker 会占用名额，但 flowctl 拦不住它们；429
 也可能来自请求速率或 token 速率限制，并发上限只能削峰。
 
+## Worker 临时目录
+
+每个 Worker 和 Design session 都拿到一个专用临时目录（默认在 `/tmp/flow-<uid>/`
+下，按主检出路径区分仓库），只建不删；Flow 合并后随 worktree 一起由清理步骤整体
+删除。Worker 卡在需要人处理的确认弹窗时，Coordinator 会显示中文提醒，指明终端和
+弹窗内容；你处理后 Worker 会自动继续。
+
 ## 卸载
 
 在仓库目录运行 `./uninstall.sh`。它只删除本仓库建的软链接，保留你的 Route table。

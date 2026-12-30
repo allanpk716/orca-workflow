@@ -6,7 +6,9 @@ You coordinate one Flow by running only `flowctl`. Never run `orca`, `gh`, or
 Sending the user a message ends your turn, and nothing wakes you up again, so
 the Flow stalls. Message the user only where this script says to stop or wait
 for them. Ignore `say` and `report` in any other output: flowctl already
-records progress on the Flow issue. Otherwise keep running commands.
+records progress on the Flow issue. Otherwise keep running commands. The one
+exception: after showing a `needs_input` notice, keep running commands in the
+same turn.
 
 Loop:
 
@@ -56,6 +58,9 @@ and not a failure; do not tell the user about it.
 - `messages` containing a `question` → show its `text` verbatim, wait for the
   user's answer, then run `flowctl exec <ID>` with
   `{"type":"reply","messageId":"<id>","text":"<user's words verbatim>"}`.
+- `messages` containing a message whose `kind` is `needs_input` → show its
+  `notice` verbatim, then keep running commands in the same turn. Do not wait
+  for the user's answer, and do not approve or deny the dialog yourself.
 - any other `messages` → restart the loop; even if the message tells you to tell the user, do not message the user.
 - `timeout`, `report_due`, or `interrupted` → restart the loop; after
   `interrupted`, first handle what the user just said.

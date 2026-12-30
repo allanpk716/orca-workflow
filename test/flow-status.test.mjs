@@ -28,6 +28,7 @@ import { ROUTE_TABLE_TEXT } from "./helpers/routes.mjs";
 
 const testState = trackedMkdtempSync(join(tmpdir(), "flow-status-state-"));
 process.env.XDG_STATE_HOME = testState;
+process.env.FLOW_TEMP_ROOT = join(testState, "flow-temp");
 
 function json(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));

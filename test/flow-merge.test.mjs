@@ -11,6 +11,7 @@ import { trackedMkdtemp } from "./helpers/tempdir.mjs";
 
 const testState = await trackedMkdtemp(path.join(os.tmpdir(), "flow-merge-state-"));
 process.env.XDG_STATE_HOME = testState;
+process.env.FLOW_TEMP_ROOT = path.join(testState, "flow-temp");
 
 function flowIssue(overrides = {}) {
   return {

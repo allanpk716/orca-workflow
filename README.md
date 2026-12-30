@@ -20,6 +20,14 @@ flowchart LR
 
 > **如果你是来安装的 AI agent**：直接读 [docs/setup/agent-install.md](docs/setup/agent-install.md) 并照做，不用先读其他文档。
 
+## 视频教程
+
+7 分 41 秒，讲安装、配置和第一次使用：
+
+https://github.com/user-attachments/assets/5515b1f4-062f-4762-a8bf-f6324526e5e0
+
+看不清或打不开，可以[下载 1080p 版](https://github.com/allanpk716/orca-workflow/releases/download/v1.6.2/orca-workflow-tutorial.mp4)（20 MB）。视频演示的是手动安装；想省事，直接用下面的方法让 agent 装。
+
 ## 安装
 
 安装由你手上的 AI agent 完成，你只做它替不了的几步。
